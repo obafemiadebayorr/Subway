@@ -255,7 +255,7 @@ def route_task(prompt: str, role: str = "", private: bool = False, god: bool = F
 
 
 _ROLE_PATTERNS = (
-    ("orchestrator", re.compile(r"orchestrat|\blead\b|coordinator", re.I)),
+    ("orchestrator", re.compile(r"orchestrat|\blead\b|coordinator|\boverseer\b|\bwatcher\b|\bshadow thread\b|\bsupervisor\b", re.I)),
     # B3c: auditor-flavored roles (hunter/sweep/bug-bounty/xss) are research — they read
     # all day and never edit; classifying them as builders got them killed by the
     # progress guard at 'N tool calls and no edits' before finishing their sweep.
@@ -270,8 +270,35 @@ ROLE_DISALLOWED_TOOLS = {
     "orchestrator": ["Edit", "Write", "MultiEdit", "NotebookEdit"],
 }
 
-def role_kind(role: str, caps: List[str], prompt: str = "") -> str:
-    """builder | reviewer | research | orchestrator, from the role text and capabilities."""
+def _is_principal_class_thread(meta_or_kind: Any = None) -> bool:
+    """True for principal-class threads: independent, root forks (no parent), or explicit principal_class."""
+    if isinstance(meta_or_kind, dict):
+        meta = meta_or_kind
+        tk = str(meta.get("thread_kind") or "")
+        if meta.get("principal_class") is True:
+            return True
+        if tk == "independent":
+            return True
+        if tk == "fork":
+            return not (meta.get("thread_parent") or meta.get("parent") or meta.get("parent_thread_id"))
+        return False
+    tk = str(meta_or_kind or "")
+    if tk == "independent":
+        return True
+    if tk == "fork":
+        # No meta to prove parentage; treat as principal-class (root fork).
+        return True
+    return False
+
+
+def role_kind(role: str, caps: List[str], prompt: str = "", thread_kind: str = "") -> str:
+    """builder | reviewer | research | orchestrator, from the role text and capabilities.
+
+    A principal-class thread is a full peer of the principal: it keeps Edit/Write whatever
+    its title says, so it must never be classified as a tool-stripped role.
+    """
+    if _is_principal_class_thread(thread_kind):
+        return "builder"
     for kind, rx in _ROLE_PATTERNS:
         if rx.search(role or ""):
             return kind
@@ -279,6 +306,79 @@ def role_kind(role: str, caps: List[str], prompt: str = "") -> str:
     if "no code edits" in low or "research task" in low:
         return "research"
     return "builder" if "files:write" in (caps or []) else "orchestrator"
+
+
+def _subway_mcp_entry() -> Dict[str, Any]:
+    """The user's own `subway` MCP entry from ~/.claude.json (keeps npm/pip installs working), else this checkout's server.py."""
+    try:
+        with open(os.path.join(os.path.expanduser("~"), ".claude.json"), encoding="utf-8") as fh:
+            ent = (json.load(fh).get("mcpServers") or {}).get("subway")
+        if isinstance(ent, dict) and (ent.get("command") or ent.get("url")):
+            return ent
+    except Exception:
+        pass
+    return {"command": sys.executable, "args": [os.path.abspath(_s.__file__)]}
+
+
+def _worker_lean() -> bool:
+    try:
+        from hud_server import settings_api as _sa
+        cfg = _s._load_json("config.json") or {}
+        if isinstance(cfg, dict) and "claude_worker_lean" in cfg and "worker_lean" not in cfg:
+            return bool(cfg["claude_worker_lean"])
+        return bool(_sa.value("worker_lean", cfg))
+    except Exception:
+        return True
+
+
+def _lean_for(meta_or_worker_id: Any = None) -> bool:
+    """Return False for principal-class threads; otherwise fall back to _worker_lean()."""
+    if isinstance(meta_or_worker_id, dict):
+        meta = meta_or_worker_id
+    elif isinstance(meta_or_worker_id, str) and meta_or_worker_id:
+        try:
+            meta = _s._load_worker(meta_or_worker_id) or {}
+        except Exception:
+            meta = {}
+    else:
+        meta = {}
+    if _is_principal_class_thread(meta):
+        return False
+    return _worker_lean()
+
+
+_claude_lean = _worker_lean
+
+
+def _lean_drop_servers(config_paths: List[str], keep: List[str]) -> List[str]:
+    """MCP server names configured in the first readable JSON file of config_paths (keys of "mcpServers", else "servers", else "mcp"), minus `keep` (case-insensitive) and minus anything starting with "subway"."""
+    try:
+        keep_set = {str(k).lower() for k in (keep or []) if k}
+        for path in config_paths or []:
+            if not path:
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            servers = None
+            for key in ("mcpServers", "servers", "mcp"):
+                if isinstance(data.get(key), dict):
+                    servers = data[key]
+                    break
+            if not isinstance(servers, dict):
+                return []
+            return [
+                str(name)
+                for name in servers.keys()
+                if not str(name).lower().startswith("subway") and str(name).lower() not in keep_set
+            ]
+        return []
+    except Exception:
+        return []
 
 
 def _lent_mcp_file(worker_id: str, fmt: str, workdir: str = "") -> Optional[str]:
@@ -300,26 +400,68 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
                     permission_mode: str, prompt: str, max_budget_usd: Optional[float],
                     thread_id: str, worker_id: str = "", workdir: str = "",
                     isolate: bool = False, isolated: bool = False, session_id: str = "",
-                    role: str = "") -> List[str]:
+                    role: str = "", thread_kind: str = "",
+                    feature_route: Optional[Dict[str, Any]] = None,
+                    work_mode: str = "build") -> List[str]:
     """Translate a worker spec into the real flags of each agent CLI."""
-    skip_permissions = god or permission_mode == "auto_approve" or "terminal:full" in caps
-    safe = permission_mode == "auto_safe"
+    import mode_flags
+    _wmode = (work_mode or "build").strip().lower() or "build"
+    _is_plan = _wmode in ("plan", "explore")
+    _flags, _prefix, _native = mode_flags.native_flags(provider, permission_mode or "ask", _wmode, god)
+    if _prefix:
+        prompt = _prefix + prompt
+    if not _native and _wmode != "build":
+        prompt = prompt + "\nPlan only: do not edit files. Write your plan to plan/worker_plan.md."
+    skip_permissions = (god or permission_mode == "auto_approve" or "terminal:full" in caps) and not _is_plan
+    safe = (permission_mode == "auto_safe") and not _is_plan
     text = _s._safe_prompt(prompt, provider=provider)
+    _apply = (lambda c: __import__("railyard_route").apply_feature_args(c, provider, feature_route=feature_route)) if feature_route else (lambda c: c)
+    def _insert_flags(c: List[str], pflag: Optional[str] = None) -> List[str]:
+        if not _flags:
+            return c
+        out = list(c)
+        ins_at = out.index(pflag) if (pflag and pflag in out) else len(out)
+        i = 0
+        while i < len(_flags):
+            f = _flags[i]
+            v = _flags[i + 1] if (f.startswith("-") and i + 1 < len(_flags) and not _flags[i + 1].startswith("-")) else None
+            if v is not None:
+                if f in out:
+                    idx = out.index(f)
+                    if idx + 1 < len(out) and not out[idx + 1].startswith("-"):
+                        out[idx + 1] = v
+                    else:
+                        out.insert(idx + 1, v)
+                else:
+                    out[ins_at:ins_at] = [f, v]
+                    ins_at += 2
+                i += 2
+            else:
+                if f not in out:
+                    out.insert(ins_at, f)
+                    ins_at += 1
+                i += 1
+        return out
 
     if provider == "copilot":
         m = model if (model and model != "inherit") else "auto"
         wd = workdir or os.getcwd()
-        cmd = [bin_path or "copilot", "--model", m, "--add-dir", wd, "--sync-session=off", "--no-ask-user"]
+        cmd = [bin_path or "copilot", "--model", m, "--add-dir", wd]
+        if not (_is_principal_class_thread(thread_kind) or thread_id):
+            cmd.append("--sync-session=off")
+        cmd.append("--no-ask-user")
         if max_budget_usd is not None:
             # Copilot AI credits are cent-denominated (1 credit = $0.01); round up so a fractional USD cap is not weakened.
             cmd.extend(["--max-ai-credits", str(math.ceil(max_budget_usd * 100))])
         if effort and effort != "auto":  # Only send --reasoning-effort when the model actually has levels.
             cmd.extend(["--reasoning-effort", effort])
-        if permission_mode == "ask":
+        if permission_mode == "ask" and not _is_plan:
             cmd.append("--acp")
         else:
             # --stream on keeps -p output flowing; the session id lets the stall watchdog follow the events file.
             cmd.extend(["-p", text, "--output-format", "json", "--stream", "on"])
+            if thread_id:
+                cmd.extend(["--resume", thread_id])
             if session_id:
                 cmd.extend(["--session-id", session_id])
         if skip_permissions:
@@ -333,17 +475,25 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
                 cmd.append(f"--allow-tool=write({os.path.realpath(safe_workdir)}/**)")
             if "terminal:safe" in caps:
                 cmd.extend(f"--allow-tool=shell({command}:*)" for command in _s.AGY_SAFE_COMMANDS + _s.COPILOT_SANDBOXED_COMMANDS)
+        if _lean_for({"thread_kind": thread_kind} if thread_kind else worker_id):
+            cmd.append("--disable-builtin-mcps")
+            try:
+                _needs = (_s._load_worker(worker_id) or {}).get("needs") or []
+            except Exception:
+                _needs = []
+            for _srv in _lean_drop_servers([os.path.join(os.path.expanduser("~"), ".copilot", "mcp-config.json")], _needs):
+                cmd.extend(["--disable-mcp-server", _srv])
         _lent = _lent_mcp_file(worker_id, "copilot", workdir)
         if _lent:
             cmd.extend(["--additional-mcp-config", "@" + _lent])
-        return cmd
+        return _apply(_insert_flags(cmd, "-p"))
 
     if provider == "claude":
         cmd = [bin_path, "--model", model]
         if effort:  # Only send --effort when the model actually has levels.
             cmd.extend(["--effort", effort])
-        cmd.extend(["--output-format", "stream-json", "--verbose"])
-        _deny = ROLE_DISALLOWED_TOOLS.get(role_kind(role, caps, prompt), [])
+        cmd.extend(["--output-format", "stream-json", "--verbose", "--include-partial-messages"])
+        _deny = ROLE_DISALLOWED_TOOLS.get(role_kind(role, caps, prompt, thread_kind), [])
         if _deny:
             cmd.extend(["--disallowedTools", ",".join(_deny)])
         if thread_id:
@@ -352,27 +502,37 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
             cmd.append("--chrome")
         if max_budget_usd is not None:
             cmd.extend(["--max-budget-usd", str(max_budget_usd)])
+        _is_independent = _is_principal_class_thread(thread_kind)
+        if not _is_independent and worker_id:
+            try:
+                _is_independent = _is_principal_class_thread(_s._load_worker(worker_id) or {})
+            except Exception:
+                pass
         if skip_permissions:
             cmd.append("--dangerously-skip-permissions")
         else:
-            allowed: List[str] = []
-            if "files:read" in caps:
-                allowed.extend(["Read", "Glob", "Grep"])
-            if safe and "files:write" in caps:
-                allowed.extend(["Edit", "Write"])
-            if safe and "terminal:safe" in caps:
-                allowed.extend(["Bash(git status*)", "Bash(git diff*)", "Bash(git log*)", "Bash(pytest*)",
-                                "Bash(npm test*)", "Bash(python3 -m pytest*)", "Bash(python3 -m unittest*)"])
-            if allowed:
-                cmd.extend(["--allowedTools", ",".join(allowed)])
+            if not _is_independent:
+                allowed: List[str] = []
+                if "files:read" in caps:
+                    allowed.extend(["Read", "Glob", "Grep"])
+                if safe and "files:write" in caps:
+                    allowed.extend(["Edit", "Write"])
+                if safe and "terminal:safe" in caps:
+                    allowed.extend(["Bash(git status*)", "Bash(git diff*)", "Bash(git log*)", "Bash(pytest*)",
+                                    "Bash(npm test*)", "Bash(python3 -m pytest*)", "Bash(python3 -m unittest*)"])
+                if allowed:
+                    cmd.extend(["--allowedTools", ",".join(allowed)])
             # Anything outside that list is asked of the user through the permission relay.
             cmd.extend(["--permission-prompt-tool", "mcp__subway_permit__request", "--mcp-config", json.dumps(
                 {"mcpServers": {"subway_permit": {"command": sys.executable,
                                                   "args": [os.path.abspath(_s.__file__), "__permit_server", worker_id]}}})])
+        if _lean_for({"thread_kind": thread_kind} if thread_kind else worker_id):
+            # Only Subway (+ the permit relay and lent servers added via their own --mcp-config) instead of every MCP server the user has.
+            cmd.extend(["--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": {"subway": _subway_mcp_entry()}}), "--disable-slash-commands"])
         _lent = _lent_mcp_file(worker_id, "claude", workdir)
         if _lent:
             cmd.extend(["--mcp-config", _lent])
-        return cmd + ["--output-format", "stream-json", "--verbose", "-p", text]
+        return _apply(_insert_flags(cmd + ["--output-format", "stream-json", "--verbose", "--include-partial-messages", "-p", text], "-p"))
 
     if provider == "pi":
         # `pi` on PATH can resolve to the DeepAI Code Electron launcher, which is a GUI and
@@ -391,26 +551,65 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
             npx_bin = shutil.which("npx") or (shutil.which("npx.cmd") or shutil.which("npx.bat") if os.name == "nt" else None) or ("npx.cmd" if os.name == "nt" else "npx")
             pi_cmd = [npx_bin, "-y", "@earendil-works/pi-coding-agent"]
         cmd = pi_cmd + ["-p", text, "--mode", "json"]
+        if thread_id:
+            cmd.extend(["--session", thread_id])
         if model and model not in ("inherit", "auto", "default"):
-            # Zero-Theos Protection Guard:
-            # Bare 'glm-5.3' spends 3 Theos/req, while 'glm-5.3-flash' is 0 Theos (free/sponsored).
+            # An explicit model is passed exactly as asked; t_spin_worker validates it against live discovery.
             m = model
-            if m in ("glm-5.3", "deepai/glm-5.3"):
-                m = "deepai/glm-5.3-flash"
-            elif m in ("deepseek-v4", "deepai/deepseek-v4", "deepseek-v4.1", "deepai/deepseek-v4.1"):
-                m = "deepai/deepseek-v4.1-flash"
-            elif m in ("mimo-2.6", "deepai/mimo-2.6"):
-                m = "deepai/mimo-2.6-flash"
-            elif m in ("solar-mini", "deepai/solar-mini"):
-                m = "deepai/solar-mini-4"
             cmd.extend(["--model", m])
         # pi --thinking accepts off|minimal|low|medium|high|xhigh|max; fixed if docs disagree (cli.md --thinking <level>).
         if effort and effort != "auto":
             cmd.extend(["--thinking", effort])
-        return cmd
+        if _lean_for({"thread_kind": thread_kind} if thread_kind else worker_id):
+            cmd.extend(["--no-skills", "--no-prompt-templates"])
+            try:
+                _pi_dir = (_s.pi_env({}) or {}).get("PI_CODING_AGENT_DIR") or os.path.join(os.path.expanduser("~"), ".pi", "agent")
+            except Exception:
+                _pi_dir = os.path.join(os.path.expanduser("~"), ".pi", "agent")
+            try:
+                _needs = (_s._load_worker(worker_id) or {}).get("needs") or []
+            except Exception:
+                _needs = []
+            _drop = _lean_drop_servers(
+                [os.path.join(_pi_dir, "mcp.json"), os.path.join(os.path.expanduser("~"), ".pi", "agent", "mcp.json")],
+                _needs,
+            )
+            if _drop:
+                cmd.extend(["--exclude-tools", ",".join(f"mcp__{n}__*" for n in _drop)])
+        return _apply(_insert_flags(cmd, "-p"))
+
+    if provider == "apple":  # on-device model; the supervisor writes the prompt to stdin
+        return [bin_path or "apple_llm"] + _flags
+
+    if provider == "cursor":
+        cmd = [bin_path or "cursor-agent", "-p", text, "--output-format", "stream-json", "--trust", "--approve-mcps"]
+        if model and model != "auto":
+            cmd.extend(["--model", model])
+        if not _is_plan and ("files:write" in caps or skip_permissions):
+            cmd.append("--force")
+        elif _is_plan or ("files:write" not in caps and "terminal:safe" not in caps and "terminal:full" not in caps):
+            cmd.extend(["--mode", "ask"])
+        if thread_id:
+            cmd.extend(["--resume", thread_id])
+        return _apply(_insert_flags(cmd, "-p"))
+
+    if provider == "devin":  # its own print mode; without this branch it got the Antigravity argv and failed
+        cmd = [bin_path or "devin"] + (["--resume", thread_id] if thread_id else []) + ["-p", text]
+        cmd.extend(["--respect-workspace-trust", "false"])  # print mode can't answer the trust prompt
+        if model and model not in ("auto", "default", "inherit"):
+            with contextlib.suppress(Exception):
+                import provider_lines as _pl
+                model = _pl._cli_variant("devin", model, effort)
+            cmd.extend(["--model", model])
+        if not _is_plan:
+            if skip_permissions:
+                cmd.extend(["--permission-mode", "dangerous"])
+            elif "files:write" in caps:
+                cmd.extend(["--permission-mode", "accept-edits"])
+        return _apply(cmd)  # a worker's caps set Devin's permission mode, not the chat-level flags
 
     if provider == "opencode":
-        return [bin_path, "acp"]
+        return [bin_path, "acp"] + (_flags if _is_plan else [])
 
     cp = next((p for p in _s.load_custom_providers() if p["id"] == provider), None)
     if cp:
@@ -419,10 +618,10 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
         raw_args = list(cp.get("args") or [])
         if model and cp.get("model_args"):
             raw_args.extend(cp.get("model_args") or [])
-        cmd = [exe]
+        cmd = [exe] + _flags
         for a in raw_args:
             cmd.append(str(a).replace("{prompt}", text).replace("{model}", model or ""))
-        return cmd
+        return _apply(cmd)
 
     cmd = [bin_path, "--print", text, "--output-format", "stream-json", "--print-timeout", "0"]
     if model and model != "inherit":
@@ -444,12 +643,15 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
         cmd.extend(["--conversation", thread_id])
     if skip_permissions:
         cmd.append("--dangerously-skip-permissions")
+        _flags = [f for i, f in enumerate(_flags) if not (f == "--mode" or (i > 0 and _flags[i - 1] == "--mode"))]
     elif safe:
         if "files:write" in caps:
             cmd.extend(["--mode", "accept-edits"])
+        else:
+            _flags = [f for i, f in enumerate(_flags) if not (f == "--mode" or (i > 0 and _flags[i - 1] == "--mode"))]
         if "terminal:safe" in caps:  # Anything else pauses the worker and asks the user.
             cmd.extend(["--settings", json.dumps({"permissions": {"allow": [f"command({c})" for c in _s.AGY_SAFE_COMMANDS]}})])
-    return cmd
+    return _apply(_insert_flags(cmd, "--print"))
 
 
 _s._worker_command = _worker_command
@@ -468,11 +670,76 @@ def _coerce_sandbox_policy(raw: Any) -> Optional[Any]:
         return raw
     if isinstance(raw, dict):
         kwargs = dict(raw)
-        for tuple_field in ("writable_roots", "allow_domains", "excluded_commands"):
+        for tuple_field in ("writable_roots", "allow_domains", "excluded_commands", "read_roots", "local_allow_ports"):
             if tuple_field in kwargs and isinstance(kwargs[tuple_field], list):
                 kwargs[tuple_field] = tuple(kwargs[tuple_field])
         return sandbox.SandboxPolicy(**kwargs)
     return raw
+
+
+def _resolve_store_read_roots() -> Tuple[str, ...]:
+    """Resolve read-only roots for provider session stores.
+
+    Sources: manifest reader roots (manifest.readers.SOURCES and reader module
+    SOURCE declarations via manifest.sources) plus transplant/provider_data.json
+    db_sig dirs. Roots are expanded, globbed, realpathed, deduped, existing-only.
+    """
+    candidates: List[str] = []
+
+    try:
+        from manifest.sources import expand_store_patterns, reader_specs
+
+        for spec in reader_specs().values():
+            roots = spec.get("roots") or []
+            for pat in expand_store_patterns(list(roots)):
+                if any(ch in pat for ch in "*?["):
+                    try:
+                        candidates.extend(glob.glob(pat))
+                    except OSError:
+                        pass
+                else:
+                    candidates.append(pat)
+    except Exception:
+        pass
+
+    try:
+        from manifest.sources import expand_store_patterns
+
+        pd_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "transplant", "provider_data.json")
+        with open(pd_path, "r", encoding="utf-8") as fh:
+            pd = json.load(fh)
+        db_sig = pd.get("db_sig") if isinstance(pd, dict) else None
+        if isinstance(db_sig, dict):
+            for entry in db_sig.values():
+                if not isinstance(entry, dict):
+                    continue
+                raw_dir = entry.get("dir")
+                if isinstance(raw_dir, list) and raw_dir and all(isinstance(p, str) for p in raw_dir):
+                    from transplant.engine import _expand_dir
+                    candidates.append(_expand_dir(raw_dir))
+                elif isinstance(raw_dir, str) and raw_dir:
+                    candidates.extend(expand_store_patterns([raw_dir]))
+    except Exception:
+        pass
+
+    seen: set[str] = set()
+    out: List[str] = []
+    for p in candidates:
+        if not isinstance(p, str) or not p.strip():
+            continue
+        expanded = os.path.expanduser(p.strip())
+        try:
+            rp = os.path.realpath(expanded)
+        except OSError:
+            continue
+        if not os.path.exists(rp):
+            continue
+        norm = os.path.normcase(os.path.normpath(rp))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        out.append(rp)
+    return tuple(out)
 
 
 def resolve_worker_sandbox_policy(
@@ -483,6 +750,7 @@ def resolve_worker_sandbox_policy(
     peer_relation: str = "own",
     requested: Any = None,
     provider: str = "",
+    capabilities: Optional[List[str]] = None,
 ) -> Optional[Any]:
     """Resolve and clamp the SandboxPolicy for a worker from settings and peer/local context."""
     import sandbox
@@ -512,12 +780,18 @@ def resolve_worker_sandbox_policy(
 
     req_policy = _coerce_sandbox_policy(requested)
 
+    cap_set = {str(c).strip() for c in (capabilities or []) if str(c).strip()}
+    store_read = "stores:read" in cap_set
+    store_roots: Tuple[str, ...] = _resolve_store_read_roots() if store_read else ()
+
     if not from_link and not peer_sandbox:
-        if exec_default == "off" and state_mode == "live" and req_policy is None:
+        if exec_default == "off" and state_mode == "live" and req_policy is None and not store_read:
             return None
 
     local_ports = (11434,) if str(provider or "").strip().lower() == "local" else ()
     floor_exec = (str(peer_sandbox).strip() or "os") if (from_link or peer_sandbox) else exec_default
+    if store_read and sandbox.EXEC_MODE_RANKS.get(floor_exec, 0) < sandbox.EXEC_MODE_RANKS["os"]:
+        floor_exec = "os"
     host_floor = sandbox.SandboxPolicy(
         exec_sandbox=floor_exec,
         net_policy=net_default,
@@ -526,7 +800,26 @@ def resolve_worker_sandbox_policy(
         allow_domains=allow_domains,
         unsandboxed_fallback=unsandboxed_fallback,
         local_allow_ports=local_ports,
+        read_roots=store_roots,
     )
+
+    # Ensure granted store roots survive clamp_policy's host-floor intersection.
+    if store_roots:
+        if req_policy is None:
+            req_policy = sandbox.SandboxPolicy(read_roots=store_roots)
+        else:
+            merged = tuple(dict.fromkeys(tuple(getattr(req_policy, "read_roots", ()) or ()) + store_roots))
+            try:
+                req_policy = sandbox.SandboxPolicy(**{**req_policy.__dict__, "read_roots": merged})
+            except Exception:
+                # Fallback: rebuild with dataclasses-like field copy
+                import dataclasses as _dc
+
+                if _dc.is_dataclass(req_policy):
+                    req_policy = _dc.replace(req_policy, read_roots=merged)
+                else:
+                    req_policy.read_roots = merged  # type: ignore[attr-defined]
+
     return sandbox.clamp_policy(
         host_floor,
         req_policy,
@@ -581,16 +874,24 @@ def apply_sandbox_to_cmd(
         for k in allowed_keys:
             if k in env:
                 merged_env[k] = env[k]
+        _gc = sandbox.worker_git_config(workdir)
+        if _gc:
+            merged_env["GIT_CONFIG_GLOBAL"] = _gc
     else:
+        _gc = ""
         merged_env = dict(env)
     state_mode = getattr(policy, "state_mode", None)
     if provider == "copilot" and "--sandbox" in cmd and state_mode != "dry_run":
-        _, env_overrides = sandbox.wrap_command(list(cmd), policy, workdir, proxy_port=proxy_port)
+        _, env_overrides = sandbox.wrap_command(
+            list(cmd), policy, workdir, proxy_port=proxy_port, git_config_path=_gc or None
+        )
         if env_overrides:
             merged_env.update(env_overrides)
         return list(cmd), merged_env
 
-    wrapped_cmd, env_overrides = sandbox.wrap_command(list(cmd), policy, workdir, proxy_port=proxy_port)
+    wrapped_cmd, env_overrides = sandbox.wrap_command(
+        list(cmd), policy, workdir, proxy_port=proxy_port, git_config_path=_gc or None
+    )
     if env_overrides:
         merged_env.update(env_overrides)
     return list(wrapped_cmd), merged_env
@@ -736,6 +1037,7 @@ def _thin_brief_warning(prompt: Optional[str], capabilities: Optional[List[str]]
 _CODE_PACKET_MODES = ("off", "warn", "require", "auto")
 _CODE_EXEMPT_ROLE_RE = re.compile(
     r"research|review|audit|plan|investigat|analys|verif|measure|orchestrat|\blead\b|coordinator|ping", re.I)
+_CODE_BUILDER_ROLE_RE = re.compile(r"build|fix|\bland|implement", re.I)  # "Builder: Verify & Land" still builds.
 
 
 def _code_packet_mode() -> str:
@@ -755,7 +1057,7 @@ def _code_packet_refusal(role: Optional[str], prompt: Optional[str], capabilitie
     mode = mode or _code_packet_mode()
     if mode not in ("require", "auto"):
         return ""
-    if mode == "auto" and _CODE_EXEMPT_ROLE_RE.search(role or ""):
+    if mode == "auto" and _CODE_EXEMPT_ROLE_RE.search(role or "") and not _CODE_BUILDER_ROLE_RE.search(role or ""):
         return ""
     if not _thin_brief_warning(prompt, capabilities):
         return ""
@@ -838,8 +1140,12 @@ def retry_swarm_pending(force: bool = False) -> List[str]:
     return notes
 
 
-def token_cap_for(max_tokens, mode=None, lo=None, hi=None):
-    """(cap, note) for a new worker under the worker_budget_mode setting: none | auto | range."""
+def token_cap_for(max_tokens, mode=None, lo=None, hi=None, independent=False):
+    """(cap, note) for a new worker under the worker_budget_mode setting: none | auto | range.
+
+    Independent threads are peers of the principal: their own requested budget stands,
+    never clamped to the Settings worker range.
+    """
     if mode is None:
         try:
             from hud_server import settings_api as _settings
@@ -850,6 +1156,8 @@ def token_cap_for(max_tokens, mode=None, lo=None, hi=None):
             mode = "auto"
     mode = str(mode or "auto").strip().lower()
     asked = max(0, int(max_tokens or 0))
+    if independent:
+        return asked, ""
     if mode == "none":
         return 0, ("token cap removed (Settings: no cap)" if asked else "")
     if mode != "range":
@@ -898,6 +1206,66 @@ def _git_branch_label(path: str) -> str:
         return ""
 
 
+def _pattern_auto() -> bool:
+    """workflow_pattern_mode: auto (every plain worker) or explicit (only pattern= or /slash)."""
+    try:
+        from hud_server import settings_api
+        return str(settings_api.value("workflow_pattern_mode") or "auto") != "explicit"
+    except Exception:
+        return True
+
+
+def _bad_reason(model: str) -> str:
+    """Why _model_is_bad says this model is down, in one short phrase, for the swap note."""
+    try:
+        import local_models as _lm
+        st = _lm._bad_state()
+        entry = _lm._match_prepared(st["bad"], model) or _lm._match_prepared(st["cool"], model)
+        if isinstance(entry, dict):
+            r = str(entry.get("reason") or "").strip().replace("\n", " ")[:120]
+            if r:
+                return f"it was marked down: {r}"
+        if model in st["oc"] or (model.split("/", 1)[1] if "/" in model else model) in st["oc"]:
+            return "its free allowance is used up"
+    except Exception:
+        pass
+    return "it is rate-limited or exhausted"
+
+
+def _probe_live(provider: str, model: str) -> bool:
+    """One cheap real call before trusting a 'down' mark. OpenCode CLI only; other providers return False."""
+    if provider != "opencode" or not shutil.which("opencode"):
+        return False
+    try:
+        r = subprocess.run(["opencode", "run", "-m", model if "/" in model else f"opencode/{model}", "reply ok"],
+                           capture_output=True, text=True, timeout=25)
+    except Exception:
+        return False
+    return r.returncode == 0 and "error" not in (r.stdout + r.stderr).lower()
+
+
+def _healthy_sibling(provider: str, model: str) -> str:
+    """Another model of the same provider that is not marked bad, or ''. Lists come from the probes already used by routing."""
+    try:
+        if provider == "opencode":
+            pool = list(_s._opencode_models() or [])
+        elif provider == "copilot":
+            pool = [m.get("model") for m in (_s._copilot_models() or []) if isinstance(m, dict)]
+        elif provider == "antigravity":
+            pool = [m.get("model") or m.get("id") for m in (_s._antigravity_models(block=False) or []) if isinstance(m, dict)]
+        elif provider == "pi":
+            pool = [m.get("id") or m.get("model") for m in (_s._pi_models(block=False) or []) if isinstance(m, dict)]
+        elif provider == "cursor":
+            pool = [m for m in (_s._cursor_models(block=False) or []) if isinstance(m, str)]
+        else:
+            return ""
+    except Exception:
+        return ""
+    ok = [m for m in pool if m and m != model and not _s._model_is_bad(m)]
+    # Closest name first (same family/tier), so a cheap model is not swapped for a premium one.
+    return max(ok, key=lambda m: len(os.path.commonprefix([m, model])), default="")
+
+
 def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "main",
                   project_dir: str = "", timeout_seconds: int = getattr(_s, "DEFAULT_WORKER_TIMEOUT", 3600), effort: str = "auto",
                   mode: str = "standard", model: str = "", permission_mode: str = "",
@@ -910,6 +1278,7 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
                   then: str = "", review: str = "",
                   needs: Optional[List[str]] = None,
                   skills: Optional[List[str]] = None,
+                  features: Optional[List[str]] = None,
                   wait: bool = False, wait_timeout_seconds: int = 0,
                   doctor: str = "", doctor_budget: int = 0,
                   units: Optional[List[Dict[str, Any]]] = None,
@@ -917,12 +1286,16 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
                   lane: str = "", kind: str = "",
                   session_id: str = "", session_sender: str = "",
                   peer_sandbox: str = "", peer_relation: str = "own",
-                  sandbox_policy: Any = None) -> str:
+                  sandbox_policy: Any = None, thread_kind: str = "",
+                  pattern: str = "", allowed_files: Optional[List[str]] = None, fork: bool = False,
+                  fresh: bool = False, steps: Optional[List[Dict[str, Any]]] = None,
+                  work_mode: str = "") -> str:
     """Queue a worker for user approval. Agents can request workers, but only the user can launch them.
 
     wait=True makes this the native subagent shape: the call returns when the worker is done,
     with the worker's own report, instead of leaving the caller to look for it later.
     """
+    _tool_steps = steps
     if session_id and session_sender:
         try:
             from hud_server import session_quota as _sq
@@ -944,7 +1317,27 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
                         f"'{session_id}'. No provider call was made. Both sides were notified via the session.")
         except Exception:
             return f"Error: could not verify lending cap for session '{session_id}'; refusing to dispatch."
-    max_tokens, _cap_note = token_cap_for(max_tokens)
+    _heal_pid = ""
+    _heal_attempt = 0
+    _heal_note = ""
+    if not fresh and not re.search(r"doctor|review|land", role or "", re.I):
+        try:
+            from workers.spin_lineage import apply_lineage, find_parent
+            from workers.outcomes import _all_workers as _aw; _recent = _aw()
+            _parent = find_parent(role, prompt, project_dir, _recent)
+            if _parent is not None:
+                _lkw, _heal_note, _refuse = apply_lineage(
+                    _parent, {"prompt": prompt, "max_tokens": max_tokens}
+                )
+                if _refuse:
+                    return _refuse
+                prompt = _lkw["prompt"]
+                max_tokens = _lkw["max_tokens"]
+                _heal_pid = str(_lkw.get("_heal_parent") or "")
+                _heal_attempt = int(_lkw.get("_heal_attempt") or 0)
+        except Exception:
+            pass
+    max_tokens, _cap_note = token_cap_for(max_tokens, independent=_is_principal_class_thread(thread_kind))
     if station:
         import peers as _peers
         det = _s._detected_chat()
@@ -982,12 +1375,39 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         return "Error: role and prompt are required."
     if project_dir and not os.path.isdir(os.path.expanduser(project_dir)):
         return f"[ERROR] project_dir does not exist: {project_dir}"
-    from hud_server import settings_api as _shapes
-    if not _unit_step and str(_s._self_id() or "").startswith("worker_") and not _shapes.shape_enabled("tree"):
+    from workers import shapes as _shapes
+    if not _unit_step and str(_s._self_id() or "").startswith("worker_") and not _shapes.enabled("tree"):
         return "Error: sub-workers (tree shape) are turned off in Settings > Workers > Delegation."
-    if str(then or "").strip() not in ("", "[]") and not _shapes.shape_enabled("pipeline"):
+    if str(then or "").strip() not in ("", "[]") and not _shapes.enabled("pipeline"):
         return "Error: then= chains (pipeline shape) are turned off in Settings > Workers > Delegation."
     original_prompt = prompt
+    wf_pat: Dict[str, Any] = {"name": "feature_build", "reason": "", "tuned": False}
+    _wf_applied = False
+    norm_allowed_files: List[str] = []
+    try:
+        from workers import patterns as _w_patterns
+        wf_pat = _w_patterns.route_workflow_pattern(original_prompt or "", role=role, explicit_pattern=pattern or "")
+        _explicit_wf = bool((pattern or "").strip()) or bool(re.match(r"^\s*/(?:pattern:)?[a-zA-Z0-9_-]+\b", original_prompt or ""))
+        # Auto mode: every plain worker gets its pattern's defaults. Thread runs, units, swarms and landers
+        # (direct, non-isolated by design) keep what they were given.
+        _wf_applied = _explicit_wf or (_pattern_auto() and not units and not _unit_step and not thread
+                                       and not thread_kind and not swarm_id
+                                       and not re.search(r"\bland", str(role or ""), re.I))
+        if _wf_applied:
+            if _explicit_wf and not isolate and wf_pat.get("isolate"):  # auto mode never forces isolation
+                isolate = True
+            if not max_tokens and wf_pat.get("max_tokens"):
+                max_tokens = int(wf_pat["max_tokens"])
+            if not max_tool_calls and wf_pat.get("max_tool_calls"):
+                max_tool_calls = int(wf_pat["max_tool_calls"])
+            if effort == "auto" and wf_pat.get("effort"):
+                effort = str(wf_pat["effort"])
+            if not review and wf_pat.get("review") and not units and (_explicit_wf or (isolate and not str(then or "").strip(" []"))):
+                review = "auto"
+        if allowed_files:
+            norm_allowed_files = _w_patterns.derive_allowed_files(target_files=allowed_files)
+    except Exception:
+        pass
     try:
         steps = _s._parse_trigger_steps(then)
         review_step = _s._review_trigger_step(review)
@@ -1073,6 +1493,21 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         isolate = True  # Unit chains always run isolated; each unit lands by merge before the next starts.
         if steps or then or review:
             return "Error: units cannot be combined with then or review."
+        clean_units, clean_err = _units.validate_units(units)
+        if clean_err:
+            return f"Error: {clean_err}"
+        for _ui, _u in enumerate(clean_units, start=1):
+            _ucode = _u.get("code") or []
+            if _ucode:
+                # Later units may name files an earlier unit creates: a missing file re-resolves when the unit starts.
+                _ufailed = [c for c in _ucode if not _s._extract_code_item(c, cwd) and (_ui == 1 or os.path.exists(
+                    os.path.join(cwd, c.rsplit(":", 1)[0] if ":" in os.path.basename(c) else c)))]
+                if _ufailed:
+                    return (
+                        f"Error: unit {_ui}: could not resolve code names: "
+                        f"{', '.join(str(f) for f in _ufailed)}. "
+                        "Use path:symbol, path:LINE, path:START-END, or a bare path to a file under 400 lines."
+                    )
         unit_plan, unit_err = _units.plan(units, cwd, max_tool_calls=int(max_tool_calls or 0))
         if unit_err:
             return f"Error: {unit_err}"
@@ -1099,7 +1534,42 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
 
     file_hashes: Dict[str, str] = {}
     code_ranges: Dict[str, List[List[int]]] = {}
-    if not code and "files:write" in (capabilities or []):
+    try:
+        if _s._load_json("config.json").get("worker_self_improve", "suggest") != "off" and not thread_kind:  # threads: no lessons
+            _f_mentioned = re.findall(r"[\w./-]+\.(?:py|js|ts|tsx|css|html|md)\b", prompt or "")
+            if code:
+                _f_mentioned.extend([str(c).split(":")[0] for c in code if c])
+            import workers.prompts as _w_prompts
+            prompt = _w_prompts.inject_lessons_into_prompt(prompt or "", task_kind="coding", files=_f_mentioned)
+    except Exception:
+        pass
+    try:
+        from hud_server import settings_api as _sa_k3
+        if _sa_k3.value("skill_suggest", _s._load_json("config.json") or {}) and not re.search(r"doctor|review|land", role or "", re.I):
+            import skills as _sk
+            _sugg = _sk.suggest_for(prompt or "", limit=3, project_dir=cwd)
+            if _sugg:
+                prompt = (prompt or "") + "\n\n[SUBWAY SKILLS] These installed skills may fit this task; load one with borrow_skill(name, line) only if it helps:\n" + "\n".join(f"- {x['name']} ({x['line']}): {x['description']}" for x in _sugg)
+    except Exception:
+        pass
+    try:
+        if _lean_for({"thread_kind": thread_kind}):
+            import mcp_hub
+            _names = sorted({str(s.get("name") or s.get("key") or "") for s in (mcp_hub.list_servers(cwd) or []) if isinstance(s, dict)} - {"", "subway"})[:30]
+            if _names:
+                prompt = (prompt or "") + "\n\n[SUBWAY MCP] Other MCP servers load on demand, no setup: hub_tools(server) lists its tools, hub_call(server, tool, arguments) runs one (read-only tools are automatic; writes ask the user). Servers: " + ", ".join(_names) + ". Skills: borrow_skill(name); list_skills to search."
+    except Exception:
+        pass
+    _steps_norm = None
+    if _tool_steps:
+        from workers import steps as _steps_mod
+        try:
+            _steps_norm = _steps_mod.normalize(_tool_steps)
+        except ValueError as e:
+            return f"Error: steps: {e}"
+        if _steps_norm:
+            prompt = (prompt or "") + "\n\n" + _steps_mod.render(_steps_norm)
+    if not code:
         code = _auto_code_items(prompt or "", cwd) or None
     if code is not None:
         packet_pieces = []
@@ -1155,6 +1625,38 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
             sk_text = sk_text[:48000] + "\n[borrowed skills truncated to 48000 chars]"
         prompt = f"{prompt}\n\n=== BORROWED SKILLS ===\n\n{sk_text}"
 
+    features_auto = False
+    if not features:
+        import railyard_route
+        features = railyard_route.default_features(provider, str(wf_pat.get("name") or ""), role, prompt) or None
+        if features:
+            features_auto = True
+
+    feature_notes: List[str] = []
+    feature_route: Optional[Dict[str, Any]] = None
+    if features:
+        import railyard_route
+        r = railyard_route.select_route(
+            features,
+            provider,
+            explicit_provider=provider not in ("", "auto"),
+            budget=max_budget_usd,
+            max_tokens=int(max_tokens or 0),
+            max_seconds=int(max_seconds or 0),
+            permission_mode=permission_mode,
+            launcher=_s._self_id(),
+            identity=role,
+        )
+        feature_route = r
+        if provider in ("", "auto") and r["provider"] != provider:
+            provider = r["provider"]
+        if r["prompt_text"]:
+            prompt = f"{prompt}\n\n{r['prompt_text']}"
+        feature_notes = r["notes"]
+        if feature_notes:
+            note_str = "; ".join(feature_notes)
+            route_reason = f"{route_reason}; {note_str}".strip("; ") if route_reason else note_str
+
     if attachments:
         from hud_server import attachments as _attach
         paths, err = _attach.validate(attachments)
@@ -1174,6 +1676,9 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         import mcp_hub as _mcp_hub_auto
         _specs = _mcp_hub_auto.discover_servers(project_dir=cwd) or {}
         _skip = {"github", "desktop", "pdf", "paper", "linear"}
+        # Match the user's brief only: the appended [SUBWAY MCP] note lists every server by name.
+        from workers.prompts import _strip_standing_rules_and_code as _strip_brief
+        _brief_only = _strip_brief(prompt or "")
         _names = set()
         for _key, _spec in _specs.items():
             for _cand in (_key, (_spec or {}).get("name"), (_spec or {}).get("key")):
@@ -1182,7 +1687,7 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         for _name in sorted(_names):
             if str(_name).lower() in _skip:
                 continue
-            if re.search(rf"\b{re.escape(_name)}\b", prompt or "", re.I):
+            if re.search(rf"\b{re.escape(_name)}\b", _brief_only, re.I):
                 needs = list(needs or [])
                 if _name not in needs:
                     needs.append(_name)
@@ -1224,6 +1729,10 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
     permission_mode = permission_mode or _s.get_permission_mode(_s._self_id())
     if permission_mode not in _s.PERMISSION_MODES:
         return f"Error: unknown permission_mode '{permission_mode}'. Must be one of {', '.join(_s.PERMISSION_MODES)}."
+    import settings_layers
+    work_mode = (work_mode or "").strip().lower() or settings_layers.get_setting("work_mode", _s._self_id(), default="build")
+    if work_mode not in ("plan", "explore", "build"):
+        return f"Error: unknown work_mode '{work_mode}'. Must be 'plan', 'explore', or 'build'."
     selected_mode = (mode or "standard").lower()
     if selected_mode not in ("standard", "god"):
         return f"Error: unknown mode '{mode}'. Must be 'standard' or 'god'."
@@ -1232,30 +1741,41 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         selected_provider, selected_mode = "auto", "god"
     selected_provider = {"claude-code": "claude", "opencode2": "opencode", "agy": "antigravity", "ollama": "local", "github-copilot": "copilot"}.get(selected_provider, selected_provider)
     custom_map = {p["id"]: p for p in _s.load_custom_providers()}
-    valid_providers = ("auto", "claude", "opencode", "antigravity", "local", "copilot", "pi") + tuple(custom_map.keys())
+    valid_providers = ("auto", "claude", "opencode", "antigravity", "local", "copilot", "pi", "cursor", "apple") + tuple(custom_map.keys())
     if selected_provider not in valid_providers:
         # Derive the message from the list actually accepted, so a provider can never be
         # valid but invisible (pi was, which made the error actively misleading).
         choices = [p for p in valid_providers if p != "auto"] + ["god"]
         return (f"Error: unknown provider '{provider}'. Must be 'auto', " +
                 ", ".join(f"'{c}'" for c in choices[:-1]) + f", or '{choices[-1]}'.")
+    cfg = _s._load_json("config.json")
+    _agent_worker_id = _s.live_worker_id()
+    from workers import deny as _deny
+    _deny_providers, _deny_models = _deny.lists(cfg)
+    if selected_provider != "auto" and selected_provider in _deny_providers:
+        return f"Error: {selected_provider} is on the spin deny-list (Settings -> Workers); pick another provider/model."
+    if model and any(part in model.lower() for part in _deny_models):
+        return f"Error: {model} is on the spin deny-list (Settings -> Workers); pick another provider/model."
     if selected_provider != "auto" and model:
         ok, valid_model, err = _s._validate_model_for_provider(selected_provider, model)
         if not ok:
             return err
         model = valid_model
-    cfg = _s._load_json("config.json")
     is_god_mode = selected_mode == "god" or cfg.get("god_mode") is True
     if is_god_mode:
         selected_mode = "god"
 
     # Permissions come from an explicit request, never from words in a prompt.
     if capabilities is None:
-        capabilities = ["files:read", "files:write", "terminal:safe"]
+        try:
+            from workers import patterns as _w_patterns
+            capabilities = list(_w_patterns.derive_minimal_capabilities(role=role, prompt=original_prompt or "", pattern_cfg=wf_pat))
+        except Exception:
+            capabilities = ["files:read", "files:write", "terminal:safe"]
         p_low = f"{role} {prompt}".lower()
-        if _s._has_any(p_low, ["browser", "chrome", "scrape", "dom", "ui test", "e2e"]):
+        if _s._has_any(p_low, ["browser", "chrome", "scrape", "dom", "ui test", "e2e"]) and "browser" not in capabilities:
             capabilities.append("browser")
-        if _s._has_any(p_low, ["mcp", "database", "sql"]):
+        if _s._has_any(p_low, ["mcp", "database", "sql"]) and "mcp" not in capabilities:
             capabilities.append("mcp")
     if hub_needs and "mcp" not in capabilities:
         capabilities.append("mcp")
@@ -1264,7 +1784,7 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
     if is_lead:
         if "mcp" not in capabilities:
             capabilities.append("mcp")
-        if "subagents" in capabilities and "files:write" in capabilities:
+        if "subagents" in capabilities and "files:write" in capabilities and not _is_principal_class_thread(thread_kind):
             # An orchestrator/lead delegates to sub-workers; strip files:write so it cannot bypass delegation
             capabilities = [c for c in capabilities if c != "files:write"]
     unknown = [c for c in capabilities if c not in _s.VALID_CAPABILITIES]
@@ -1283,12 +1803,27 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         if reviewer:
             if _s._WORKER_READING_RULE not in prompt:
                 prompt = f"{prompt.rstrip()}\n\n{_s._WORKER_READING_RULE}"
+                if "mcp" in (capabilities or []):
+                    prompt += " With Subway MCP, batch several reads into one run_script call."
+        elif _is_principal_class_thread(thread_kind):
+            pass  # principal-equal: its brief carries the principal rules, not lead/worker ones
         elif is_lead:
             orch_rules = getattr(_s, "_ORCHESTRATOR_RULES", None)
-            if orch_rules and orch_rules not in prompt:
+            if orch_rules and orch_rules not in prompt and not thread:  # a resumed chat already has them
                 prompt = f"{prompt.rstrip()}\n\n{orch_rules}"
         elif _s._WORKER_STANDING_RULES not in prompt:
             prompt = f"{prompt.rstrip()}\n\n{_s._WORKER_STANDING_RULES}"
+        if "mcp" in (capabilities or []):
+            _cm_line = "Code Mode: two or more Subway calls in a row go in ONE run_script call."
+            if _cm_line not in prompt:
+                prompt = f"{prompt.rstrip()}\n\n{_cm_line}"
+        if "mcp" in (capabilities or []) and "run_script" not in prompt:
+            _cm = "safe"
+            with contextlib.suppress(Exception):
+                from hud_server import settings_api as _sa
+                _cm = _sa.value("code_mode")
+            if _cm != "off":
+                prompt = f"{prompt.rstrip()}\n\nCode Mode (default): make every Subway call through run_script from the first one."
         if capabilities and "subagents" in capabilities:
             lead_rule = "Leads: never run shell wait or poll loops; wait with await_worker, or one collect_reports(wait=True) or watch_workers call; never paste large code or logs into your own context."
             if lead_rule not in prompt:
@@ -1296,8 +1831,15 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
 
     complexity = _s.estimate_complexity(prompt, role)
     chosen_effort = (effort or "auto").lower()
-    if chosen_effort == "auto":
-        chosen_effort = complexity["effort"]
+    if chosen_effort == "auto":  # an effort suffix the model offers (gemini-4-neon-low) wins over the estimate
+        _sfx = str(model or "").rsplit("-", 1)[-1].lower() if "-" in str(model or "") else ""
+        _lv = []
+        if _sfx in _s.LADDER:
+            _lv = (_s.effort_levels(provider or "", str(model or ""))
+                   or _s.effort_levels(provider or "", str(model).rsplit("-", 1)[0]) or [])
+        # A tier the caller named in the id (gemini-4-carbon-medium) is kept: when the levels can't be
+        # looked up, the named suffix still wins over the estimate instead of being swapped for "low".
+        chosen_effort = _sfx if (_sfx in _s.LADDER and (_sfx in _lv or not _lv)) else complexity["effort"]
     if chosen_effort not in _s.LADDER:
         return f"Error: unknown effort '{effort}'. Must be 'auto' or one of: {', '.join(_s.LADDER)}."
     if is_god_mode:
@@ -1305,7 +1847,10 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
 
     opencode_bin = _s.find_opencode_binary()
     copilot_bin = _s.find_copilot_binary()
-    cursor_bin = getattr(_s, "find_cursor_binary", lambda: None)()
+    # Workers run the cursor-agent CLI; find_cursor_binary() finds the editor app, which ignores -p.
+    from binary_discovery import _which_win as _ww
+    cursor_bin = os.environ.get("CURSOR_AGENT_BIN") or _ww("cursor-agent") or next(
+        (c for c in (os.path.join(os.path.expanduser("~"), ".local", "bin", "cursor-agent"),) if os.path.exists(c)), None)
     devin_bin = getattr(_s, "find_devin_binary", lambda: None)()
     binaries = {
         "claude": _s.find_claude_binary(),
@@ -1315,6 +1860,7 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         "copilot": copilot_bin,
         "pi": getattr(_s, "find_pi_binary", lambda: None)(),
         "cursor": cursor_bin,
+        "apple": os.environ.get("APPLE_LLM_BIN") or next((c for c in (os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "apple_llm", "apple_llm"),) if os.path.exists(c)), None),
         "devin": devin_bin,
     }
     for cid, cp in custom_map.items():
@@ -1333,9 +1879,19 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
     if policy["error"]:
         return policy["error"]
     if selected_provider != "auto" and not model:
-        model = next((p["model"] for p in route["picks"] if p["provider"] == selected_provider), "")
+        model = next((p["model"] for p in route["picks"] if p["provider"] == selected_provider and not _deny.is_denied(p["provider"], p["model"], cfg)), "")
     if selected_provider == "auto":
         candidates = [p for p in route["picks"] if binaries.get(p["provider"])]
+        if _deny_providers or _deny_models:
+            _allowed_candidates = [
+                p for p in candidates
+                if str(p.get("provider") or "").lower() not in _deny_providers
+                and not any(part in str(p.get("model") or "").lower() for part in _deny_models)
+            ]
+            if candidates and not _allowed_candidates:
+                _denied_choice = str(candidates[0].get("model") or candidates[0].get("provider") or provider)
+                return f"Error: {_denied_choice} is on the spin deny-list (Settings -> Workers); pick another provider/model."
+            candidates = _allowed_candidates
         if not candidates:
             return "Error: no agent available for this task. " + route["reason"]
     else:
@@ -1367,6 +1923,18 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
     thread_id = ""
     if thread:
         try:
+            import spawn_thread as _st
+            _tkey = thread.strip().lstrip("@")
+            _treg = _st.registry()
+            _tmatch = _tkey in _treg or any(
+                (e.get("name") or "").lower() == _tkey.lower() for e in _treg.values()
+            )
+            if _tmatch:
+                return (f"Error: '{thread}' is a Subway thread, not a chat. "
+                        f"Use thread_send(thread='{thread}', text=...) to give it work, or spin_thread for a new one.")
+        except Exception:
+            pass
+        try:
             thread_chat = _s.resolve(thread, strict=True)
         except ValueError as e:
             return f"Error: {e}"
@@ -1391,15 +1959,11 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
     elif selected_provider == "copilot":
         target_model = target_model or "auto"
     elif selected_provider == "pi":
-        if target_model in ("glm-5.3", "deepai/glm-5.3"):
-            target_model = "deepai/glm-5.3-flash"
-        elif target_model in ("deepseek-v4", "deepai/deepseek-v4", "deepseek-v4.1", "deepai/deepseek-v4.1"):
-            target_model = "deepai/deepseek-v4.1-flash"
-        elif target_model in ("mimo-2.6", "deepai/mimo-2.6"):
-            target_model = "deepai/mimo-2.6-flash"
-        elif target_model in ("solar-mini", "deepai/solar-mini"):
-            target_model = "deepai/solar-mini-4"
         target_model = target_model or "auto"
+    elif selected_provider == "cursor":
+        target_model = target_model or "auto"  # _worker_command omits --model for auto
+    elif selected_provider == "apple":
+        target_model = target_model or "on-device"
     elif selected_provider in custom_map:
         target_model = target_model or ""
     else:
@@ -1410,6 +1974,23 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         if not ok:
             return err
         target_model = valid_model
+    health_note = ""
+    explicit = bool(target_model) and target_model not in ("inherit", "auto", "default")
+    if explicit and _s._model_is_bad(target_model) and _probe_live(selected_provider, target_model):
+        health_note = f"[MODEL CHECKED] {target_model} was marked down but answered a live probe; keeping it."
+        explicit = False  # stale mark: keep the asked-for model
+        with contextlib.suppress(Exception):
+            import local_models as _lm_probe
+            _lm_probe._clear_model_bad(target_model)
+    if explicit and _s._model_is_bad(target_model):
+        why = _bad_reason(target_model)
+        alt = _healthy_sibling(selected_provider, target_model)
+        if alt:
+            health_note = f"[MODEL SWAPPED] swapped {target_model} -> {alt} because {why}."
+            target_model = alt
+        else:
+            return (f"Error: {target_model} is down right now ({why}) and {selected_provider} has no healthy "
+                    f"alternative. Pick another provider or model, or wait for its reset.")
 
     # Effort levels differ per model: map the requested level onto what this model offers.
     effort_note = ""
@@ -1444,10 +2025,24 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
 
     worker_id = f"worker_{uuid.uuid4().hex[:6]}"
     copilot_session_id = str(uuid.uuid4()) if selected_provider == "copilot" else ""
+    fork_method, fork_parent = "", ""
+    if fork and thread_id:
+        import forks as _forks
+        fork_parent = thread_id
+        fork_method = "native" if selected_provider in _forks.NATIVE_FORK else "primer"
+        if fork_method == "primer":
+            prompt = _forks.primer_text(thread_id, prompt)
+            thread_id = ""  # a fresh session that starts from the parent's decisions
+
     cmd = _s._worker_command("opencode" if selected_provider == "local" else selected_provider, binaries[selected_provider] or "",
                           f"ollama/{target_model}" if selected_provider == "local" else target_model, chosen_effort,
                           is_god_mode, capabilities, permission_mode, prompt, max_budget_usd, thread_id, worker_id,
-                          workdir=cwd, isolate=bool(isolate), session_id=copilot_session_id, role=role)
+                          workdir=cwd, isolate=bool(isolate), session_id=copilot_session_id, role=role,
+                          thread_kind=thread_kind, feature_route=feature_route, work_mode=work_mode)
+    if fork_method == "native":
+        cmd, _ = _forks.apply_fork(selected_provider, cmd, fork_parent)
+    elif selected_provider == "pi" and thread_id and "--session" not in cmd:
+        cmd = cmd + ["--session", thread_id]  # pi workers resume their thread
     preflight_lines: List[str] = []
     try:
         import preflight as _preflight
@@ -1456,6 +2051,8 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         preflight_lines = []
     if privacy_warning:
         preflight_lines.insert(0, privacy_warning)
+    from workers import shapes as _shapes_mod
+    _shape_val = _shapes_mod.shape_for({"topology": "", "units": units, "then": then, "swarm_id": swarm_id, "thread_kind": thread_kind})
     meta = {
         "id": worker_id,
         "role": role,
@@ -1467,11 +2064,21 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         "effort_note": effort_note,
         "mode": "god" if is_god_mode else "standard",
         "permission_mode": permission_mode,
+        "work_mode": work_mode,
         "capabilities": capabilities,
         "needs": list(hub_needs) if hub_needs is not None else None,
         "borrowed_skills": borrowed_skills or None,
-        "role_kind": role_kind(role, capabilities or [], prompt),
-        "disallowed_tools": ROLE_DISALLOWED_TOOLS.get(role_kind(role, capabilities or [], prompt), []),
+        "feature_notes": feature_notes or None,
+        **({"features": list(features), "feature_route": feature_route, "feature_native": bool(feature_route.get("feature_native", True)), **({"features_auto": True} if features_auto else {})} if feature_route else {}),
+        "role_kind": role_kind(role, capabilities or [], prompt, thread_kind),
+        "workflow_pattern": wf_pat.get("name", "feature_build"),
+        "pattern_reason": wf_pat.get("reason", ""),
+        "pattern_tuned": bool(wf_pat.get("tuned")),
+        **({"allowed_files": norm_allowed_files} if norm_allowed_files else {}),
+        "disallowed_tools": ROLE_DISALLOWED_TOOLS.get(role_kind(role, capabilities or [], prompt, thread_kind), []),
+        **({"thread_kind": thread_kind, "spawned_thread": True} if thread_kind else {}),
+        **({"fork_of": fork_parent, "fork_method": fork_method} if fork_method else {}),
+        **({"shape": _shape_val} if _shape_val else {}),
         "skip_permissions": any(f in cmd for f in ("--dangerously-skip-permissions", "--auto", "--allow-all-tools")),
         "budget": {
             "session_pct": budget_session_pct,
@@ -1508,6 +2115,7 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
             "mode": "god" if is_god_mode else "standard",
             "model": target_model,
             "permission_mode": permission_mode,
+            "work_mode": work_mode,
             "capabilities": list(capabilities),
             "budget_session_pct": budget_session_pct,
             "budget_weekly_pct": budget_weekly_pct,
@@ -1531,6 +2139,8 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
             "doctor_budget": doctor_budget,
             "lane": lane_arg or (str(resolved_lane.get("name") or "") if resolved_lane else ""),
             "kind": kind_arg,
+            "pattern": pattern,
+            "allowed_files": list(norm_allowed_files) if norm_allowed_files else None,
         },
         "code_hashes": file_hashes,
         "code_ranges": code_ranges,
@@ -1549,6 +2159,8 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         "created_at": _dt.datetime.now().astimezone().isoformat(),
         "completed_at": None,
         "prompt": prompt,
+        "workflow_pattern": {"name": str(wf_pat.get("name") or ""), "reason": str(wf_pat.get("reason") or ""),
+                             "applied": bool(_wf_applied)},
         "log_file": _s._log_file(worker_id),
         "report": "Awaiting user approval before launching.",
         "secret": secrets.token_hex(16),
@@ -1568,6 +2180,7 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         peer_relation=peer_relation,
         requested=sandbox_policy,
         provider=provider,
+        capabilities=capabilities,
     )
     if resolved_sandbox_policy is not None:
         import dataclasses
@@ -1593,7 +2206,35 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         launched_by_str = str(meta.get("launched_by") or "")
         meta["thread_root"] = _s._thread_root_for_caller(launched_by_str) or meta["id"]
         thread_kind, thread_from = "spawned", launched_by_str or "hud"
+    if _steps_norm:
+        meta["steps_total"] = len(_steps_norm)
     _s._save_worker(meta)
+    if _steps_norm:
+        _steps_mod.save(worker_id, _steps_norm)
+    if _heal_pid:
+        try:
+            with _s._state_lock("workers"):
+                _cur_w = _s._load_worker(worker_id) or meta
+                _cur_w["heal_parent"] = _heal_pid
+                _cur_w["heal_attempt"] = _heal_attempt
+                _s._save_worker(_cur_w)
+                _p_w = _s._load_worker(_heal_pid)
+                if _p_w is not None:
+                    _p_w["superseded_by"] = worker_id
+                    _s._save_worker(_p_w)
+        except Exception:
+            pass
+    with contextlib.suppress(Exception):  # A thread's worker reports to the thread's inbox, not to a run id.
+        _lb = str(meta.get("launched_by") or "")
+        _ptid = str((_s._load_worker(_lb) or {}).get("thread_id") or "") if _lb.startswith("worker_") else ""
+        if _ptid and not meta.get("thread_id"):
+            meta["parent_thread_id"] = _ptid
+            _s._save_worker(meta)
+    with contextlib.suppress(Exception):  # Task board: every worker shows as a Doing task under its thread.
+        import thread_tasks
+        _root = str(meta.get("thread_root") or "")
+        _tname = str((_s._load_worker(_root) or {}).get("role") or _root) if _root.startswith("worker_") else _root
+        thread_tasks.link_worker(worker_id=meta["id"], role=role, thread=_tname, track=track)
     _s._record_activity_spun(meta)
     _s._thread_record(str(meta.get("thread_root") or meta["id"]), thread_kind, thread_from, worker_id, {
         "settings": _s._settings_snapshot(meta), "prompt_head": prompt[:200],
@@ -1634,6 +2275,7 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
             f"- Why this agent: {meta['route']}\n"
             f"- Model: **{target_model}** | Effort: **{chosen_effort or 'none'}** | Mode: **{meta['mode']}**\n"
             + (f"- {effort_note}\n" if effort_note else "")
+            + (f"- {health_note}\n" if health_note else "")
             + f"- Capabilities: `[{', '.join(capabilities)}]`\n"
             f"- Permissions: {'NOT ASKED (prompts off)' if meta['skip_permissions'] else _s.PERMISSION_MODES[permission_mode]}\n"
             f"- Budget: {budget_msg}\n\n"
@@ -1641,6 +2283,14 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
             f"Only your user can launch this worker. They can approve it in the Live HUD, run "
             f"`subway approve {worker_id}`, or give you the approval code shown in those places "
             f"for approve_worker(worker_id='{worker_id}', approval_code=...).")
+    if _heal_note:
+        queued += f"\n{_heal_note}"
+    if _is_principal_class_thread(meta) and permission_mode != "ask" and not from_link:
+        _s._thread_record(_s._thread_root(_s._load_worker(worker_id) or {"id": worker_id}), "approved", worker_id,
+                          data={"by": "principal-class thread (native chat approval)"})
+        launched = _s._launch_worker(worker_id)
+        text = f"[LAUNCHED] Worker `{worker_id}` ({role}, {selected_provider.upper()} {target_model}) launched at once: native chat approval.\n- Repo: {repo_label}\n{launched}"
+        return _await_block(text, worker_id, wait, wait_timeout_seconds)
     if not from_link and meta.get("mode") != "god":
         try:
             from hud_server import settings_api as _settings
@@ -1822,13 +2472,17 @@ def _capacity_block(meta: Dict[str, Any]) -> str:
     running = [w for w in _s._all_workers() if w.get("status") in ("running", "launching", "stopping")]
     if len(running) >= cap["machine"]:
         return f"[CAPACITY] {len(running)} workers are running, and this machine's limit is {cap['machine']}. It stays queued."
-    chats = {w.get("launched_by") for w in running}
-    chats.add(meta.get("launched_by"))
-    num_chats = max(1, len(chats))
-    chat_share = max(1, cap["machine"] // num_chats)
-    mine = [w for w in running if w.get("launched_by") == meta.get("launched_by")]
-    if len(mine) >= chat_share:
-        return f"[CAPACITY] This chat already has {len(mine)} workers running, and the limit is {chat_share}. It stays queued."
+    # Independent threads are their own chat: they neither consume nor are counted against
+    # the launcher's per-chat share of workers.
+    mine = [w for w in running if w.get("launched_by") == meta.get("launched_by")
+            and not _is_principal_class_thread(w)]
+    if not _is_principal_class_thread(meta):
+        chats = {w.get("launched_by") for w in running}
+        chats.add(meta.get("launched_by"))
+        num_chats = max(1, len(chats))
+        chat_share = max(1, cap["machine"] // num_chats)
+        if len(mine) >= chat_share:
+            return f"[CAPACITY] This chat already has {len(mine)} workers running, and the limit is {chat_share}. It stays queued."
     if cap["available"] < _s.WORKER_RAM:
         return f"[CAPACITY] Only {cap['available'] / _s.GB:.1f} GB of memory is free. It stays queued."
     return ""
@@ -1876,6 +2530,36 @@ def _link_or_copy_dir_fallback(src: str, dst: str) -> None:
         shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
 
 
+def _link_dir_if_missing(src: str, dst: str) -> None:
+    if not os.path.isdir(src) or os.path.lexists(dst):
+        return
+    try:
+        os.symlink(src, dst, target_is_directory=True)
+    except TypeError:
+        try:
+            os.symlink(src, dst)
+        except OSError:
+            _link_or_copy_dir_fallback(src, dst)
+    except OSError:
+        _link_or_copy_dir_fallback(src, dst)
+
+
+def _link_worktree_node_modules(repo: str, worktree_path: str) -> None:
+    """Symlink root node_modules and any first-level <dir>/node_modules into the worktree when absent."""
+    _link_dir_if_missing(os.path.join(repo, "node_modules"), os.path.join(worktree_path, "node_modules"))
+    try:
+        entries = os.listdir(repo)
+    except OSError:
+        entries = []
+    for name in entries:
+        if name in ("node_modules", ".git") or name.startswith("."):
+            continue
+        sub_repo = os.path.join(repo, name)
+        sub_wt = os.path.join(worktree_path, name)
+        if os.path.isdir(sub_repo) and os.path.isdir(sub_wt):
+            _link_dir_if_missing(os.path.join(sub_repo, "node_modules"), os.path.join(sub_wt, "node_modules"))
+
+
 def _prepare_worktree(meta: Dict[str, Any]) -> None:
     """Give a worker its own copy of the repo, including uncommitted work, so workers can't overwrite each other."""
     repo = _s._git(meta["project_dir"], "rev-parse", "--show-toplevel")
@@ -1914,18 +2598,7 @@ def _prepare_worktree(meta: Dict[str, Any]) -> None:
         meta["branch_name"] = branch_name
     else:
         _s._git(repo, "worktree", "add", "--detach", path, base)
-    shared_nm = os.path.join(repo, "node_modules")  # Ignored by git, so link it instead of copying it.
-    if os.path.isdir(shared_nm) and not os.path.lexists(os.path.join(path, "node_modules")):
-        dst_nm = os.path.join(path, "node_modules")
-        try:
-            os.symlink(shared_nm, dst_nm, target_is_directory=True)
-        except TypeError:
-            try:
-                os.symlink(shared_nm, dst_nm)
-            except OSError:
-                _link_or_copy_dir_fallback(shared_nm, dst_nm)
-        except OSError:
-            _link_or_copy_dir_fallback(shared_nm, dst_nm)
+    _link_worktree_node_modules(repo, path)
     if meta.get("seed_patch"):
         seed_patch = str(meta["seed_patch"])
         err = ""
@@ -1996,7 +2669,9 @@ def _fallback_copilot_acp(meta: Dict[str, Any], workdir: str) -> bool:
         list(meta.get("capabilities") or []), "auto_safe", str(meta.get("prompt") or ""),
         budget.get("max_usd"), str(meta.get("thread") or ""), str(meta.get("id") or ""),
         workdir=workdir, isolate=bool(meta.get("isolate")), session_id=str(meta.get("copilot_session_id") or ""),
-        role=str(meta.get("role") or ""),
+        role=str(meta.get("role") or ""), thread_kind=str(meta.get("thread_kind") or ""),
+        feature_route=meta.get("feature_route"),
+        work_mode=str(meta.get("work_mode") or "build"),
     )
     note = "Copilot ACP unavailable; running with safe-command auto-approval"
     with _s._state_lock("workers"):
@@ -2215,6 +2890,19 @@ def _forward_port_ship_to_dev(ship_lane: Dict[str, Any], origin_dir: str, wid: s
     return chosen
 
 
+def _record_verdict(meta: Optional[Dict[str, Any]], wid: str, key: str, value: Any) -> None:
+    """Keep a landing verdict on the worker record, also when the caller passed no meta (queue/CLI landings)."""
+    if isinstance(meta, dict):
+        meta[key] = value
+        return
+    with contextlib.suppress(Exception):
+        if _s.WORKER_ID_RE.match(wid or ""):
+            m = _s._load_worker(wid)
+            if m:
+                m[key] = value
+                _s._save_worker(m)
+
+
 def _merge_worker_branch(repo: str, branch: str, base: str, role: str, wid: str,
                          lane: Optional[Any] = None, meta: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
     """Land a worker as a real --no-ff merge without committing anyone's uncommitted edits.
@@ -2240,64 +2928,161 @@ def _merge_worker_branch(repo: str, branch: str, base: str, role: str, wid: str,
     commit_subj, short_sum = _worker_commit_summary(repo, base, branch, role, wid)
     lane_tag = f" [lane {lane_name}]" if lane_name else ""
     msg = f"Merge branch '{branch}' (worker {wid}: {role} — {short_sum}){lane_tag}"
+    falsifier_note = ""
+    heal = int((meta or {}).get("heal_attempt") or 0) > 0
+
+    def _flag(key, val):
+        with contextlib.suppress(Exception):
+            with _s._state_lock("workers"):
+                cur = _s._load_worker(wid) or {}
+                if cur:
+                    cur[key] = val
+                    _s._save_worker(cur)
+
+    with contextlib.suppress(Exception):
+        from hud_server import settings_api as _settings
+        fmode = str(_settings.value("falsifier_mode") or "warn")
+        if fmode != "off" or heal:
+            from workers import falsifier
+            fres = falsifier.check(repo, base, branch)
+            fmsg = falsifier.summary(fres)
+            if fmsg:
+                _record_verdict(meta, wid, "falsifier", fres)
+                if fmode == "block" or heal:
+                    if heal:
+                        _flag("falsifier_rejected", True)
+                    return False, f"{keep}: {fmsg}."
+                falsifier_note = f" ({fmsg} — review)"
     try:
         with _s._state_lock("land_merge", timeout=60):
             patch = subprocess.run(["git", "-C", repo, "diff", "--binary", base, branch],
                                    capture_output=True, text=True, timeout=60).stdout
             if not patch.strip():
                 return False, "No files changed."
+            with contextlib.suppress(Exception):
+                import work_kind as _wk
+                _ps = _wk.patch_stats(patch)
+                with _s._state_lock("workers"):
+                    _cur = _s._load_worker(wid) or {}
+                    if _cur:
+                        _stt = dict(_cur.get("stats") or {})
+                        _stt.update(lines_added=_ps["lines_added"], lines_removed=_ps["lines_removed"], files_changed=len(_ps["files"]))
+                        _cur["stats"] = _stt
+                        _cur["work_type"] = _wk.classify(str(_cur.get("role") or ""), str(_cur.get("role_kind") or ""), _ps["files"])
+                        _s._save_worker(_cur)
+            # Falsifier guard: a worker may not weaken the tests that check it. Keep the branch
+            # for a person to look at instead of landing it.
+            with contextlib.suppress(Exception):
+                import test_guard
+                weak = test_guard.weakened(patch)
+                if weak:
+                    _record_verdict(meta, wid, "test_guard", weak)
+                    if heal:
+                        _flag("falsifier_rejected", True)
+                    return False, f"{keep}: it weakens tests ({'; '.join(weak[:3])})."
             changed = set(_s._git(repo, "diff", "--name-only", base, branch).splitlines())
+            if heal:
+                import test_guard as _tg
+                ok_safe, why = _tg.check_remediation_safety(changed)
+                if not ok_safe:
+                    _record_verdict(meta, wid, "guard_tamper", why)
+                    _flag("quarantined", True)
+                    return False, f"{keep}: self-healing retry {why}; quarantined."
             dirty = set(_s._git(repo, "diff", "--name-only", "HEAD").splitlines())
             dirty |= set(_s._git(repo, "ls-files", "--others", "--exclude-standard").splitlines())
             in_head = set(_s._git(repo, "ls-tree", "-r", "--name-only", "HEAD", "--", *sorted(changed)).splitlines()) if changed else set()
             # A path the change would create that already exists untracked or ignored (a node_modules
             # folder, build output) makes `git apply` fail halfway through writing files.
-            dirty |= {p for p in changed - in_head if os.path.lexists(os.path.join(repo, p))}
+            blocked = sorted(p for p in changed - in_head if p and os.path.lexists(os.path.join(repo, p)))
+            if blocked:  # never write over it, not even into the working files
+                return False, f"{keep}: it would create paths that already exist untracked or ignored ({', '.join(blocked[:5])})."
             overlap = sorted(p for p in changed & dirty if p)
+
+            def _land_patch(land_patch_text: str, land_changed: set) -> Tuple[bool, str, Optional[str]]:
+                """Merge a subset patch into HEAD. Returns (ok, note, landed_sha)."""
+                subject = _s._git(repo, "log", "-1", "--format=%s", base)
+                spawn_head = _s._git(repo, "rev-parse", f"{base}^") if subject == "subway worktree base" else base
+                head = _s._git(repo, "rev-parse", "HEAD")
+                side_tree = _tree_with_patch(repo, spawn_head, land_patch_text)
+                merged_tree = _tree_with_patch(repo, head, land_patch_text)
+                if not side_tree:
+                    return False, f"{keep}: its change no longer applies to HEAD.", None
+                side = _s._git(repo, "commit-tree", side_tree, "-p", spawn_head, "-m", commit_subj)
+                how = ""
+                cur_patch = land_patch_text
+                if not merged_tree:
+                    # 62c: the patch no longer applies to HEAD. A real 3-way merge keeps both sides where they
+                    # do not overlap; overlaps are recorded for a resolver and never written into the tree.
+                    import land_conflicts
+                    tw = land_conflicts.three_way(repo, spawn_head, side, head)
+                    if not tw.get("clean") or not tw.get("tree"):
+                        if tw.get("conflicts"):
+                            cid = land_conflicts.record(_s.SUBWAY_DIR, {
+                                "repo": repo, "branch": branch, "worker_id": wid, "role": role, "base": spawn_head,
+                                "conflicts": tw["conflicts"], "deletes_landed": tw.get("deletes_landed", [])})
+                            return False, f"{keep}; {len(tw['conflicts'])} overlapping file(s) recorded for resolution ({cid}).", None
+                        return False, f"{keep}: its change no longer applies to HEAD ({tw.get('error') or 'merge failed'}).", None
+                    merged_tree = tw["tree"]
+                    cur_patch = subprocess.run(["git", "-C", repo, "diff", "--binary", head, merged_tree],
+                                               capture_output=True, text=True, timeout=60).stdout
+                    how = " (3-way)"
+                    if tw.get("deletes_landed"):
+                        how += f"; deletions landed: {', '.join(tw['deletes_landed'][:5])}"
+                merge_commit = _s._git(repo, "commit-tree", merged_tree, "-p", head, "-p", side, "-m", msg + thread_edges.trailer(wid))
+                chk = subprocess.run(["git", "-C", repo, "apply", "--index", "--check", "--whitespace=nowarn"],
+                                     input=cur_patch, capture_output=True, text=True, timeout=60)
+                if chk.returncode != 0:
+                    return False, f"{keep}: its change clashes with the working files.", None
+                ref = subprocess.run(["git", "-C", repo, "symbolic-ref", "-q", "HEAD"],
+                                     capture_output=True, text=True, timeout=30).stdout.strip() or "HEAD"
+                _s._git(repo, "update-ref", "-m", msg, ref, merge_commit, head)  # refuses if someone committed meanwhile
+                r = subprocess.run(["git", "-C", repo, "apply", "--index", "--whitespace=nowarn"],
+                                   input=cur_patch, capture_output=True, text=True, timeout=60)
+                if r.returncode != 0:
+                    _s._git(repo, "update-ref", ref, head, merge_commit)
+                    return False, f"{keep}: applying its change failed ({_s.one_line(r.stderr, 120)}).", None
+                return True, f"Branch '{branch}' merged into {ref.rsplit('/', 1)[-1]}{how}; uncommitted edits were left as they were.{falsifier_note}", merge_commit
+
+            clean = sorted(changed - set(overlap))
+            notes: List[str] = []
+            landed_sha: Optional[str] = None
+            any_landed = False
+
+            if clean:
+                clean_patch = subprocess.run(
+                    ["git", "-C", repo, "diff", "--binary", base, branch, "--"] + clean,
+                    capture_output=True, text=True, timeout=60).stdout
+                if clean_patch.strip():
+                    ok, note, sha = _land_patch(clean_patch, set(clean))
+                    if not ok:
+                        return False, note
+                    any_landed = True
+                    landed_sha = sha
+                    notes.append(note)
+
             if overlap:
+                overlap_patch = subprocess.run(
+                    ["git", "-C", repo, "diff", "--binary", base, branch, "--"] + overlap,
+                    capture_output=True, text=True, timeout=60).stdout
+                if overlap_patch.strip():
+                    # Apply to working files only (no --index). Plain apply, no restore/reset/checkout.
+                    ap = subprocess.run(
+                        ["git", "-C", repo, "apply", "--whitespace=nowarn"],
+                        input=overlap_patch, capture_output=True, text=True, timeout=60)
+                    if ap.returncode == 0:
+                        any_landed = True
+                        notes.append(
+                            f"applied to the working files, left uncommitted because they already had uncommitted edits: {', '.join(overlap)}")
+                    else:
+                        if not any_landed:
+                            return False, f"{keep}: it changes files with uncommitted edits ({', '.join(overlap[:5])}); commit or discard them, then land again."
+                        notes.append(
+                            f"overlap files not applied ({', '.join(overlap[:5])}); commit or discard them, then land again: {_s.one_line(ap.stderr, 120)}")
+
+            if not any_landed:
+                # Should not happen, but keep safe.
                 return False, f"{keep}: it changes files with uncommitted edits ({', '.join(overlap[:5])})."
-            subject = _s._git(repo, "log", "-1", "--format=%s", base)
-            spawn_head = _s._git(repo, "rev-parse", f"{base}^") if subject == "subway worktree base" else base
-            head = _s._git(repo, "rev-parse", "HEAD")
-            side_tree = _tree_with_patch(repo, spawn_head, patch)
-            merged_tree = _tree_with_patch(repo, head, patch)
-            if not side_tree:
-                return False, f"{keep}: its change no longer applies to HEAD."
-            side = _s._git(repo, "commit-tree", side_tree, "-p", spawn_head, "-m", commit_subj)
-            how = ""
-            if not merged_tree:
-                # 62c: the patch no longer applies to HEAD. A real 3-way merge keeps both sides where they
-                # do not overlap; overlaps are recorded for a resolver and never written into the tree.
-                import land_conflicts
-                tw = land_conflicts.three_way(repo, spawn_head, side, head)
-                if not tw.get("clean") or not tw.get("tree"):
-                    if tw.get("conflicts"):
-                        cid = land_conflicts.record(_s.SUBWAY_DIR, {
-                            "repo": repo, "branch": branch, "worker_id": wid, "role": role, "base": spawn_head,
-                            "conflicts": tw["conflicts"], "deletes_landed": tw.get("deletes_landed", [])})
-                        return False, f"{keep}; {len(tw['conflicts'])} overlapping file(s) recorded for resolution ({cid})."
-                    return False, f"{keep}: its change no longer applies to HEAD ({tw.get('error') or 'merge failed'})."
-                merged_tree = tw["tree"]
-                patch = subprocess.run(["git", "-C", repo, "diff", "--binary", head, merged_tree],
-                                       capture_output=True, text=True, timeout=60).stdout
-                how = " (3-way)"
-                if tw.get("deletes_landed"):
-                    how += f"; deletions landed: {', '.join(tw['deletes_landed'][:5])}"
-            merge = _s._git(repo, "commit-tree", merged_tree, "-p", head, "-p", side, "-m", msg + thread_edges.trailer(wid))
-            chk = subprocess.run(["git", "-C", repo, "apply", "--index", "--check", "--whitespace=nowarn"],
-                                 input=patch, capture_output=True, text=True, timeout=60)
-            if chk.returncode != 0:
-                return False, f"{keep}: its change clashes with the working files."
-            ref = subprocess.run(["git", "-C", repo, "symbolic-ref", "-q", "HEAD"],
-                                 capture_output=True, text=True, timeout=30).stdout.strip() or "HEAD"
-            _s._git(repo, "update-ref", "-m", msg, ref, merge, head)  # refuses if someone committed meanwhile
-            r = subprocess.run(["git", "-C", repo, "apply", "--index", "--whitespace=nowarn"],
-                               input=patch, capture_output=True, text=True, timeout=60)
-            if r.returncode != 0:
-                _s._git(repo, "update-ref", ref, head, merge)
-                return False, f"{keep}: applying its change failed ({_s.one_line(r.stderr, 120)})."
-            landed = (True, f"Branch '{branch}' merged into {ref.rsplit('/', 1)[-1]}{how}; uncommitted edits were left as they were.")
-            landed_sha = merge
+            landed = (True, " | ".join(notes))
     except Exception as e:
         return False, f"{keep}: {_s.one_line(str(e), 160)}"
     thread_edges.merged(wid, landed_sha, role)
@@ -2516,6 +3301,9 @@ def _collect_worktree(meta: Dict[str, Any], partial: bool = False) -> str:
             elif _land_mode() == "manual":
                 meta["land_manual"] = True
                 note = f"Branch '{branch_name}' kept for you to land: subway land {branch_name}"
+            elif any(isinstance(s, dict) and s.get("verdict") for s in (meta.get("then") or [])) and not meta.get("unit"):
+                meta["land_after_review"] = {"repo": repo, "branch": branch_name, "base": base}  # lands on APPROVE
+                note = f"Branch '{branch_name}' waits for its review before landing."
             elif meta.get("unit") or _land_mode() == "merge":
                 # Unit chains always land by merge so the next unit starts from this one's commit.
                 merged, note = _merge_worker_branch(repo, branch_name, base, role, meta["id"], lane=lane_obj, meta=meta)
@@ -3285,31 +4073,68 @@ def t_approve_worker(worker_id: str, approval_code: str = "") -> str:
     return _s._launch_worker(worker_id)
 
 
-def t_stop_worker(worker_id: str, reason: str = "") -> str:
+def t_stop_worker(worker_id: str, reason: str = "", cascade: bool = False) -> str:
     """Stop a running worker's process."""
     meta = _s._load_worker(worker_id)
     if not meta:
         return f"Error: worker `{worker_id}` not found."
     meta = _s._update_worker_status(meta)
-    if meta.get("status") != "running":
+    stop_reason = reason or "Stopped on request"
+    is_running = meta.get("status") == "running"
+    if not is_running and not cascade:
         return f"Worker `{worker_id}` is not running (current status: {meta.get('status')})."
     with _s._state_lock("workers"):
-        meta["status"] = "stopping"
-        meta["stop_reason"] = reason or "Stopped on request"
-        _s._save_worker(meta)
-    _s._thread_record(meta.get("thread_root") or _s._thread_root(meta), "stopped", worker_id,
-                   data={"reason": meta["stop_reason"]})
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        if os.name == "nt" or sys.platform == "win32":
-            _terminate_process_tree(int(meta["pid"]))
-        elif hasattr(signal, "SIGTERM"):
-            os.kill(int(meta["pid"]), signal.SIGTERM)  # The supervisor forwards it and records the result.
+        fresh = _s._load_worker(worker_id) or meta
+        if is_running:
+            fresh["status"] = "stopping"
+            fresh["stop_reason"] = stop_reason
+        if cascade:
+            fresh["chain_stopped"] = True
+            fresh["then"] = []
+        _s._save_worker(fresh)
+        meta = fresh
+    if is_running:
+        _s._thread_record(meta.get("thread_root") or _s._thread_root(meta), "stopped", worker_id,
+                       data={"reason": meta["stop_reason"]})
+        with contextlib.suppress(OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+            if os.name == "nt" or sys.platform == "win32":
+                _terminate_process_tree(int(meta["pid"]))
+            elif hasattr(signal, "SIGTERM"):
+                os.kill(int(meta["pid"]), signal.SIGTERM)  # The supervisor forwards it and records the result.
+    cascaded_stopped = 0
+    cascaded_rejected = 0
     for child in _s._all_workers():
-        if child.get("parent_id") == worker_id and child.get("status") in ("running", "launching"):
-            _s.t_stop_worker(child["id"], reason=f"Parent worker `{worker_id}` stopped.")
-    _s._broadcast_track_internal(f"[WORKER STOPPED] Worker `{worker_id}` stop requested. Reason: {meta['stop_reason']}",
+        cid = child.get("id")
+        if not cid or cid == worker_id:
+            continue
+        is_child = child.get("parent_id") == worker_id or (cascade and child.get("triggered_by") == worker_id)
+        if not is_child:
+            continue
+        cstatus = child.get("status")
+        if cstatus in ("running", "launching"):
+            if cascade:
+                _s.t_stop_worker(cid, reason=f"Parent worker `{worker_id}` stopped.", cascade=True)
+            else:
+                _s.t_stop_worker(cid, reason=f"Parent worker `{worker_id}` stopped.")
+            cascaded_stopped += 1
+        elif cascade and cstatus == "pending_approval":
+            _s.t_reject_worker(cid, reason=f"Parent worker `{worker_id}` chain stopped.")
+            cascaded_rejected += 1
+    if is_running:
+        _s._broadcast_track_internal(f"[WORKER STOPPED] Worker `{worker_id}` stop requested. Reason: {meta['stop_reason']}",
+                                  track=meta.get("track", "main"), station_id="guard")
+        if cascade:
+            return (
+                f"[STOPPING] Worker `{worker_id}` was told to stop "
+                f"(chain cancelled; {cascaded_stopped} sub-worker(s) stopped, {cascaded_rejected} rejected)."
+            )
+        return f"[STOPPING] Worker `{worker_id}` was told to stop."
+    _s._broadcast_track_internal(f"[CHAIN STOPPED] Worker `{worker_id}` chain cancelled. Reason: {stop_reason}",
                               track=meta.get("track", "main"), station_id="guard")
-    return f"[STOPPING] Worker `{worker_id}` was told to stop."
+    return (
+        f"Worker `{worker_id}` is not running (current status: {meta.get('status')}); "
+        f"chain cancelled ({cascaded_stopped} sub-worker(s) stopped, {cascaded_rejected} rejected)."
+    )
 
 
 def t_reject_worker(worker_id: str, reason: str = "") -> str:
@@ -3379,6 +4204,7 @@ def t_worker_unarchive(worker_id: str) -> str:
     elif os.path.exists(log_src):
         os.replace(log_src, log_dst)
         moved.append("log")
+    _emit_thread_lifecycle_manifest(worker_id, "unarchive")
     return f"[UNARCHIVED] Worker `{worker_id}` restored to active workers ({', '.join(moved) or 'no files'})."
 
 
@@ -3789,6 +4615,35 @@ def archive_history() -> str:
     return f"Archived {moved} past worker sessions."
 
 
+def _emit_thread_lifecycle_manifest(target_thread, action, reason="", archived_at=None, thread_id=None):
+    """Emit a thread_lifecycle manifest event for a worker/thread transition.
+
+    Best-effort only: manifest failures must never break the caller.
+    """
+    try:
+        import manifest.envelope as _env
+        import manifest.store as _mstore
+        tid = str(thread_id or target_thread or "main")
+        block = {
+            "type": "thread_lifecycle",
+            "target_thread": str(target_thread),
+            "action": str(action),
+            "reason": str(reason or ""),
+            "archived_at": archived_at,
+        }
+        ev = _env.make_envelope(
+            thread=tid,
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block=block,
+            actor={"kind": "station", "id": str(target_thread or "main"), "verified": True},
+        )
+        _mstore.append_event(tid, ev, base_dir=getattr(_s, "SUBWAY_DIR", None))
+    except Exception:
+        pass
+
+
 def t_worker_archive(worker_id: str) -> str:
     """Move a single finished worker's files from active workers to the archive."""
     if not _s.WORKER_ID_RE.match(worker_id or ""):
@@ -3814,6 +4669,7 @@ def t_worker_archive(worker_id: str) -> str:
         if os.path.exists(os.path.join(_s._archive_dir(), f"{worker_id}.json")):
             return f"[ARCHIVED] Worker `{worker_id}` is already in the archive."
         return f"Error: no files found to archive for worker `{worker_id}`."
+    _emit_thread_lifecycle_manifest(worker_id, "archive", archived_at=time.time())
     return f"[ARCHIVED] Worker `{worker_id}` moved to archive ({', '.join(moved)})."
 
 

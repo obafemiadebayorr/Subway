@@ -30,11 +30,46 @@ def _hook_entry() -> Dict[str, Any]:
     }
 
 
-def _is_ours(entry: Any) -> bool:
+_WAKE_EVENTS = ("SessionStart", "Stop")
+# PreToolUse matters: Claude Code writes a tool result only after PostToolUse returns, so the next
+# PreToolUse is the first moment that result (and the text before the next call) is on disk.
+_HOOK_PUSH_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SubagentStop", "PreCompact", "SessionStart", "Notification")
+_MANAGED_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SubagentStop", "PreCompact", "Notification")
+
+
+def _hook_push_entry() -> Dict[str, Any]:
+    """Run the Claude hook push module from any cwd (installer-controlled opt-in)."""
+    root = os.path.dirname(os.path.abspath(__file__))
+    code = (
+        "import sys, runpy; sys.path.insert(0, %r); "
+        "runpy.run_module('manifest.hook_push', run_name='__main__') "
+        "# python -m manifest.hook_push"
+    ) % root
+    return {
+        "type": "command",
+        "command": f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}",
+        "timeout": 10,
+    }
+
+
+def _command_of(entry: Any) -> str:
     if not isinstance(entry, dict):
-        return False
+        return ""
     cmd = entry.get("command", "")
-    return isinstance(cmd, str) and "wake_wait.py" in cmd
+    return cmd if isinstance(cmd, str) else ""
+
+
+def _is_wake(entry: Any) -> bool:
+    return "wake_wait.py" in _command_of(entry)
+
+
+def _is_hook_push(entry: Any) -> bool:
+    cmd = _command_of(entry)
+    return "manifest.hook_push" in cmd or "hook_push.py" in cmd
+
+
+def _is_ours(entry: Any) -> bool:
+    return _is_wake(entry) or _is_hook_push(entry)
 
 
 def _filter_ours(group: Any) -> Any:
@@ -51,39 +86,48 @@ def _filter_ours(group: Any) -> Any:
     return out
 
 
-def _install_into(data: Dict[str, Any]) -> Dict[str, Any]:
+def _replace_matching(hooks: Dict[str, Any], event: str, matcher: Any, ours: Dict[str, Any]) -> None:
+    """Replace entries matching *matcher* for *event* with exactly one fresh entry."""
+    groups = hooks.get(event)
+    if not isinstance(groups, list):
+        groups = []
+    new_groups = []
+    for g in groups:
+        if not isinstance(g, dict):
+            new_groups.append(g)
+            continue
+        hs = g.get("hooks")
+        if isinstance(hs, list):
+            kept = [h for h in hs if not matcher(h)]
+            if len(kept) != len(hs):
+                # drop a group that only contained our old entry
+                if kept:
+                    ng = dict(g)
+                    ng["hooks"] = kept
+                    new_groups.append(ng)
+                continue
+        new_groups.append(g)
+    new_groups.append({"hooks": [ours]})
+    hooks[event] = new_groups
+
+
+def _install_into(data: Dict[str, Any], hook_push: bool = True) -> Dict[str, Any]:
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
         hooks = {}
     hooks = dict(hooks)
-    ours = _hook_entry()
-    for event in ("SessionStart", "Stop"):
-        groups = hooks.get(event)
-        if not isinstance(groups, list):
-            groups = []
-        # remove existing ours from any group
-        new_groups = []
-        for g in groups:
-            if not isinstance(g, dict):
-                new_groups.append(g)
-                continue
-            hs = g.get("hooks")
-            if isinstance(hs, list):
-                kept = [h for h in hs if not _is_ours(h)]
-                if not kept and len(hs) != len(kept):
-                    # drop empty group that only contained ours
-                    continue
-                if kept != hs:
-                    ng = dict(g)
-                    ng["hooks"] = kept
-                    new_groups.append(ng)
-                    continue
-            new_groups.append(g)
-        new_groups.append({"hooks": [ours]})
-        hooks[event] = new_groups
-    data = dict(data)
-    data["hooks"] = hooks
-    return data
+    wake = _hook_entry()
+    for event in _WAKE_EVENTS:
+        _replace_matching(hooks, event, _is_wake, wake)
+    # First-hand transcript push for chats Subway does not start.  The user's
+    # installer (claude_hooks.install) is the opt-in switch.
+    if hook_push:
+        push = _hook_push_entry()
+        for event in _HOOK_PUSH_EVENTS:
+            _replace_matching(hooks, event, _is_hook_push, push)
+    out = dict(data)
+    out["hooks"] = hooks
+    return out
 
 
 def _remove_from(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -91,7 +135,7 @@ def _remove_from(data: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(hooks, dict):
         return data
     hooks = dict(hooks)
-    for event in ("SessionStart", "Stop"):
+    for event in _MANAGED_EVENTS:
         groups = hooks.get(event)
         if not isinstance(groups, list):
             continue
@@ -111,9 +155,9 @@ def _remove_from(data: Dict[str, Any]) -> Dict[str, Any]:
                     continue
             new_groups.append(g)
         hooks[event] = new_groups
-    data = dict(data)
-    data["hooks"] = hooks
-    return data
+    out = dict(data)
+    out["hooks"] = hooks
+    return out
 
 
 def _load_settings(path: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -161,12 +205,12 @@ def _backup(path: str) -> None:
             dst.write(src.read())
 
 
-def install(settings_path: Optional[str] = None):
+def install(settings_path: Optional[str] = None, hook_push: bool = True):
     path = _settings_path(settings_path)
     data, err = _load_settings(path)
     if err:
         return {"ok": False, "error": err, "path": path}
-    new = _install_into(data or {})
+    new = _install_into(data or {}, hook_push=hook_push)
     try:
         _backup(path)
         _atomic_write(path, new)
@@ -198,7 +242,8 @@ def status(settings_path: Optional[str] = None):
     if not isinstance(hooks, dict):
         return {"installed": False, "path": path}
     found = False
-    for event in ("SessionStart", "Stop"):
+    push_found = False
+    for event in _MANAGED_EVENTS:
         groups = hooks.get(event)
         if not isinstance(groups, list):
             continue
@@ -206,6 +251,10 @@ def status(settings_path: Optional[str] = None):
             if not isinstance(g, dict):
                 continue
             hs = g.get("hooks")
-            if isinstance(hs, list) and any(_is_ours(h) for h in hs):
+            if not isinstance(hs, list):
+                continue
+            if any(_is_ours(h) for h in hs):
                 found = True
-    return {"installed": found, "path": path}
+            if any(_is_hook_push(h) for h in hs):
+                push_found = True
+    return {"installed": found, "path": path, "hook_push": push_found}

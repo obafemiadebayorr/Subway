@@ -29,6 +29,60 @@ OPENCODE_WATCHDOG_TIMEOUT = 120
 AGY_SAFE_COMMANDS = _s.AGY_SAFE_COMMANDS
 
 
+def _normalize_acp_provider(provider: Any) -> str:
+    p = str(provider or "").strip().lower() or "unknown"
+    return "antigravity" if p == "agy" else p
+
+
+def _persist_acp_capabilities(provider: Any, capabilities: Dict[str, Any]) -> str:
+    prov = _normalize_acp_provider(provider)
+    railyard_dir = os.path.join(_s.SUBWAY_DIR, "railyard")
+    os.makedirs(railyard_dir, exist_ok=True)
+    path = os.path.join(railyard_dir, f"acp_{prov}.json")
+    payload = {
+        "provider": prov,
+        "availableModes": list(capabilities.get("availableModes") or []),
+        "currentModeId": capabilities.get("currentModeId"),
+        "availableCommands": list(capabilities.get("availableCommands") or []),
+        "updated_at": int(time.time()),
+    }
+    tmp = path + f".tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False)
+    os.replace(tmp, path)
+    return path
+
+
+def set_acp_mode(
+    send_rpc: Callable[[Dict[str, Any]], None],
+    session_id: str,
+    mode_id: str,
+    available_modes: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Set ACP session mode. Returns feature_native status; never silently pretends success."""
+    modes = available_modes if isinstance(available_modes, list) else None
+    if modes is not None:
+        known_ids = {
+            str(m.get("id") or m.get("modeId") or "")
+            for m in modes
+            if isinstance(m, dict)
+        }
+        if mode_id not in known_ids:
+            return {
+                "ok": False,
+                "feature_native": False,
+                "warning": f"ACP mode '{mode_id}' not in available modes: {sorted(i for i in known_ids if i)}",
+            }
+    msg = {
+        "jsonrpc": "2.0",
+        "id": int(time.time() * 1000) & 0x7FFFFFFF,
+        "method": "session/set_mode",
+        "params": {"sessionId": session_id, "modeId": mode_id},
+    }
+    send_rpc(msg)
+    return {"ok": True, "feature_native": True, "mode": mode_id}
+
+
 def _opencode_progress_guard(run: Dict[str, Any], write: Callable[[str], None], tool_name: str, params: Any, kind: str = "") -> None:
     """Count a tool call for the progress guard. Shell/terminal writes count as edits."""
     from worker_supervision.pumps import _progress_guard_note_tool
@@ -62,6 +116,39 @@ def handle_acp_tool_call(
     content = tool_call.get("content") or up.get("content")
     diff = tool_call.get("diff") or up.get("diff")
 
+    locations = tool_call.get("locations")
+    if locations is None:
+        locations = up.get("locations")
+    loc_paths: List[str] = []
+    if isinstance(locations, list):
+        for loc in locations:
+            if isinstance(loc, dict):
+                p = loc.get("path") or loc.get("filePath") or loc.get("file_path")
+                if p and str(p).strip():
+                    loc_paths.append(str(p).strip())
+            elif isinstance(loc, str) and loc.strip():
+                loc_paths.append(loc.strip())
+
+    raw_has_path = False
+    if isinstance(raw, dict):
+        raw_has_path = any(
+            isinstance(raw.get(k), str) and bool(raw.get(k).strip())
+            for k in ("path", "filePath", "file_path", "filepath", "target", "file", "filename")
+        )
+
+    if not raw_has_path and loc_paths:
+        if isinstance(raw, dict):
+            params: Dict[str, Any] = dict(raw)
+            params["path"] = loc_paths[0]
+        else:
+            params = {"path": loc_paths[0]}
+    elif isinstance(raw, dict):
+        params = raw
+    elif raw:
+        params = {"command": str(raw)}
+    else:
+        params = {}
+
     cmd = ""
     if isinstance(raw, dict):
         for key in ("command", "CommandLine", "commandLine", "cmd"):
@@ -71,6 +158,19 @@ def handle_acp_tool_call(
                 break
     elif isinstance(raw, str):
         cmd = raw.strip()
+
+    tool_titles = run.setdefault("tool_titles", {})
+    tool_kinds = run.setdefault("tool_kinds", {})
+    if tcid:
+        if title:
+            tool_titles[tcid] = title
+        elif tcid in tool_titles:
+            title = tool_titles[tcid]
+
+        if kind:
+            tool_kinds[tcid] = kind
+        elif tcid in tool_kinds:
+            kind = tool_kinds[tcid]
 
     has_diff = bool(diff)
     if not has_diff:
@@ -91,6 +191,12 @@ def handle_acp_tool_call(
     counted = run.setdefault("counted_tool_ids", set())
     edit_credited = run.setdefault("edit_credited_ids", set())
     seen = run.setdefault("seen_tool_ids", set())
+    args_seen = run.setdefault("args_seen_ids", set())
+
+    has_real_args = bool(raw if not isinstance(raw, str) else raw.strip()) or bool(loc_paths)
+    display_title = title or (cmd[:60] if cmd else "") or kind or "tool"
+    effective_raw = raw if (bool(raw) if not isinstance(raw, str) else bool(raw.strip())) else (params if params else raw)
+    detail = json.dumps(effective_raw)[:200] if isinstance(effective_raw, dict) else str(effective_raw)
 
     if tcid:
         if tcid in counted:
@@ -98,6 +204,14 @@ def handle_acp_tool_call(
                 edit_credited.add(tcid)
                 run["edits"] = run.get("edits", 0) + 1
                 run["calls_since_edit"] = 0
+
+            if has_real_args and tcid not in args_seen:
+                args_seen.add(tcid)
+                run["last_tool"] = detail
+                write(f"[tool] {display_title}: {one_line(detail, 200)}")
+                from worker_supervision.pumps import _is_read_call, note_read_args
+                if (kind.lower() in ("read", "search")) or _is_read_call(str(display_title), str(kind)):
+                    note_read_args(run, str(display_title), params, kind=str(kind))
             return
 
         if not has_usable_name:
@@ -107,20 +221,18 @@ def handle_acp_tool_call(
         seen.add(tcid)
         if is_edit:
             edit_credited.add(tcid)
-        display_title = title or (cmd[:60] if cmd else "") or kind or "tool"
-        detail = json.dumps(raw)[:200] if isinstance(raw, dict) else str(raw)
+        if has_real_args:
+            args_seen.add(tcid)
         run["last_tool"] = detail
         write(f"[tool] {display_title}: {one_line(detail, 200)}")
         _opencode_progress_guard(
             run,
             write,
             str(display_title),
-            raw if isinstance(raw, dict) else ({"command": str(raw)} if raw else {}),
+            params,
             kind=str(kind),
         )
     else:
-        display_title = title or "tool"
-        detail = json.dumps(raw)[:200] if isinstance(raw, dict) else str(raw)
         run["last_tool"] = detail
         write(f"[tool] {display_title}: {one_line(detail, 200)}")
         if has_usable_name:
@@ -128,7 +240,7 @@ def handle_acp_tool_call(
                 run,
                 write,
                 str(display_title),
-                raw if isinstance(raw, dict) else ({"command": str(raw)} if raw else {}),
+                params,
                 kind=str(kind),
             )
 
@@ -240,9 +352,13 @@ def _pump_opencode(
     send_rpc({"jsonrpc": "2.0", "id": init_id, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}})
 
     session_new_id = None
+    session_load_id = None  # a thread waking on its own ACP session: session/load, not a fresh session/new
+    resume_sid = str(meta.get("thread") or "").strip()
+    replaying = False  # session/load replays the history as session/update notes; those are not this run's output
     prompt_id = None
     session_id = None
     config_ops: List[Tuple[str, str]] = []
+    acp_caps: Dict[str, Any] = {"availableModes": [], "currentModeId": None, "availableCommands": []}
 
     is_opencode = meta.get("provider") in ("opencode", "local")
     model_val = meta.get("model")
@@ -324,12 +440,25 @@ def _pump_opencode(
                     return
             stop_monitor.wait(2.0)
 
+    live_writer = None
+    try:
+        from manifest.live import LiveWriter
+        _lp = str(meta.get("provider") or "opencode")
+        live_writer = LiveWriter(thread="", provider=_lp, key=f"{_lp}-{run.get('worker_id') or meta.get('id') or 'run'}")
+    except Exception:
+        live_writer = None
+
     try:
         for raw in proc.stdout:  # type: ignore[union-attr]
             line = raw.decode("utf-8", "replace").strip()
             if not line:
                 continue
             last_msg_time = time.time()
+            if live_writer is not None:
+                try:
+                    live_writer.feed_line(line)
+                except Exception:
+                    pass
             try:
                 msg = json.loads(line)
             except ValueError:
@@ -353,14 +482,34 @@ def _pump_opencode(
                         proc.terminate()
                     return
                 msg_counter += 1
+                agent_caps = (msg.get("result") or {}).get("agentCapabilities") or {}
+                if resume_sid and agent_caps.get("loadSession"):
+                    session_load_id = msg_counter
+                    replaying = True
+                    send_rpc({"jsonrpc": "2.0", "id": session_load_id, "method": "session/load",
+                              "params": {"sessionId": resume_sid, "cwd": workdir, "mcpServers": _hub_mcp_for(meta, workdir)}})
+                    continue
                 session_new_id = msg_counter
                 send_rpc({"jsonrpc": "2.0", "id": session_new_id, "method": "session/new",
                           "params": {"cwd": workdir, "mcpServers": _hub_mcp_for(meta, workdir)}})
                 continue
 
-            if is_reply and msg_id is not None and msg_id == session_new_id:
+            if is_reply and msg_id is not None and msg_id == session_load_id and msg.get("error"):
+                replaying = False  # the session is gone: start a new one rather than fail the wake
+                write(f"[acp] could not resume session {resume_sid}; starting a new one")
+                msg_counter += 1
+                session_new_id = msg_counter
+                send_rpc({"jsonrpc": "2.0", "id": session_new_id, "method": "session/new",
+                          "params": {"cwd": workdir, "mcpServers": _hub_mcp_for(meta, workdir)}})
+                continue
+
+            if msg_id is None and method == "session/update" and replaying:
+                continue
+
+            if is_reply and msg_id is not None and (msg_id == session_new_id or msg_id == session_load_id):
                 res = msg.get("result") or {}
-                session_id = res.get("sessionId")
+                session_id = res.get("sessionId") or (resume_sid if msg_id == session_load_id else None)
+                replaying = False
                 if msg.get("error") or not session_id:
                     run["acp_unavailable"] = True
                     if proc.poll() is None:
@@ -368,6 +517,26 @@ def _pump_opencode(
                     return
                 run["acp_handshake_complete"] = True
                 run["conversation"] = session_id
+
+                modes = res.get("modes") if isinstance(res.get("modes"), dict) else {}
+                if modes:
+                    acp_caps["availableModes"] = list(modes.get("availableModes") or [])
+                    acp_caps["currentModeId"] = modes.get("currentModeId")
+                with contextlib.suppress(Exception):
+                    _persist_acp_capabilities(meta.get("provider"), acp_caps)
+
+                requested_mode = meta.get("mode") or meta.get("acp_mode")
+                if requested_mode and session_id:
+                    mode_res = set_acp_mode(
+                        send_rpc,
+                        session_id,
+                        str(requested_mode),
+                        acp_caps.get("availableModes"),
+                    )
+                    if not mode_res.get("ok"):
+                        meta["acp_mode_warning"] = mode_res.get("warning") or "ACP mode unsupported"
+                        write(f"[acp] {meta['acp_mode_warning']}")
+
                 if session_id and is_opencode:
                     monitor_thread = threading.Thread(
                         target=monitor_tokens, args=(session_id,), name="opencode-token-poller", daemon=True,
@@ -558,6 +727,42 @@ def _pump_opencode(
                     chunk_text = up.get("text") or up.get("chunk") or (up.get("content") if isinstance(up.get("content"), str) else (up.get("content") or {}).get("text")) or ""
                     if chunk_text:
                         response_chunks.append(chunk_text)
+
+                elif s_up == "available_commands_update":
+                    avail_cmds = list(up.get("availableCommands") or [])
+                    acp_caps["availableCommands"] = avail_cmds
+                    with contextlib.suppress(Exception):
+                        _persist_acp_capabilities(meta.get("provider"), acp_caps)
+                    try:
+                        import slash_commands
+                        slash_commands.learn(
+                            meta.get("provider"),
+                            [
+                                {
+                                    "name": str(c.get("name") or c.get("command") or ""),
+                                    "description": str(c.get("description") or c.get("summary") or ""),
+                                }
+                                if isinstance(c, dict)
+                                else c
+                                for c in avail_cmds
+                            ],
+                        )
+                    except Exception:
+                        pass
+
+                elif s_up in ("current_mode_update", "modes"):
+                    if "currentModeId" in up:
+                        acp_caps["currentModeId"] = up.get("currentModeId")
+                    if "availableModes" in up:
+                        acp_caps["availableModes"] = list(up.get("availableModes") or [])
+                    modes_obj = up.get("modes") if isinstance(up.get("modes"), dict) else None
+                    if modes_obj:
+                        if "currentModeId" in modes_obj:
+                            acp_caps["currentModeId"] = modes_obj.get("currentModeId")
+                        if "availableModes" in modes_obj:
+                            acp_caps["availableModes"] = list(modes_obj.get("availableModes") or [])
+                    with contextlib.suppress(Exception):
+                        _persist_acp_capabilities(meta.get("provider"), acp_caps)
 
                 continue
 

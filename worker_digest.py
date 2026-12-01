@@ -236,6 +236,9 @@ def lines_for(files: List[str], provider: str, max_lines: int = 2, model: str = 
                 break
         if f_overlap:
             line = it.get("line")
+            # Only warn about the provider this worker actually runs on.
+            if line and provider and not str(line).lower().startswith(str(provider).lower() + "/"):
+                continue
             if line and line not in matched:
                 matched.append(line)
             if len(matched) >= max_lines:

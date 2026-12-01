@@ -181,7 +181,75 @@ def _skeleton_item(file_part: str, symbol: str, root: str, explicit: bool) -> Op
     return os.path.relpath(abs_path, root), 1, max(1, nlines), out, abs_path
 
 
+def _callers_text(symbol: str, root: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "grep", "-n", "-I", "-F", "-e", f"{symbol}(", "--", ".", ":!tests"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return ""
+        blocks: List[str] = []
+        for raw in proc.stdout.splitlines():
+            parts = raw.split(":", 2)
+            if len(parts) < 3:
+                continue
+            relpath, lineno_s, text = parts
+            if f"def {symbol}" in text or f"function {symbol}" in text:
+                continue
+            try:
+                lineno = int(lineno_s)
+            except ValueError:
+                continue
+            abs_p = os.path.realpath(os.path.join(root, relpath))
+            if not (abs_p == root or abs_p.startswith(root + os.sep)) or not os.path.isfile(abs_p):
+                continue
+            try:
+                with open(abs_p, "r", encoding="utf-8", errors="replace") as f:
+                    file_lines = f.read().splitlines()
+            except Exception:
+                continue
+            snippet = "\n".join(file_lines[max(0, lineno - 5) : lineno + 4])
+            blocks.append(f"# {relpath}:{lineno}\n{snippet}")
+            if len(blocks) >= 3:
+                break
+        if not blocks:
+            return ""
+        out = f"\n\n# --- callers of {symbol} ---\n" + "\n".join(blocks) + "\n"
+        return out[:3000]
+    except Exception:
+        return ""
+
+
 def _extract_code_item(item: str, cwd: str) -> Optional[Tuple[str, int, int, str, str]]:
+    """Resolve an item specification to (display_path, start_line, end_line, content, abs_path).
+
+    Forms: path:symbol, path:START-END, path:LINE (the enclosing def for .py, else a +-10 line window),
+    a bare path (the whole file when it has fewer than 400 lines), and trailing +callers on path:symbol."""
+    item = str(item or "").strip()
+    want = item.endswith("+callers")
+    if want:
+        item = item[:-len("+callers")]
+    res = _extract_code_item_base(item, cwd)
+    if not res or not want or ":" not in item:
+        return res
+    target = item.rsplit(":", 1)[1]
+    for suf in ("~skel", "~only"):
+        if target.endswith(suf):
+            target = target[:-len(suf)]
+    if not re.fullmatch(r"[A-Za-z_][\w.]*", target):
+        return res
+    display_path, start, end, content, abs_path = res
+    extra = _callers_text(target.split(".")[-1], os.path.realpath(cwd))
+    return (display_path, start, end, content + extra, abs_path) if extra else res
+
+
+def _extract_code_item_base(item: str, cwd: str) -> Optional[Tuple[str, int, int, str, str]]:
     """Resolve an item specification to (display_path, start_line, end_line, content, abs_path).
 
     Forms: path:symbol, path:START-END, path:LINE (the enclosing def for .py, else a +-10 line window)
@@ -255,16 +323,65 @@ def _extract_code_item(item: str, cwd: str) -> Optional[Tuple[str, int, int, str
                         a_start = max(1, min(a_start, len(lines)))
                         a_end = max(a_start, min(a_end, len(lines)))
                         return (display_path, a_start, a_end, "".join(lines[a_start - 1 : a_end]), abs_path)
-                pattern = re.compile(r'\bfunction\s+' + re.escape(target) + r'\b')
+                _t = re.escape(target)
+                decl_pattern = re.compile(
+                    rf"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:type|interface|enum|const\s+enum|abstract\s+class|class|async\s+function\*?|function\*?|const|let|var)\s+{_t}\b"
+                )
+                for i, line in enumerate(lines):
+                    if decl_pattern.search(line):
+                        start_l = i + 1
+                        end_cap = min(len(lines), i + 400)
+                        depth = 0
+                        saw_brace = False
+                        end_l = end_cap
+                        for j in range(i, end_cap):
+                            cur = lines[j]
+                            in_str = ""
+                            escaped = False
+                            k = 0
+                            n_cur = len(cur)
+                            while k < n_cur:
+                                ch = cur[k]
+                                if escaped:
+                                    escaped = False
+                                elif in_str:
+                                    if ch == "\\":
+                                        escaped = True
+                                    elif ch == in_str:
+                                        in_str = ""
+                                else:
+                                    if ch == "/" and k + 1 < n_cur and cur[k + 1] == "/":
+                                        break
+                                    if ch in ("'", '"', "`"):
+                                        in_str = ch
+                                    elif ch == "{":
+                                        depth += 1
+                                        saw_brace = True
+                                    elif ch == "}":
+                                        depth = max(0, depth - 1)
+                                k += 1
+                            if saw_brace and depth == 0:
+                                end_l = j + 1
+                                break
+                            if not saw_brace:
+                                if cur.rstrip().endswith(";"):
+                                    end_l = j + 1
+                                    break
+                                if j > i and not cur.strip():
+                                    end_l = j
+                                    break
+                        content = "".join(lines[start_l - 1 : end_l])
+                        return (display_path, start_l, end_l, content, abs_path)
+                pattern = re.compile(rf'\bfunction\*?\s+{_t}\b|\b(?:const|let|var)\s+{_t}\s*=|\bclass\s+{_t}\b|^\s*(?:static\s+)?(?:async\s+)?{_t}\s*\([^)]*\)\s*\{{')
                 for i, line in enumerate(lines):
                     if pattern.search(line):
                         start_l = i + 1
                         indent_len = len(line) - len(line.lstrip())
                         end_l = None
-                        if line.rstrip().endswith("}") and "{" in line and line.count("{") == line.count("}"):
+                        if line.count("{") == line.count("}") and line.count("(") == line.count(")") and line.rstrip().endswith(("}", ";", ",")):
                             end_l = start_l
                         else:
-                            for j in range(i + 1, len(lines)):
+                            for j in range(i + 1, min(len(lines), i + 400)):
                                 cand = lines[j]
                                 cand_indent = len(cand) - len(cand.lstrip())
                                 if cand_indent == indent_len and cand.strip().startswith("}"):
@@ -508,5 +625,76 @@ def outline(abs_path: str) -> str:
         res += "\n"
     res += f"[... {len(lines) - 40} more lines]\n"
     return res
+
+
+def resolve_target_code_packets(files: List[str], root_dir: str, limit: int = 8) -> List[str]:
+    """Resolve concise target code packet strings for files under root_dir up to limit."""
+    if not files or limit <= 0:
+        return []
+    real_root = os.path.realpath(root_dir)
+    packets: List[str] = []
+    seen: Set[str] = set()
+
+    for item in files:
+        if not item or not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        abs_p = cleaned if os.path.isabs(cleaned) else os.path.join(real_root, cleaned)
+        real_p = os.path.realpath(abs_p)
+
+        # Ignore missing files or paths outside root_dir
+        if not os.path.exists(real_p) or not os.path.isfile(real_p):
+            continue
+        try:
+            rel = os.path.relpath(real_p, real_root)
+        except ValueError:
+            continue
+        if rel.startswith("..") or rel == ".":
+            continue
+
+        item_packets: List[str] = []
+        if rel.endswith(".py"):
+            try:
+                with open(real_p, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+                import ast
+                tree = ast.parse(content, filename=real_p)
+                for node in tree.body:
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        item_packets.append(f"{rel}:{node.name}")
+            except Exception:
+                item_packets = []
+
+            if not item_packets:
+                try:
+                    with open(real_p, "r", encoding="utf-8", errors="replace") as f:
+                        line_count = sum(1 for _ in f)
+                except Exception:
+                    line_count = 0
+                max_lines = _whole_file_max_lines()
+                if 0 < line_count <= max_lines:
+                    item_packets.append(rel)
+                else:
+                    item_packets.append(f"{rel}:1-40")
+        elif rel.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx")):
+            ot = outline(real_p)
+            if ot:
+                item_packets.append(f"{rel}:1-40")
+            else:
+                item_packets.append(f"{rel}:1-40")
+        else:
+            item_packets.append(f"{rel}:1-40")
+
+        for pkt in item_packets:
+            if pkt not in seen:
+                seen.add(pkt)
+                packets.append(pkt)
+                if len(packets) >= limit:
+                    return packets
+
+    return packets
+
 
 

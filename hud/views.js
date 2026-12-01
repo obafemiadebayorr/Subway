@@ -13,7 +13,7 @@ export function renderSection(section) {
   return (section && section.rows) || [];
 }
 
-import { aiPrompt, isWorkerId, steerFromComposer } from "./ai-prompt.js";
+import { isWorkerId, steerFromComposer } from "./lib.js";
 
 let resetCycle = { index: 0, lastAdvanced: 0 };
 
@@ -2154,10 +2154,15 @@ export function modelsPage(d) {
       track = { rate, landed, noChange, failed, stopped, runs: landed + noChange + failed + stopped };
     }
     const c = skill(m, "coding"); const r = skill(m, "reasoning"); const w = skill(m, "writing");
+    const axesRaw = (m.axes && typeof m.axes === "object") ? m.axes : {};
+    const axes = {};
+    for (const [k, v] of Object.entries(axesRaw)) { const n = scoreNum(v); if (n != null) axes[k] = n; }
     const direct = benchScores ? scoreNum(benchScores[m.model]) : null;
     const trio = [c, r, w].filter((v) => v != null);
     const overall = direct != null ? direct : (trio.length ? trio.reduce((a, b) => a + b, 0) / trio.length : null);
-    return { source, badges, notes, used, track, coding: c, reasoning: r, writing: w, overall };
+    const costPerTask = scoreNum(m.cost_per_task);
+    const tokensPerTask = scoreNum(m.tokens_per_task);
+    return { source, badges, notes, used, track, coding: c, reasoning: r, writing: w, overall, axes, costPerTask, tokensPerTask };
   };
 
   const METRICS = {
@@ -2168,6 +2173,38 @@ export function modelsPage(d) {
     track: { label: "Track record", max: 100, ticks: [0, 25, 50, 75, 100], value: (f) => (f.track ? f.track.rate : null), fmt: (v) => `${Math.round(v)}%` },
     tokens: { label: "Tokens, 7 days", max: 0, ticks: null, value: (f) => (f.used == null ? null : f.used), fmt: (v) => tokens(v) },
   };
+  /* Leaderboard axes from the weekly multi-source refresh (arena.ai agent indexes via
+     HF): a tab appears per axis the data actually carries, so a source that is down
+     simply hides its tab instead of showing an empty chart. */
+  const AXIS_LABELS = {
+    arena_agent: "Agent index",
+    arena_capability: "Capability",
+    arena_steerability: "Steerability",
+    arena_task_outcome: "Task outcome",
+    arena_tool_efficiency: "Tool efficiency",
+    arena_webdev: "Web dev",
+    arena_search: "Search",
+    arena_vision: "Vision",
+  };
+  const axisMetrics = {};
+  for (const [id, label] of Object.entries(AXIS_LABELS)) {
+    if (allModels.some((m) => (m.axes || {})[id] != null)) {
+      axisMetrics[id] = { label, max: 5, ticks: [0, 1, 2, 3, 4, 5], value: (f) => (f.axes || {})[id], fmt: (v) => `${v}` };
+    }
+  }
+  if (allModels.some((m) => m.cost_per_task != null)) {
+    axisMetrics.cost_per_task = {
+      label: "$/task (p50)", max: 0, ticks: null, asc: true,
+      value: (f) => f.costPerTask, fmt: (v) => `$${Number(v).toFixed(2)}`,
+    };
+  }
+  if (allModels.some((m) => m.tokens_per_task != null)) {
+    axisMetrics.tokens_per_task = {
+      label: "Tokens/task (p50)", max: 0, ticks: null, asc: true,
+      value: (f) => f.tokensPerTask, fmt: (v) => tokens(v),
+    };
+  }
+  Object.assign(METRICS, axisMetrics);
   if (!METRICS[modelMetric]) modelMetric = "overall";
   const metric = METRICS[modelMetric];
 
@@ -2176,6 +2213,27 @@ export function modelsPage(d) {
     const prov = (m.provider || "").toLowerCase();
     if (prov && !providers.includes(prov)) providers.push(prov);
   }
+  let bmRefreshing = false;
+  const refreshBenchmarks = async (btn) => {
+    if (bmRefreshing) return;
+    bmRefreshing = true;
+    btn.setAttribute("aria-busy", "true");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/benchmarks/refresh", {});
+      if (res && res.ok) {
+        document.dispatchEvent(new CustomEvent("subway:benchmarks-refreshed", { detail: res }));
+      } else if (res && res.error) {
+        window.toast?.(`Calibration failed: ${res.error}`);
+      }
+    } catch (e) {
+      window.toast?.(`Calibration failed: ${e.message || e}`);
+    } finally {
+      bmRefreshing = false;
+      btn.removeAttribute("aria-busy");
+      btn.disabled = false;
+    }
+  };
   const rerender = () => document.dispatchEvent(new Event("subway:rerender"));
   const seg = (label, items, current, set) => h("div", { class: "seg seg-compact", role: "group", "aria-label": label },
     items.map(([id, text]) => h("button", {
@@ -2187,7 +2245,10 @@ export function modelsPage(d) {
     || (m.provider || "").toLowerCase() === modelFilter.toLowerCase());
   const entries = filtered.map((m) => ({ m, f: facts(m) }))
     .map((x) => ({ ...x, v: metric.value(x.f) }))
-    .sort((a, b) => (b.v ?? -Infinity) - (a.v ?? -Infinity) || String(a.m.model).localeCompare(String(b.m.model)));
+    .sort((a, b) => (metric.asc
+      ? ((a.v ?? Infinity) - (b.v ?? Infinity))
+      : ((b.v ?? -Infinity) - (a.v ?? -Infinity)))
+      || String(a.m.model).localeCompare(String(b.m.model)));
 
   const rows = entries.map(({ m, f, v }) => ({
     id: keyOf(m),
@@ -2207,12 +2268,19 @@ export function modelsPage(d) {
   const tooltip = (row) => {
     const { m, f } = row;
     const pip = (label, val) => h("span", { class: "bc-tip-skill" }, h("span", {}, label), h("b", { class: "num" }, val == null ? "—" : String(val)));
+    const axisPips = Object.entries(AXIS_LABELS)
+      .filter(([id]) => (f.axes || {})[id] != null)
+      .map(([id, label]) => pip(label, (f.axes || {})[id]));
     return h("div", {},
       h("div", { class: "bc-tip-head" },
         h("span", { class: "bc-swatch", style: `background:${row.color}` }),
         h("b", {}, m.model || "Default"),
         h("span", { class: "bc-tip-prov" }, providerDisplayName(m.provider))),
       h("div", { class: "bc-tip-skills" }, pip("Coding", f.coding), pip("Reasoning", f.reasoning), pip("Writing", f.writing)),
+      axisPips.length ? h("div", { class: "bc-tip-skills" }, axisPips) : null,
+      (f.costPerTask != null || f.tokensPerTask != null) ? h("div", { class: "bc-tip-skills" },
+        pip("$/task", f.costPerTask != null ? `$${f.costPerTask.toFixed(2)}` : null),
+        pip("Tokens/task", f.tokensPerTask)) : null,
       h("div", { class: "bc-tip-line" }, statLine(f)),
       h("div", { class: "bc-tip-line muted" }, [f.source, ...f.notes].join(" · ")));
   };
@@ -2255,14 +2323,26 @@ export function modelsPage(d) {
   };
 
   const scored = entries.filter((x) => x.v != null).length;
+  const bmAgeDays = bm.fetched_at ? (Date.now() - bm.fetched_at * 1000) / 86400000 : null;
+  const bmStale = bmAgeDays != null && bmAgeDays > 7;
+  const bmDateNode = h("span", {
+    class: "mono" + (bmStale ? " models-bm-stale" : ""),
+    title: bmStale ? `Calibration is ${Math.round(bmAgeDays)} days old — refresh overdue` : "Calibration age",
+  }, `${bmDate}${bmStale ? ` · ${Math.round(bmAgeDays)}d stale` : ""}`);
   const chartCard = h("section", { class: "card models-card", "aria-labelledby": "models-page-title" },
     h("div", { class: "card-head models-head" },
       h("div", {},
         h("h2", { class: "card-title", id: "models-page-title" }, "Model rankings"),
         h("div", { class: "card-sub" },
-          `${filtered.length} model${filtered.length === 1 ? "" : "s"} · ${metric.label}, highest first · `,
+          `${filtered.length} model${filtered.length === 1 ? "" : "s"} · ${metric.label}, ${metric.asc ? "lowest first" : "highest first"} · `,
           bmNode,
-          `, ${bmDate}`))),
+          `, `,
+          bmDateNode,
+          h("button", {
+            class: "btn models-bm-refresh", type: "button",
+            title: "Recalibrate all leaderboard axes now (about 10 seconds)",
+            on: { click: (e) => refreshBenchmarks(e.currentTarget) },
+          }, "Refresh")))),
     h("div", { class: "models-controls" },
       seg("Measure", Object.entries(METRICS).map(([id, x]) => [id, x.label]), modelMetric, (v) => { modelMetric = v; }),
       seg("Filter by provider", [["All", "All"], ...providers.map((p) => [p, providerDisplayName(p)])], modelFilter, (v) => { modelFilter = v; })),
@@ -3436,14 +3516,8 @@ export function threadsPage(d, chats, onRefresh, error = "") {
     body = h("div", { class: "thread-list" }, chatList.map((c) => threadCard(c, d, onRefresh)));
   }
 
-  /* The composer belongs to the whole Threads page, in both views. Canvas view
-     hands it the selected thread as context; Image view targets via @. */
-  const canvasChat = threads.view === "canvas" ? (chatList.find((c) => c.id === threads.graphSel) || chatList[0] || null) : null;
-  const composerEl = aiPrompt({ context: "threads", thread: canvasChat, chats: chatList });
-  const tetherHost = h("div", { class: "tt-tether-host" });
-  const composer = h("div", { class: "tt-composer-field", "data-thread": canvasChat || "" }, tetherHost, composerEl);
   return [
-    h("section", { class: "card threads-card" }, toolbar, body, composer),
+    h("section", { class: "card threads-card" }, toolbar, body),
     linkedStationsCard(threads.linked),
     threadLogsCard(d?.thread_logs || d?.thread_log),
     exclusionsFold(d?.exclusions, onRefresh),

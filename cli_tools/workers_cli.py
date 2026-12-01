@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 
 import server as _s
@@ -92,7 +93,10 @@ def t_watch_workers(wait_seconds: int = 50) -> str:
     return "Nothing new. Workers are still running."
 
 
-def t_await_worker(worker_id: str = "", timeout_seconds: int = 600) -> str:
+CHAIN_CHILD_WAIT = 15
+
+
+def t_await_worker(worker_id: str = "", timeout_seconds: int = 600, follow_chain: bool = True) -> str:
     """Block until a worker finishes, then return its own report.
 
     The native subagent shape: one call that returns the result. Spawning plus waiting
@@ -101,21 +105,111 @@ def t_await_worker(worker_id: str = "", timeout_seconds: int = 600) -> str:
     wid = str(worker_id or "").strip()
     if not _s.WORKER_ID_RE.match(wid):
         return f"Invalid worker ID `{wid}`. Expected worker_<6 hex>."
-    meta = _s.wait_for_worker(wid, timeout_seconds=timeout_seconds)
-    status = str(meta.get("status") or "unknown")
-    if not meta.get("wait_timed_out"):
-        waiter = _s._self_id()
-        if waiter and waiter != "unknown" and waiter != wid:
-            import thread_edges
-            thread_edges.edge("waited_on", waiter, wid, {"status": status})
-    report = str(meta.get("report") or "").strip()
-    lines = [f"# Worker `{wid}`", f"Status: {status}"]
-    if meta.get("exit_code") is not None:
-        lines.append(f"Exit code: {meta['exit_code']}")
-    if meta.get("reason"):
-        lines.append(f"Reason: {meta['reason']}")
-    if meta.get("wait_timed_out"):
-        lines.append(f"Still running after {timeout_seconds}s. Call await_worker again, or worker_status.")
+
+    start_time = time.monotonic()
+    curr_id = wid
+    chain_lines: list[str] = []
+    seen = {curr_id}
+    hops = 0
+    max_hops = 50
+
+    last_meta: dict[str, Any] = {}
+    last_status = "unknown"
+    budget_exhausted = False
+
+    while True:
+        elapsed = time.monotonic() - start_time
+        remaining_budget = max(0.0, float(timeout_seconds) - elapsed)
+        if remaining_budget <= 0.0:
+            budget_exhausted = True
+            break
+
+        meta = _s.wait_for_worker(curr_id, timeout_seconds=remaining_budget)
+        last_meta = meta
+        status = str(meta.get("status") or "unknown")
+        last_status = status
+
+        if not meta.get("wait_timed_out"):
+            waiter = _s._self_id()
+            if waiter and waiter != "unknown" and waiter != curr_id:
+                import thread_edges
+                thread_edges.edge("waited_on", waiter, curr_id, {"status": status})
+
+        if meta.get("wait_timed_out"):
+            # Timed out on curr_id
+            break
+
+        if not follow_chain:
+            break
+
+        _u = meta.get("unit") if isinstance(meta.get("unit"), dict) else {}
+        _last_unit = bool(_u.get("total")) and not meta.get("then") and int(_u.get("index") or 0) + 1 >= int(_u.get("total") or 0)
+        has_chain_steps = bool(meta.get("then") or _u) and not _last_unit
+        if not has_chain_steps or hops >= max_hops:
+            break
+
+        # Poll parent meta up to CHAIN_CHILD_WAIT seconds (sleep 1s) for triggered to appear
+        child_id = None
+        child_meta = None
+        poll_start = time.monotonic()
+        while time.monotonic() - poll_start < CHAIN_CHILD_WAIT:
+            parent_meta = _s._load_worker(curr_id) or meta
+            triggered = parent_meta.get("triggered")
+            if isinstance(triggered, list) and triggered:
+                potential_child = str(triggered[-1])
+                if potential_child and potential_child not in seen:
+                    child_id = potential_child
+                    child_meta = _s._load_worker(child_id) or {}
+                    break
+            time.sleep(1)
+
+        if not child_id:
+            chain_lines.append(f"Chain: ended at {curr_id}; no next step started (check worker_status).")
+            break
+
+        # Record chain continuation line
+        is_rev = bool(child_meta.get("verdict") or child_meta.get("is_reviewer")) if child_meta else False
+        if is_rev:
+            chain_lines.append(f"Chain: {curr_id} ended ({status}); reviewed by {child_id}")
+        else:
+            chain_lines.append(f"Chain: {curr_id} ended ({status}); continued as {child_id}")
+
+        seen.add(child_id)
+        curr_id = child_id
+        hops += 1
+
+    lines = [f"# Worker `{wid}`", f"Status: {last_status}"]
+    if last_meta.get("exit_code") is not None:
+        lines.append(f"Exit code: {last_meta['exit_code']}")
+    if last_meta.get("reason"):
+        lines.append(f"Reason: {last_meta['reason']}")
+    if last_meta.get("wait_timed_out") or budget_exhausted:
+        if follow_chain and curr_id != wid:
+            lines.append(f"Chain still running at {curr_id} after {timeout_seconds}s. Call await_worker({curr_id}) again.")
+        else:
+            lines.append(f"Still running after {timeout_seconds}s. Call await_worker again, or worker_status.")
+
+    lines.extend(chain_lines)
+    if follow_chain and not last_meta.get("wait_timed_out") and not budget_exhausted:
+        # If follow_chain was enabled and chain completed (or only 1 worker with no chain)
+        lines.append(f"Chain end: {curr_id} {last_status}")
+
+    unit = last_meta.get("unit") or last_meta.get("units") or last_meta.get("chain")
+    if isinstance(unit, dict):
+        cwd = str(unit.get("cwd") or "")
+        if cwd:
+            try:
+                from workers import units as _units
+                manifest = _units.load_manifest(cwd)
+                if manifest:
+                    _units.summary(manifest)  # ensure available/valid
+                    total = len(manifest.get("units") or [])
+                    done = sum(1 for e in (manifest.get("units") or []) if isinstance(e, dict) and e.get("status") == "done")
+                    lines.append(f"Chain: {done}/{total} units done")
+            except Exception:
+                pass
+
+    report = str(last_meta.get("report") or "").strip()
     lines.append("")
     lines.append(report if report else "No final report: the worker did not write one.")
     return "\n".join(lines)
@@ -210,4 +304,38 @@ def _t_worker_status_impl(worker_id: str = "", track: str = "", all: bool = Fals
             if tail:
                 return f"# Worker `{worker_id}`\nMetadata was deleted, but its log survives:\n```text\n{tail}\n```"
         return f"Worker `{worker_id}` not found."
-    return _s.worker_listing(track=track, all=all)
+    if all:
+        return _s.worker_listing(track=track, all=all)
+    records = _s._all_workers(include_archive=False)
+    if track:
+        records = [r for r in records if (r.get("track") or "main") == track]
+    records.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+    total = len(records)
+    shown = records[:25]
+    lines = []
+    for r in shown:
+        rid = str(r.get("id") or "")
+        status = str(r.get("status") or "")
+        prov = str(r.get("provider") or "")
+        model = str(r.get("model") or "")
+        role = str(r.get("role") or "")[:50]
+        calls = r.get("tool_calls")
+        try:
+            calls = int(calls or 0)
+        except (TypeError, ValueError):
+            calls = 0
+        lines.append(f"{rid} | {status} | {prov}/{model} | {role} | {calls} calls")
+    # Log-only workers (metadata gone, log kept) count as track main, as in the full listing.
+    if (track or "main") == "main":
+        try:
+            known = {str(r.get("id") or "") for r in records}
+            for name in sorted(os.listdir(_s.WORKERS_DIR)):
+                wid = name[:-4] if name.endswith(".log") else ""
+                if wid and _s.WORKER_ID_RE.match(wid) and wid not in known \
+                        and not os.path.exists(os.path.join(_s.WORKERS_DIR, wid + ".json")):
+                    lines.append(f"{wid} | log only | - | - | -")
+        except Exception:
+            pass
+    if total > len(shown):
+        lines.append(f"… {total - len(shown)} more — pass worker_id=… for detail, or all=true for the full dump.")
+    return "\n".join(lines) if lines else "No workers have been spawned yet."

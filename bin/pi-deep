@@ -25,10 +25,15 @@ set -eu
 #    else the OSS default.
 if [ -z "${PI_CODING_AGENT_DIR:-}" ]; then
   _pi_deepai_url() {
-    python3 -c 'import json,sys
+    # Prints the deepai baseUrl, or nothing when this config can't work headless: the app
+    # writes apiKey as an env reference ("$NAME") that only the app sets for its own pi, so
+    # a headless run sees no models. The key itself is never read or printed.
+    python3 -c 'import json,os,sys
 try:
-    d = json.load(open(sys.argv[1]))
-    print(d.get("providers", {}).get("deepai", {}).get("baseUrl", "") or "")
+    p = json.load(open(sys.argv[1])).get("providers", {}).get("deepai", {})
+    k = str(p.get("apiKey", ""))
+    ref = k[2:-1] if k.startswith("${") and k.endswith("}") else (k[1:] if k.startswith("$") and not k.startswith("$$") else "")
+    print("" if ref and not os.environ.get(ref) else (p.get("baseUrl", "") or ""))
 except Exception:
     print("")' "$1" 2>/dev/null
   }
@@ -70,7 +75,7 @@ except Exception:
   fi
   if [ -z "${PI_CODING_AGENT_DIR:-}" ] && [ -f "$HOME/.subway-context/pi/models.json" ]; then
     PI_CODING_AGENT_DIR="$HOME/.subway-context/pi"
-    echo "pi-deep: using subway config (app not running) ($PI_CODING_AGENT_DIR)" >&2
+    echo "pi-deep: using subway config ($PI_CODING_AGENT_DIR)" >&2
   fi
 fi
 if [ -z "${PI_CODING_AGENT_DIR:-}" ]; then

@@ -184,7 +184,7 @@ const CSS = `
 .cb-badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--ground);color:var(--muted);white-space:nowrap}
 .cb-badge.gold{background:color-mix(in srgb,var(--ochre) 16%,transparent);color:#8a6418}
 .cb-badge.sky{background:var(--sky-chip);color:var(--sky-ink)}
-.cb-dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex-shrink:0}
+.cb-dot{width:var(--dot);height:var(--dot);border-radius:50%;background:var(--muted);flex-shrink:0}
 .cb-dot.is-online{background:#3E9C6B;box-shadow:0 0 0 3px rgba(62,156,107,.15)}
 .cb-dot.is-idle{background:var(--ochre)}
 .cb-dot.is-running{background:var(--sky);box-shadow:0 0 0 3px rgba(38,146,166,.15)}

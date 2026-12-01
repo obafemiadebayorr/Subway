@@ -66,6 +66,11 @@ def _settle_worker_result(result: Dict[str, Any], meta: Dict[str, Any], no_chang
     has_children = bool(worker_id and any(w.get("parent_id") == worker_id for w in _s._all_workers()))
     if "subagents" in (meta.get("capabilities") or []) or has_children or not _s._worker_expected_to_edit(meta):
         return
+    if not str(reply or "").strip():
+        result["status"] = "stalled"
+        result["stall"] = True
+        result["reason"] = f"Completed with no files changed and empty reply. {note}".strip()
+        return
     result["status"] = "failed"
     result["reason"] = f"No changes made. {note}".strip()
 
@@ -76,6 +81,8 @@ def _determine_outcome(meta: Dict[str, Any], result: Dict[str, Any]) -> str:
         return meta["outcome"]
     status = result.get("status") or meta.get("status", "")
     reason = str(result.get("reason") or meta.get("reason") or "")
+    if status == "stalled":
+        return "stalled"
     if status == "budget_stopped" or "budget" in reason.lower():
         return "budget_stopped"
     if "no files changed" in reason.lower() or "no changes made" in reason.lower():
@@ -311,6 +318,100 @@ def record_worker_outcome(meta: Dict[str, Any], result: Dict[str, Any]) -> None:
         data["updated_at"] = now
         _s._write_json_atomic(weights_file, data)
 
+    # Miner hook: extract lessons and tune patterns from completed runs
+    with contextlib.suppress(Exception):
+        from worker_supervision import miner as _ws_miner
+        _ws_miner.extract_lesson_from_run(meta, result)
+        _ws_miner.mine_past_runs()
+
+    _emit_worker_manifest(meta)
+
+
+def _emit_worker_manifest(meta: Dict[str, Any]) -> None:
+    try:
+        import manifest.envelope
+        import manifest.store
+
+        thread_id = str(meta.get("thread") or meta.get("track") or "main")
+
+        tokens = meta.get("tokens_used") or meta.get("tokens")
+        if tokens is None:
+            usage = meta.get("usage")
+            if isinstance(usage, dict):
+                tokens = usage.get("total") or usage.get("total_tokens")
+                if tokens is None:
+                    tok_sum = usage.get("input", 0) + usage.get("output", 0) + usage.get("thinking", 0)
+                    if tok_sum > 0:
+                        tokens = tok_sum
+
+        elapsed_s = meta.get("elapsed_s") or meta.get("duration_s")
+
+        block = {
+            "type": "worker",
+            "entity_id": str(meta.get("id") or ""),
+            "role": str(meta.get("role") or ""),
+            "status": str(meta.get("status") or ""),
+            "provider": str(meta.get("provider") or ""),
+            "model": str(meta.get("model") or ""),
+            "isolate": bool(meta.get("isolate", False)),
+            "branch": meta.get("branch") or None,
+            "tokens": tokens,
+            "elapsed_s": elapsed_s,
+            "approval_code": meta.get("approval_code") or None,
+            "report": meta.get("report") or None,
+            "reason": meta.get("reason") or None,
+            "step_summary": meta.get("step_summary") or None,
+        }
+
+        actor = {
+            "kind": "worker",
+            "id": str(meta.get("id") or thread_id),
+            "verified": True,
+        }
+
+        ev = manifest.envelope.make_envelope(
+            thread=thread_id,
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block=block,
+            actor=actor,
+        )
+        manifest.store.append_event(thread_id, ev)
+
+        # Budget entry for this worker's exit usage (best effort, never raises).
+        from governor import emit_budget_manifest
+
+        def _to_int(value):
+            try:
+                return int(value or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        usage = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
+        tokens_in = _to_int(usage.get("input") or usage.get("tokens_in") or meta.get("tokens_in"))
+        tokens_out = _to_int(usage.get("output") or usage.get("tokens_out") or meta.get("tokens_out"))
+        if not (tokens_in or tokens_out) and tokens is not None:
+            tokens_in = _to_int(tokens)
+
+        emit_budget_manifest(
+            thread_id=thread_id,
+            scope="worker",
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            cost_usd=meta.get("cost_usd") or 0.0,
+            elapsed_s=elapsed_s or 0.0,
+            limit_tokens=meta.get("limit_tokens"),
+            limit_seconds=meta.get("limit_seconds"),
+            governor_action=(
+                meta.get("governor_action")
+                or ("block" if str(meta.get("status") or "") == "budget_stopped" else None)
+            ),
+            reason=str(meta.get("reason") or ""),
+        )
+    except Exception:
+        pass
+
 def _matches_job_type(record: Dict[str, Any], tier: str, role: str) -> bool:
     rec_jt = record.get("job_type")
     jt = _s._job_type(tier, role)
@@ -321,6 +422,18 @@ def _matches_job_type(record: Dict[str, Any], tier: str, role: str) -> bool:
     if rec_jt and (rec_jt == f"{tier}:{role}" or rec_jt == f"{tier}_{role}" or rec_jt == tier):
         return True
     return False
+
+
+def _is_principal_class_thread(meta: Dict[str, Any]) -> bool:
+    return isinstance(meta, dict) and (
+        meta.get("principal_class") is True
+        or meta.get("thread_kind") == "independent"
+        or (
+            meta.get("thread_kind") == "fork"
+            and not (meta.get("thread_parent") or meta.get("parent") or meta.get("parent_thread_id"))
+        )
+    )
+
 
 def _update_worker_status(meta: Dict[str, Any]) -> Dict[str, Any]:
     """Settle a running worker from its supervisor's exit record, the only reliable result."""
@@ -362,6 +475,11 @@ def _update_worker_status(meta: Dict[str, Any]) -> Dict[str, Any]:
         _s._record_activity_finished(current)
         status = str(current.get("status") or result.get("status") or "failed")
         message = f"Worker {wid} ({current.get('role') or 'worker'}) ended: {status}."
+        # Board: tasks this worker owns move to done/stalled/blocked/dropped as it ends (before the
+        # worker event, so a board reloading on that event already sees the change).
+        with contextlib.suppress(Exception):
+            import thread_tasks
+            thread_tasks.worker_ended(wid, status, str(result.get("reason") or current.get("reason") or ""))
         # Roadmap 38a2: a state change on the live stream, so a phone can follow work
         # without polling /api/status. Non-blocking; a missing HUD is not an error.
         with contextlib.suppress(Exception):
@@ -400,14 +518,27 @@ def _update_worker_status(meta: Dict[str, Any]) -> Dict[str, Any]:
             if target_chat:
                 try:
                     from wake_driver import WakeEvent, wake_chat
-                    wake_ev = WakeEvent(
-                        kind=f"worker_{status}",
-                        worker_id=wid,
-                        chat_id=str(target_chat),
-                        text=message[:500],
-                        data={"status": status, "role": current.get("role"), "exit_code": result.get("exit_code")}
-                    )
-                    wake_chat(str(target_chat), wake_ev)
+                    if _is_principal_class_thread(current):
+                        if status == "completed":
+                            pass  # skip wake_chat for principal-class completed
+                        elif status in ("failed", "stopped", "timed_out", "budget_stopped", "stalled"):
+                            wake_ev = WakeEvent(
+                                kind="peer_note",
+                                worker_id=wid,
+                                chat_id=str(target_chat),
+                                text=f"[Peer thread {wid}] {status}: {reason or message}"[:500],
+                                data={"status": status, "role": current.get("role"), "exit_code": result.get("exit_code")}
+                            )
+                            wake_chat(str(target_chat), wake_ev)
+                    else:
+                        wake_ev = WakeEvent(
+                            kind=f"worker_{status}",
+                            worker_id=wid,
+                            chat_id=str(target_chat),
+                            text=message[:500],
+                            data={"status": status, "role": current.get("role"), "exit_code": result.get("exit_code")}
+                        )
+                        wake_chat(str(target_chat), wake_ev)
                 except Exception as e:
                     print(f"[wake] {status} for {target_chat} failed: {e!r}", file=sys.stderr)
         _s._record_worker_stat(current, result)

@@ -449,7 +449,7 @@ body:has(.scr-ov) .cmp{z-index:93}
 .scr-ban .scr-btn.ctl[aria-pressed=true]{background:#2f7d4f;border-color:#2f7d4f}
 .scr-body video.ctl{cursor:crosshair}
 .scr-body video:focus-visible{outline:2px solid #8ab4d8;outline-offset:-2px}
-.scr-dot{width:8px;height:8px;border-radius:50%;background:#e5533a;flex-shrink:0;animation:scrp 1.4s infinite}
+.scr-dot{width:var(--dot);height:var(--dot);border-radius:50%;background:#e5533a;flex-shrink:0;animation:scrp 1.4s infinite}
 @keyframes scrp{50%{opacity:.35}}
 @media (prefers-reduced-motion:reduce){.scr-dot{animation:none}}
 @media (min-width:768px){.scr-ask{left:auto;width:380px}}

@@ -14,6 +14,10 @@ const MORE_METRICS = [
   { id: "tool_calls", label: "Tool calls" },
   { id: "thinking", label: "Thinking" },
   { id: "cache", label: "Cache" },
+  { id: "cache_read", label: "Cache read" },
+  { id: "cache_per_call", label: "Cache read per call" },
+  { id: "code_mode", label: "Code Mode share" },
+  { id: "tool_search", label: "Tool search calls" },
   { id: "failures", label: "Failures" },
 ];
 const RANGES = [
@@ -41,7 +45,7 @@ const BUCKET_SECS = { "5min": 300, "15min": 900, "hour": 3600, "day": 86400 };
 
 function fmt(unit, v) {
   if (v == null) return "—";
-  if (unit === "tokens") return tokens(v);
+  if (unit === "tokens" || unit === "tokens/call") return tokens(v);
   if (unit === "seconds") return `${Math.round(v)}s`;
   if (unit === "pct") return `${Math.round(v * 100)}%`;
   return String(v);

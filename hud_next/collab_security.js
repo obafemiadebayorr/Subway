@@ -204,7 +204,7 @@ export const SECCSS = `
 .sc-res{list-style:none;margin:0;padding:0;display:grid;gap:6px;font-size:12.5px;overflow-wrap:anywhere}
 .sc-res .err{color:#A23B2A}
 .sc-ev{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--hair, var(--line));min-width:0;overflow-wrap:anywhere}
-.sc-dot{width:8px;height:8px;border-radius:50%;flex:none;margin-top:6px;background:var(--sky-shade, var(--muted))}
+.sc-dot{width:var(--dot);height:var(--dot);border-radius:50%;flex:none;margin-top:6px;background:var(--sky-shade, var(--muted))}
 .sc-dot.warn{background:var(--ochre, #b7791f)}
 .sc-dot.info{background:var(--muted)}
 .cb-seg-row{display:flex;gap:6px;flex-wrap:wrap}

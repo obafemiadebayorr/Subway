@@ -6,7 +6,7 @@
   let es = null, timer = 0, types = new Set(), last = 0;
   const fire = () => { timer = 0; const t = [...types]; types = new Set(); window.dispatchEvent(new CustomEvent("subway:push", { detail: { types: t } })); };
   const hit = (type) => { last = Date.now(); types.add(type); if (!timer) timer = setTimeout(fire, 120); };
-  const NAMES = ["worker", "workers", "worker_update", "worker_status", "worker_media", "permission", "approval", "audit", "status", "lock", "landing", "usage", "message", "screen_request", "screen_signal", "mail", "apps"];
+  const NAMES = ["worker", "workers", "worker_update", "worker_status", "worker_media", "permission", "approval", "audit", "status", "lock", "landing", "usage", "message", "screen_request", "screen_signal", "mail", "apps", "tasks"];
   // Re-emit every stream event on window so other modules (chatcore's queue) share this one EventSource.
   const emit = (name, ev) => {
     let data = null;
@@ -105,6 +105,9 @@
     es.onopen = () => { hit("connect"); emit("connect", null); syncPendingToasts(); };
   }
   open();
-  document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - last > 5000) hit("visible"); });
+  // Sleep or a backgrounded tab (ERR_NETWORK_IO_SUSPENDED) can leave the stream CLOSED for good; reopen on wake.
+  const revive = () => { if (!es || es.readyState === 2) { try { es && es.close(); } catch (_) {} open(); } };
+  window.addEventListener("online", revive);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) { revive(); if (Date.now() - last > 5000) hit("visible"); } });
   window.SubwayPush = { get connected() { return !!es && es.readyState === 1; } };
 })();

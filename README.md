@@ -1,6 +1,6 @@
 # Subway
 
-> **On-demand, token-efficient context transit system connecting independent AI coding agents across multiple windows (Antigravity, Claude Code, OpenCode terminal).**
+> **On-demand, token-efficient context transit system connecting independent AI coding agents across multiple windows (Antigravity, Claude Code, OpenCode, Cursor, Devin, Codex, Pi, and more).**
 
 ![Subway Tri-Agent Multi-Window Architecture](assets/subway-tri-pane-hero.jpg)
 _Live multi-window workspace: Claude Code IDE tab (center), OpenCode terminal (bottom dock), and Antigravity Gemini (right pane) connected concurrently via Subway._
@@ -30,7 +30,7 @@ When you work across multiple windows (e.g. Antigravity IDE on screen 1, Claude 
 
 ## Work Comfortably From Your Favourite IDE
 
-Stay in your groove without context switching. Whether you code inside **Antigravity**, **Claude Code**, **OpenCode**, **Pi**, **GitHub Copilot**, **Cursor**, or your favorite terminal dock, Subway keeps your agents unified in the background:
+Stay in your groove without context switching. Whether you code inside **Antigravity**, **Claude Code**, **OpenCode**, **Pi**, **GitHub Copilot**, **Cursor**, **Devin**, **Codex**, or your favorite terminal dock, Subway keeps your agents unified in the background:
 
 - **Stay in Your Environment**: Dispatch autonomous workers, coordinate multi-agent threads, and review diffs directly from your preferred editor or terminal without jumping across disconnected apps.
 - **Unified Live HUD**: Monitor real-time fleet health, active worker swarms, approval queues, quotas, and transit lines in an interactive heads-up display while remaining focused in your IDE.
@@ -57,11 +57,15 @@ _Universal on-demand multi-agent transit connecting Claude Code, Antigravity, an
 
 | Line | Storage Format | Supported Capabilities |
 | --- | --- | --- |
-| **Claude Code** | `~/.claude/projects/*/*.jsonl` | Full transcript, thoughts, active tab detection, PreToolUse collision hook, permission relay |
+| **Claude Code** | `~/.claude/projects/*/*.jsonl` | Full transcript, thoughts, active tab detection, PreToolUse collision hook, permission relay, background continue |
 | **Antigravity** | `~/.gemini/antigravity/brain/` & summaries DB | Full transcript, planner thoughts, historical FTS, worker dispatch via `agy` CLI |
-| **OpenCode** | `~/.local/share/opencode/opencode.db` | Full transcript, reasoning blocks, costs & models, subagent stubs |
+| **OpenCode** | `~/.local/share/opencode/opencode.db` | Full transcript, reasoning blocks, costs & models, subagent stubs, background continue |
+| **Cursor** | Cursor session stores | Transcript reading, live steps in HUD, worker dispatch, forks and session handoff |
+| **Devin** | Devin session stores | Transcript reading, live steps in HUD, worker dispatch, forks and session handoff |
+| **Codex** | Codex session stores | Transcript reading, live steps in HUD, forks and session handoff |
+| **Pi** | Pi session stores | Transcript reading, session handoff, and HUD chat support |
+| **GitHub Copilot** | `gh` sign-in and Copilot session stores | Usage gauges (chat, completions, premium requests), transcript reading, and Copilot inline tools |
 | **Kimi** | `~/.kimi-code/` sign-in | Usage gauges (5-hour, weekly, monthly), experimental; no worker dispatch |
-| **GitHub Copilot** | `gh` sign-in | Usage gauges (chat, completions, premium requests); no worker dispatch |
 
 ---
 
@@ -311,20 +315,31 @@ Subway provides a central **Workspace Guard** (`~/.subway/locks.json`):
 
 ---
 
-## Live Station Board HUD (`1.3.8`)
+## Live Station Board HUD
 
-Subway `1.3.8` includes a real-time, interactive **Station Departure Board HUD** available both in the terminal and as a web dashboard.
+Subway includes a real-time, interactive **Station Departure Board HUD** available in the browser, as an editor webview, and in the terminal.
 
 ### Architecture & Security
 
-- **`hud_next` Default & `/classic`**: `hud_next` is now the default web interface served at `http://127.0.0.1:7890`. The legacy cyber-transit dashboard (`hud/index.html`, `app.js`, `views.js`, `usage.js`, `lib.js`, `styles.css`) remains accessible at `http://127.0.0.1:7890/classic`.
+- **`hud_next` Default & `/classic`**: `hud_next` is the default web interface served at `http://127.0.0.1:7890`. The legacy cyber-transit dashboard (`hud/index.html`, `app.js`, `views.js`, `usage.js`, `lib.js`, `styles.css`) remains accessible at `http://127.0.0.1:7890/classic`.
 - **Principal small edits**: Settings → Principal → "Small edits allowed" (`principal_small_edit_lines`, default 0) lets the principal chat make edits of up to that many changed lines itself; 0 keeps every principal edit blocked so work goes to workers.
-- **Multi-Provider HUD Support**: Unified tracking, station browsing, and control across **Claude**, **Pi**, **OpenCode**, **Antigravity**, **Copilot**, **Cursor**, and **Devin**.
+- **Multi-Provider HUD Support**: Unified tracking, station browsing, and control across **Claude**, **Pi**, **OpenCode**, **Antigravity**, **Copilot**, **Cursor**, **Devin**, and **Codex**.
 - **Separate Chat & Mail Channels**: The HUD provides both direct chat delivery (`/api/chat`, with background continue for **OpenCode** and **Claude** chats) and the asynchronous **Fast Mail** channel (`send_note` / `reply_note`).
 - **Loopback Only (`127.0.0.1`)**: The HUD server binds strictly to `127.0.0.1` (or `SUBWAY_HUD_PORT`, default 7890). There is deliberately no option to bind to `0.0.0.0` or external network interfaces.
 - **Per-User Authentication Token**: Protected by a random HMAC token stored in `~/.subway/hud_token`. The token is injected into served HTML and validated via the `X-Subway-Token` header on all API calls. Requests missing or mismatched tokens are rejected with `403 Forbidden`.
 - **Live Updates**: HUD updates are pushed the moment a worker or permission changes (`GET /api/events`), about 1 ms locally. Chats still depend on the model taking its turn.
-- **HUD Features**: Displays budget rows with real usage, a reset card that cycles through providers, a spend chart coloured per provider, and worker history pages with Load more.
+
+### HUD Pages and Workflows
+
+- **Chats and Threads**: View chats across providers, manage thread settings, fork/rewind conversations, and follow thread inheritance for work mode, permissions, and defaults.
+- **Task Board**: Track tasks with status and detail, import supported native task lists read-only, and share task boards as markdown.
+- **Workers and Approvals**: Monitor worker swarms, inspect logs and status, approve or deny pending workers, and review permission requests.
+- **Gallery and Media**: Browse artifacts, files, links, and pasted images in the Gallery and per-chat Media views with lightbox previews.
+- **Skills, Landing, and Diffs**: Browse skills by agent/category, review landing/diff views, and inspect changes before merging.
+- **Settings and Project Scope**: Configure device and project-scoped settings, including permissions, terminal mode, work mode, and HUD preferences.
+
+### Display and Startup
+
 - **Low-power mode**: Settings → Appearance → Display (Auto/On/Off) uses a static map and background with no idle animation; Auto enables it for low-resource machines and the map pauses when the tab is hidden or idle.
 - **No Automatic Launch**: To conserve resources, the HUD **no longer starts automatically** when MCP connects. You start it whenever you want via:
   1. The `start_hud` MCP tool
@@ -349,6 +364,16 @@ export SUBWAY_HUD_ORIGINS="vscode-webview://*,http://127.0.0.1:3000"
 ```
 
 ---
+
+## Editor Extension
+
+The Subway editor extension brings the HUD into VS Code, Cursor, Windsurf, and Antigravity IDE.
+
+- **Webview panel and sidebar**: Open Subway as an editor webview panel with **Subway: Open HUD**, or use the Subway sidebar view.
+- **Maximized by default**: `subway.hud.openMaximized` opens the HUD tab maximized and hides side panels until you restore them.
+- **Keep HUD state**: `subway.hud.keepAliveWhenHidden` keeps the HUD where you left it when switching tabs or panels.
+- **Useful commands**: Run/restart server, open HUD in browser, reload HUD, share/stop sharing terminals, allow HUD commands in a shared terminal, and deliver text to the Antigravity agent panel.
+- **Install/update**: Install from the editor marketplace as **The Subway** (`singularity-robotics.usesubway`) or use `subway install` / `subway update-extension`.
 
 ## Terminals
 
@@ -392,6 +417,7 @@ Subway tracks live rate limits, token usage, and session windows across detected
   - `copilot_inline_floor_pct`: Optional allowance floor percentage (default `0`, off unless set) below which inline completions are denied.
   - `copilot_inline_monthly_cap`: Monthly allowance cap for inline Copilot calls (default `100`).
   - `copilot_inline_per_worker_cap`: Per-worker cap for inline Copilot calls (default `5`).
+  - Inline Copilot works without VS Code: `npm install -g @github/copilot-language-server`, then run `subway copilot signin` once.
   - `reload_gate`: `true` locks dynamic live reload unless `force=True` is explicitly passed.
   - `mcp_relay`: `true` makes each chat's MCP process a lightweight relay to the running HUD instead of a full server (off by default). Set with `subway settings set mcp_relay true`.
 
@@ -429,8 +455,8 @@ Workers use permission modes to govern actions:
 
 ### Platform Support
 
-- macOS and Linux are supported. Worktrees are removed after each worker.
-- Windows is written but untested.
+- Subway supports macOS, Linux, and Windows. OS parity coverage includes skill discovery, diagnostics, local model paths, terminal blocklists, Spotify integration, and editor extension install/update paths where supported.
+- Worktrees are removed after each worker. On Windows, some platform-specific flows continue to receive parity improvements.
 
 ### Worker Pings & Priority
 

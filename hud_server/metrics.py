@@ -56,28 +56,31 @@ def landed_lines(days: int, hours: int = 0, hourly: bool = False) -> List[Dict[s
     """Per-day commits and lines added/deleted on this repo (read-only git log). Empty on any failure."""
     import os
     import subprocess
+    from hud_server import git_cache
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    try:
+    key = ("landed_lines", root, int(days), int(hours), bool(hourly))
+
+    def _fn():
         since = f"{int(hours)} hours ago" if hours else f"{int(days)} days ago"
         datefmt = "--date=format:%Y-%m-%d %H:00" if hourly else "--date=short"
         out = subprocess.run(["git", "log", f"--since={since}", "--numstat", "--no-merges",
                               "--pretty=@@%ad", datefmt],
                              cwd=root, capture_output=True, text=True, timeout=10).stdout
-    except Exception:
-        return []
-    per: Dict[str, Dict[str, int]] = {}
-    day = ""
-    for line in out.splitlines():
-        if line.startswith("@@"):
-            day = line[2:].strip()
-            per.setdefault(day, {"commits": 0, "added": 0, "deleted": 0})["commits"] += 1
-            continue
-        parts = line.split("\t")
-        if day and len(parts) == 3:
-            a, d = parts[0], parts[1]
-            per[day]["added"] += int(a) if a.isdigit() else 0
-            per[day]["deleted"] += int(d) if d.isdigit() else 0
-    return [dict(date=k, **v) for k, v in sorted(per.items())]
+        per: Dict[str, Dict[str, int]] = {}
+        day = ""
+        for line in out.splitlines():
+            if line.startswith("@@"):
+                day = line[2:].strip()
+                per.setdefault(day, {"commits": 0, "added": 0, "deleted": 0})["commits"] += 1
+                continue
+            parts = line.split("\t")
+            if day and len(parts) == 3:
+                a, d = parts[0], parts[1]
+                per[day]["added"] += int(a) if a.isdigit() else 0
+                per[day]["deleted"] += int(d) if d.isdigit() else 0
+        return [dict(date=k, **v) for k, v in sorted(per.items())]
+
+    return git_cache.cached_git(key=key, ttl=60.0, fn=_fn, default=[], sync_on_miss=True)
 
 
 def summary(range_: str = "30d") -> Dict[str, Any]:

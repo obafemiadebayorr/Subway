@@ -168,18 +168,53 @@ async function usageSection(slot) {
 
 /* ---------- Stats (the HUD's stats page) ---------- */
 /* ---------- Models (the HUD's models page) ---------- */
+let modelsCache = null;   // Last /api/status?view=next&models=1 payload, so a metric-tab click re-renders in place instead of refetching.
+let modelsSlot = null;    // The .slot currently showing the models card.
 async function modelsSection(slot) {
+  modelsSlot = slot;
   const { host, root } = shadowHost("us-hud");
   slot.replaceChildren(host);
   const box = h("div", {}, h("div", { class: "empty" }, "Loading models…"));
   root.append(box);
-  try {
-    const [{ modelsPage }, d] = await Promise.all([import("/hud/views.js"), fetch("/api/status?view=next&models=1", { cache: "no-store" }).then((r) => r.json())]);
+  const paint = (d) => {
     const out = modelsPage(d);
     box.replaceChildren(...(Array.isArray(out) ? out : [out]).filter(Boolean));
+  };
+  let modelsPage;
+  try {
+    const [{ modelsPage: mp }, d] = await Promise.all([import("/hud/views.js"), modelsCache ? Promise.resolve(modelsCache) : fetch("/api/status?view=next&models=1", { cache: "no-store" }).then((r) => r.json())]);
+    modelsPage = mp;
+    modelsCache = d;
+    paint(d);
   } catch (e) {
     box.replaceChildren(h("div", { class: "empty" }, `Couldn't load models: ${e.message || e}`));
+    return;
   }
+  /* The models card dispatches `subway:rerender` when its metric/provider tabs are
+     clicked. Nothing else on this page listens for it (the classic app.js isn't
+     loaded here), so without this the click changed state but the chart never
+     followed. Rebuild from the cached payload: module state inside views.js
+     (modelMetric / modelFilter) survives, so the pressed tab and the ranking
+     both follow the click. A periodic refresh still refetches below. */
+  const onRerender = () => {
+    if (modelsSlot !== slot || !modelsCache) return;
+    try { paint(modelsCache); } catch (e) { /* keep the last good card */ }
+  };
+  document.addEventListener("subway:rerender", onRerender);
+  /* A forced calibration invalidates the cached payload: refetch and repaint. */
+  const onBmRefreshed = () => {
+    if (modelsSlot !== slot) return;
+    modelsCache = null;
+    slot.replaceChildren(host);
+    modelsSection(slot);
+  };
+  document.addEventListener("subway:benchmarks-refreshed", onBmRefreshed);
+  const stop = () => {
+    document.removeEventListener("subway:rerender", onRerender);
+    document.removeEventListener("subway:benchmarks-refreshed", onBmRefreshed);
+    modelsSlot = null;
+  };
+  new MutationObserver(() => { if (!slot.isConnected) stop(); }).observe(document.getElementById("page") || document.body, { childList: true, subtree: false });
 }
 
 /* Combined budget across own linked devices (GET /api/peers/allowance). */
@@ -482,6 +517,64 @@ function failuresCard() {
   return `<div class="dg-card dg-c-fail"><div class="dg-head"><h3>Latest failures</h3><span class="dg-note">workers, grouped by pattern</span></div>${body}</div>`;
 }
 
+function tempBadge(val) {
+  if (val == null) return `<span class="dg-pill" data-s="unsupported">Not reported</span>`;
+  const c = +val;
+  const cls = c >= 85 ? "fail" : c >= 65 ? "warn" : "ok";
+  return `<span class="dg-pill" data-s="${cls}"><span class="dg-mono" style="font-family:var(--mono-font,monospace)">${c.toFixed(1)}°C</span></span>`;
+}
+
+function rpmBadge(val) {
+  if (val == null) return `<span class="dg-pill" data-s="unsupported">Not reported</span>`;
+  return `<span class="dg-pill" data-s="ok"><span class="dg-mono" style="font-family:var(--mono-font,monospace)">${Math.round(+val)} RPM</span></span>`;
+}
+
+function thermalsCard(d) {
+  const t = d.thermals || d.host?.thermals;
+  if (!t) return "";
+  const un = t.unsupported || [];
+  const rows = [];
+  if (t.cpu_cores && t.cpu_cores.length) {
+    const coreStr = t.cpu_cores.map(c => `${c.core}: ${c.c.toFixed(1)}°C`).join(" · ");
+    rows.push([
+      "cpu",
+      "CPU Cores",
+      coreStr,
+      tempBadge(Math.max(...t.cpu_cores.map(c => c.c)))
+    ]);
+  } else if (!un.includes("cpu")) {
+    rows.push(["cpu", "CPU Cores", "—", `<span class="dg-pill" data-s="unsupported">Not reported</span>`]);
+  }
+
+  const COMP = [
+    ["gpu", "GPU", "gpu"],
+    ["soc", "SoC / Chipset", "soc"],
+    ["skin", "Skin / Palm rest", "skin"],
+    ["display", "Display", "display"],
+    ["battery", "Battery", "battery"],
+    ["ssd", "SSD", "ssd"],
+  ];
+  for (const [key, label, icon] of COMP) {
+    const val = t[key];
+    if (val != null) {
+      rows.push([icon, label, `${val.toFixed(1)}°C`, tempBadge(val)]);
+    } else if (!un.includes(key)) {
+      rows.push([icon, label, "—", `<span class="dg-pill" data-s="unsupported">Not reported</span>`]);
+    }
+  }
+
+  if (t.fans && t.fans.length) {
+    for (const f of t.fans) {
+      rows.push(["fan", f.name || "Fan", `${f.rpm} RPM`, rpmBadge(f.rpm)]);
+    }
+  } else if (!un.includes("fans")) {
+    rows.push(["fan", "Fans", "Fanless", `<span class="dg-pill" data-s="ok">Passive</span>`]);
+  }
+
+  return `<div class="dg-card dg-c-therm"><div class="dg-head"><h3>Thermals & Fans</h3><span class="dg-note">${esc(t.source || "probes")}</span></div><div class="dg-list">${rows.map(([i, l, v, badge]) =>
+    `<div class="dg-li"><span class="dg-ico">${ic(i === "fan" ? "pulse" : "thermo")}</span><span class="dg-li-l">${l}<small>${esc(v)}</small></span>${badge}</div>`).join("")}</div></div>`;
+}
+
 let diagEl = null;
 function paintDiag() {
   if (!diagEl) return;
@@ -499,13 +592,13 @@ function paintDiag() {
   }
   const hist = history();
   diagEl.innerHTML = head + (dg.error ? `<div class="dg-card dg-err" role="alert">${ic("warn", 18)}<span>Last refresh failed: ${esc(dg.error)}. Showing the previous sample.</span></div>` : "")
-    + tiles(d, hist) + overhead(d) + timeline(hist) + processes(d) + hostCard(d) + collectionCard(d) + failuresCard();
+    + tiles(d, hist) + overhead(d) + timeline(hist) + processes(d) + hostCard(d) + thermalsCard(d) + collectionCard(d) + failuresCard();
   const slot = diagEl.querySelector(".dg-chart-slot");
   if (slot && tlRows.length) {
     if (!dg.tl) dg.tl = shadowHost("us-hud dg-bars");
     const { host, root } = dg.tl;
     if (host.parentNode !== slot) slot.replaceChildren(host);
-    root.querySelectorAll(":scope > :not(style)").forEach((n) => n.remove());
+    [...root.children].forEach((n) => { if (n.tagName !== "STYLE") n.remove(); });  // :scope matches nothing in a shadow root, so old charts piled up.
     root.append(barChart({ id: "dg-tl", orientation: "vertical", rows: tlRows, max: tlMax, format: (v) => cpu(v), animateKey: String(dg.win), tooltip: (r) => h("div", {}, h("b", {}, r.label + " · " + r.display), h("div", {}, r.sub)), emptyText: "Collecting samples…" }));
   }
 }
@@ -585,7 +678,7 @@ const CSS = `
 .dg-btn{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 12px;border:1px solid var(--hair);border-radius:var(--radius);background:var(--surface);color:var(--ink);font:500 13px "Instrument Sans",sans-serif;cursor:pointer}
 .dg-btn:hover{background:var(--cloud)}.dg-btn:focus-visible,.dg-seg button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .dg-btn[aria-busy="true"] .dg-i{animation:dgspin 1s linear infinite}@keyframes dgspin{to{transform:rotate(360deg)}}
-.dg-dot{width:8px;height:8px;border-radius:50%;background:#9AA8A9}.dg-btn[aria-pressed="true"] .dg-dot{background:#2E9E6A;box-shadow:0 0 0 3px rgba(46,158,106,.18)}
+.dg-dot{width:var(--dot);height:var(--dot);border-radius:50%;background:#9AA8A9}.dg-btn[aria-pressed="true"] .dg-dot{background:#2E9E6A;box-shadow:0 0 0 3px rgba(46,158,106,.18)}
 .dg-card{background:var(--surface);border:1px solid var(--hair);border-radius:var(--radius);padding:16px;min-width:0}
 .dg-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin-bottom:12px}
 .dg-head h3{margin:0;font:600 14px "Instrument Sans",sans-serif;margin-right:auto}
@@ -600,7 +693,7 @@ const CSS = `
 .dg-sub{color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dg-spark-wrap{position:relative;width:100%;height:36px;margin-top:6px}
 .dg-spark{width:100%;height:36px;display:block}
-.dg-dot{position:absolute;width:6px;height:6px;border-radius:50%;background:currentColor;transform:translate(-50%,-50%);box-shadow:0 0 0 2px var(--surface)}
+.dg-dot{position:absolute;width:var(--dot);height:var(--dot);border-radius:50%;background:currentColor;transform:translate(-50%,-50%);box-shadow:0 0 0 2px var(--surface)}
 .dg-dot::after{content:"";position:absolute;inset:0;border-radius:50%;border:1.5px solid currentColor;animation:dgpulse 1.5s ease-out infinite}
 @keyframes dgpulse{from{transform:scale(1);opacity:.5}to{transform:scale(2.4);opacity:0}}
 .dg-slide{animation:dgslide .6s cubic-bezier(.2,.8,.2,1)} @keyframes dgslide{from{transform:translateX(calc(100% / 36))}to{transform:none}}
@@ -768,7 +861,42 @@ const LG_CSS = `.lg-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
 .lg-table tfoot th,.lg-table tfoot td{font-weight:600;border-bottom:0}`;
 if (!document.getElementById("lg-css")) document.head.append(Object.assign(document.createElement("style"), { id: "lg-css", textContent: LG_CSS }));
 
-const TABS = [["limits", "Limits"], ["models", "Models"], ["stats", "Stats"], ["diagnostics", "Diagnostics"], ["budgets", "Budgets"], ["ledger", "Paid by"]];
+/* Work: what got done, as numbers (GET /api/usage/work?days=N). Computed from git and worker records on open. */
+async function workSection(slot, days = 1) {
+  slot.innerHTML = `<p class="us-note">Loading…</p>`;
+  let d;
+  try {
+    const r = await fetch(`/api/usage/work?days=${days}`, { cache: "no-store" });
+    d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+  } catch (e) { slot.innerHTML = `<p class="us-note">Couldn't load work metrics: ${esc(e.message || e)}</p>`; return; }
+  const n = (v) => Number(v || 0).toLocaleString();
+  const w = d.workers || {};
+  const tile = (label, value, note) => `<div class="wk-tile"><div class="wk-v">${value}</div><div class="wk-l">${esc(label)}</div>${note ? `<div class="wk-n">${esc(note)}</div>` : ""}</div>`;
+  const ranges = [[1, "Today"], [7, "7 days"], [30, "30 days"]].map(([v, l]) =>
+    `<button type="button" class="wk-r" data-days="${v}" aria-pressed="${String(v === days)}">${l}</button>`).join("");
+  const prov = Object.entries(d.by_provider || {}).sort((a, b) => (b[1].added || 0) - (a[1].added || 0));
+  const types = Object.entries(d.by_type || {}).sort((a, b) => (b[1].lines || 0) - (a[1].lines || 0));
+  slot.innerHTML = `<div class="wk-head"><div><h2>Work done</h2><p class="us-note">From git and worker records, worked out when you open this page.</p></div><div class="wk-rs" role="group" aria-label="Range">${ranges}</div></div>
+<div class="wk-tiles">${tile("Commits", n(d.commits), `${n(d.merges)} merges`)}${tile("Lines", `+${n(d.lines_added)} <span class="wk-minus">−${n(d.lines_removed)}</span>`)}${tile("Files touched", n(d.files_touched))}${tile("Tasks done", n(d.tasks_done), `${n(d.tasks_open)} open`)}${tile("Workers finished", n(w.completed), `${n(w.stopped)} stopped · ${n(w.failed)} failed`)}${tile("Builders with no edits", n(w.no_edit_builders), "wasted runs")}</div>
+${prov.length ? `<div class="lg-scroll"><table class="lg-table"><thead><tr><th scope="col">Who</th><th scope="col" class="num">Commits</th><th scope="col" class="num">Added</th><th scope="col" class="num">Removed</th></tr></thead><tbody>${
+    prov.map(([p, v]) => `<tr><td>${esc(p)}</td><td class="num">${n(v.commits)}</td><td class="num">${n(v.added)}</td><td class="num">${n(v.removed)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="us-note">No commits in this range.</p>`}${types.length ? `<h3 class="wk-sub">By type of work</h3><div class="lg-scroll"><table class="lg-table"><thead><tr><th scope="col">Type of work</th><th scope="col" class="num">Workers</th><th scope="col" class="num">Lines</th><th scope="col" class="num">Landed</th><th scope="col" class="num">Not landed</th></tr></thead><tbody>${
+    types.map(([t, v]) => `<tr><td>${esc(t)}</td><td class="num">${n(v.workers)}</td><td class="num">${n(v.lines)}</td><td class="num">${n(v.landed_lines)}</td><td class="num">${n(v.unlanded_lines)}</td></tr>`).join("")}</tbody></table></div>` : ""}`;
+  slot.querySelectorAll(".wk-r").forEach((b) => b.addEventListener("click", () => workSection(slot, Number(b.dataset.days))));
+}
+const WK_CSS = `.wk-head{display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;align-items:flex-end;margin-bottom:16px}
+.wk-sub{font-size:15px;margin:18px 0 8px}
+.wk-rs{display:flex;gap:6px}.wk-r{font:inherit;font-size:13px;padding:6px 12px;border-radius:999px;border:1px solid var(--hair);background:transparent;color:inherit;cursor:pointer}
+.wk-r[aria-pressed="true"]{background:var(--ink,#1c2b33);color:var(--paper,#fff);border-color:transparent}
+.wk-tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:18px}
+@media (min-width:768px){.wk-tiles{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (min-width:1200px){.wk-tiles{grid-template-columns:repeat(6,minmax(0,1fr))}}
+.wk-tile{border:1px solid var(--hair);border-radius:12px;padding:12px 14px;min-width:0}
+.wk-v{font-size:22px;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.wk-minus{font-size:15px;color:var(--muted)}
+.wk-l{font-size:13px;margin-top:2px}.wk-n{font-size:12px;color:var(--muted);margin-top:2px}`;
+if (!document.getElementById("wk-css")) document.head.append(Object.assign(document.createElement("style"), { id: "wk-css", textContent: WK_CSS }));
+
+const TABS = [["limits", "Limits"], ["models", "Models"], ["stats", "Stats"], ["work", "Work"], ["diagnostics", "Diagnostics"], ["budgets", "Budgets"], ["ledger", "Paid by"]];
 function mount() {
   unmount();
   const [r, sub1] = (location.hash.slice(1) || "home").split("/");
@@ -786,6 +914,7 @@ function mount() {
     budgets: `<section class="us-sec"><div class="slot"></div></section>`,
     tokens: `<section class="us-sec"><div class="slot"></div></section>`,
     ledger: `<section class="us-sec"><div class="slot"></div></section>`,
+    work: `<section class="us-sec"><div class="slot"></div></section>`,
     diagnostics: `<section class="us-sec"><div id="dg" aria-live="polite"></div></section>`,
   }[sub];
   wrap.innerHTML = `<nav class="us-tabs" aria-label="Usage sections">${TABS.map(([k, l]) =>
@@ -797,6 +926,7 @@ function mount() {
   else if (sub === "budgets") budgetsSection(wrap.querySelector(".slot"));
   else if (sub === "tokens") tokensSection(wrap.querySelector(".slot"));
   else if (sub === "ledger") ledgerSection(wrap.querySelector(".slot"));
+  else if (sub === "work") workSection(wrap.querySelector(".slot"));
   else {
     diagEl = wrap.querySelector("#dg");
     diagEl.addEventListener("click", onDiagClick);

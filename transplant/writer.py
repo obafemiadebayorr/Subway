@@ -119,6 +119,68 @@ def render_assistant_text(turn):
     return text if text.strip() else NO_TEXT
 
 
+def _tool_input(args):
+    """Tool input object: the JSON object in args, else the raw text under 'input'."""
+    try:
+        data = json.loads(args) if isinstance(args, str) and args.strip() else None
+    except ValueError:
+        data = None
+    return data if isinstance(data, dict) else {"input": args or ""}
+
+
+def tool_pairs(spec, actions, ctx):
+    """[(call_block, result_template, result_ctx)] per action; [] when the adapter has no write.tool."""
+    if not isinstance(spec, dict) or not spec.get("call"):
+        return []
+    out = []
+    for action in actions or []:
+        part = dict(ctx)
+        given = str(action.get("call_id") or "")
+        part["call_id"] = given or _new_id(spec.get("id_spec"), "write.tool.id_spec")
+        part["tool"] = str(action.get("tool") or "").strip().rstrip(":") or "tool"  # "Bash:" summaries
+        part["input"] = _tool_input(action.get("args"))
+        part["output"] = str(action.get("result") or "")
+        part["is_error"] = not action.get("ok", True)
+        part["status"] = "error" if part["is_error"] else "completed"
+        out.append((template.render(spec["call"], part), spec.get("result"), part))
+    return out
+
+
+def attach_blocks(record, path, blocks):
+    """Append blocks to the content list at dotted path; drop an empty leading text block."""
+    node = record
+    keys = path.split(".")
+    for key in keys[:-1]:
+        node = node[key]
+    content = node[keys[-1]]
+    if content and not str(content[0].get("text", "x")).strip():
+        content.pop(0)
+    content.extend(blocks)
+
+
+def omit_empty(record, keys):
+    """Remove top-level keys whose rendered value is an empty string."""
+    for key in keys or []:
+        if record.get(key) == "":
+            del record[key]
+    return record
+
+
+def _add_results(records, spec, native, turn_ctx, last_uuid):
+    """Append one result record per tool pair, chained after last_uuid; returns the new tail uuid."""
+    for _call, tpl, part in native:
+        if not tpl:
+            continue
+        rctx = dict(part)
+        for key in ("ts_iso", "ts_ms", "index", "role"):
+            rctx[key] = turn_ctx[key]
+        rctx["uuid"] = _new_id(spec.get("record_id"), "write.record_id")
+        rctx["parent_uuid"] = last_uuid
+        records.append(omit_empty(template.render(tpl, rctx), spec.get("omit_empty")))
+        last_uuid = rctx["uuid"]
+    return last_uuid
+
+
 def _ts_context(conv):
     """Base timestamp context from the first turn's ts (or now)."""
     turns = conv.get("turns") or []
@@ -148,6 +210,7 @@ def build_records(adapter, conv, *, session_id, cwd, model="", extra=None):
         "home": os.path.expanduser("~"),
         "version": extra.get("version", ""),
         "git_branch": (conv.get("git") or {}).get("branch", ""),
+        "permission_mode": conv.get("permission_mode") or "",
     }
     ctx.update(_ts_context(conv))
     ctx.update(extra)
@@ -163,10 +226,12 @@ def build_records(adapter, conv, *, session_id, cwd, model="", extra=None):
     first_uuid = None
     for index, turn in enumerate(conv.get("turns") or []):
         turn_ctx = dict(ctx)
+        native = []
         if turn.get("role") == "user":
             turn_ctx["text"] = turn.get("text", "")
         else:
-            turn_ctx["text"] = render_assistant_text(turn)
+            native = tool_pairs(spec.get("tool"), turn.get("actions"), ctx)
+            turn_ctx["text"] = turn.get("text", "") if native else render_assistant_text(turn)
         turn_ctx["uuid"] = _new_id(
             spec.get("record_id"), "write.record_id"
         )
@@ -182,8 +247,12 @@ def build_records(adapter, conv, *, session_id, cwd, model="", extra=None):
         turn_ctx["ts_ms"] = int(dt.timestamp() * 1000)
         turn_tpl = (spec.get("turn") or {}).get(turn.get("role", ""))
         if turn_tpl:
-            records.append(template.render(turn_tpl, turn_ctx))
+            rec = omit_empty(template.render(turn_tpl, turn_ctx), spec.get("omit_empty"))
+            if native:
+                attach_blocks(rec, spec["tool"]["path"], [n[0] for n in native])
+            records.append(rec)
         last_uuid = turn_ctx["uuid"]
+        last_uuid = _add_results(records, spec, native, turn_ctx, last_uuid)
         if first_uuid is None:
             first_uuid = turn_ctx["uuid"]
 

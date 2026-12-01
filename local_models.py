@@ -690,6 +690,9 @@ def effort_levels(provider: str, model: str) -> Optional[List[str]]:
     if p == "antigravity":
         _, effs = _antigravity_base_and_efforts(m)
         return effs
+    if p == "cursor":
+        _, effs = _cursor_base_and_efforts(m)
+        return effs
     if p == "copilot":
         for entry in _s._copilot_models(block=False):
             if not isinstance(entry, dict):
@@ -752,6 +755,12 @@ def resolve_effort(provider: str, model: str, requested: str) -> Dict[str, Any]:
         known = [mid for mid in _s._discovered_model_ids("antigravity", block=False) if mid == sibling]
         if known:
             out_model = sibling
+    if p == "cursor" and chosen:
+        base, _ = _cursor_base_and_efforts(m)
+        sibling = f"{base}-{chosen}"
+        known = [mid for mid in _s._discovered_model_ids("cursor", block=False) if mid == sibling]
+        if known:
+            out_model = sibling
     note = _note(chosen) if chosen != req else ""
     return {"effort": chosen, "model": out_model, "note": note}
 
@@ -779,6 +788,50 @@ def _antigravity_base_and_efforts(model: str) -> Tuple[str, Optional[List[str]]]
     return m, None
 
 
+def _cursor_base_and_efforts(model: str) -> Tuple[str, Optional[List[str]]]:
+    """Return (base_model_id, efforts) for a Cursor model ID or base family.
+
+    Cursor model IDs carry suffixes like -low/-high/-xhigh/-fast. Derive levels
+    from discovered sibling ids, mirroring antigravity.
+    """
+    m = (model or "").strip()
+    if not m or m == "inherit":
+        return m, []
+    discovered = _s._discovered_model_ids("cursor", block=False)
+    if not discovered:
+        return m, None
+    ladder_order = {name: i for i, name in enumerate(LADDER)}
+    ladder_order["off"] = 0
+    known_suffixes = {"low", "high", "xhigh"}  # "-fast" is a speed variant, not an effort level
+    s1 = [mid[len(m) + 1:] for mid in discovered if mid.startswith(f"{m}-") and "-" not in mid[len(m) + 1:]]
+    s1 = [s for s in s1 if s in known_suffixes or s in ladder_order]
+    if len(s1) >= 2:
+        return m, sorted(set(s1), key=lambda s: (ladder_order.get(s, len(LADDER)), s))
+    if "-" in m:
+        base, suffix = m.rsplit("-", 1)
+        if suffix in known_suffixes or suffix in ladder_order:
+            s2 = [mid[len(base) + 1:] for mid in discovered if mid.startswith(f"{base}-") and "-" not in mid[len(base) + 1:]]
+            s2 = [s for s in s2 if s in known_suffixes or s in ladder_order]
+            if len(s2) >= 2:
+                return base, sorted(set(s2), key=lambda s: (ladder_order.get(s, len(LADDER)), s))
+            if m in discovered:
+                return base, []
+    if m in discovered:
+        return m, []
+    return m, None
+
+
+def _app_dir(*parts: str) -> str:
+    """Return the platform-appropriate application config/support directory."""
+    if sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    elif sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~/AppData/Roaming")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, *parts)
+
+
 def _cursor_models(block: bool = True) -> List[str]:
     """Return Cursor models, cached in SUBWAY_DIR for 24h."""
     cache = _s._load_json("cursor_models.json")
@@ -789,12 +842,50 @@ def _cursor_models(block: bool = True) -> List[str]:
 
     cached_models = cache["models"] if has_cache else []
 
+    def _parse_cursor_list_models(text: str) -> List[str]:
+        out: List[str] = []
+        for raw in (text or "").splitlines():
+            line = raw.strip()
+            if not line or " - " not in line:
+                continue
+            model_id = line.split(" - ", 1)[0].strip()
+            if not model_id or " " in model_id:
+                continue
+            # Skip obvious headers.
+            low = model_id.lower()
+            if low in {"available", "models", "model", "id"}:
+                continue
+            if model_id not in out:
+                out.append(model_id)
+        return out
+
     def _refresh() -> List[str]:
         now_ts = time.time()
-        vscdb = os.environ.get("CURSOR_STORAGE_DB") or os.path.expanduser(
-            "~/Library/Application Support/Cursor/User/globalStorage/state.vscdb"
-        )
         models: List[str] = []
+
+        # Live discovery from cursor-agent CLI.
+        cursor_bin = shutil.which("cursor-agent") or getattr(_s, "find_cursor_binary", lambda: None)()
+        if cursor_bin:
+            try:
+                proc = subprocess.run(
+                    [cursor_bin, "--list-models"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                if proc.returncode == 0:
+                    for m in _parse_cursor_list_models(proc.stdout or ""):
+                        if m not in models:
+                            models.append(m)
+            except Exception:
+                pass
+
+        # SQLite source (fallback/merge).
+        vscdb = os.environ.get("CURSOR_STORAGE_DB")
+        if not vscdb:
+            try:
+                from chat_readers.cursor import _cursor_dir
+                vscdb = os.path.join(_cursor_dir(), "state.vscdb")
+            except Exception:
+                vscdb = _app_dir("Cursor", "User", "globalStorage", "state.vscdb")
         if os.path.exists(vscdb):
             try:
                 conn = sqlite3.connect(vscdb, timeout=3)
@@ -810,6 +901,10 @@ def _cursor_models(block: bool = True) -> List[str]:
                     conn.close()
             except Exception:
                 pass
+
+        # Empty discovery must never wipe cache.
+        if not models:  # an empty discovery is never cached as fresh
+            return cached_models
 
         _s._save_json("cursor_models.json", {"timestamp": now_ts, "models": models})
         return models
@@ -833,9 +928,13 @@ def _devin_models(block: bool = True) -> List[Dict[str, Any]]:
 
     def _refresh() -> List[Dict[str, Any]]:
         now_ts = time.time()
-        devin_dir = os.environ.get("DEVIN_STORAGE_DIR") or os.path.expanduser(
-            "~/Library/Application Support/Devin/User"
-        )
+        devin_dir = os.environ.get("DEVIN_STORAGE_DIR")
+        if not devin_dir:
+            try:
+                from chat_readers.devin import _devin_dir
+                devin_dir = _devin_dir()
+            except Exception:
+                devin_dir = _app_dir("Devin", "User")
         db_files = glob.glob(os.path.join(devin_dir, "acp-messages", "*.db"))
         models: List[Dict[str, Any]] = []
         for db_path in db_files:
@@ -925,8 +1024,8 @@ def is_copilot_cli_refused(model: str) -> bool:
 @ttl_cached(300.0)
 def _copilot_models(block: bool = True) -> List[Dict[str, Any]]:
     patterns = [
-        os.path.expanduser("~/Library/Application Support/Code/User/workspaceStorage/*/GitHub.copilot-chat/debug-logs/*/models.json"),
-        os.path.expanduser("~/Library/Application Support/Code - Insiders/User/workspaceStorage/*/GitHub.copilot-chat/debug-logs/*/models.json"),
+        _app_dir("Code", "User", "workspaceStorage", "*", "GitHub.copilot-chat", "debug-logs", "*", "models.json"),
+        _app_dir("Code - Insiders", "User", "workspaceStorage", "*", "GitHub.copilot-chat", "debug-logs", "*", "models.json"),
     ]
     candidates: List[str] = []
     for pat in patterns:
@@ -1292,9 +1391,37 @@ def _discover_edge_models(timeout: float = 1.0) -> List[Dict[str, Any]]:
     return discovered
 
 
+def _discover_apple_models() -> List[Dict[str, Any]]:
+    try:
+        import device_models
+        det = device_models.detect()
+        if not det.get("available"):
+            return []
+        try:
+            maxc = device_models._load().get("max_input_chars") or 4800
+        except Exception:
+            maxc = 4800
+        return [{
+            "provider": "apple",
+            "model": "apple-on-device",
+            "name": "Apple on-device",
+            "label": "Apple on-device",
+            "efforts": [],
+            "hint": f"On-device (~{maxc} chars, auto-chunks)",
+            "tag": "on-device",
+            "max_input_chars": maxc,
+            "pricing_tier": "free",
+            "speed": "fast",
+            "backend": det.get("backend"),
+        }]
+    except Exception:
+        return []
+
+
 def model_catalog() -> List[Dict[str, Any]]:
     catalog = [dict(m) for m in _s._model_catalog(_s._catalog_stamp())]
     catalog.extend(_discover_edge_models())
+    catalog.extend(_discover_apple_models())
     oc_ex = _s._opencode_free_exhausted_models()
     from hud_server import attachments as _attach
     for entry in catalog:
@@ -1370,7 +1497,38 @@ def _model_catalog(_stamp: Tuple[float, ...]) -> List[Dict[str, Any]]:
         + [{"provider": "pi", "model": (m.get("id") or m.get("model"))} for m in pi_models if (m.get("id") or m.get("model"))]
     )
     b_strengths = _s.benchmark_strengths(b_rows, all_models_to_bench) if isinstance(b_rows, list) else {}
+    b_axes = _s.benchmark_axis_strengths(b_rows, all_models_to_bench) if isinstance(b_rows, list) else {}
+    b_costs = _s.benchmark_costs(b_rows, all_models_to_bench) if isinstance(b_rows, list) else {}
+    # Invert to {model: {metric: 1-5}} so each catalog entry picks up its own axes.
+    b_axes_by_model: Dict[str, Dict[str, int]] = {}
+    for _metric, _scores in (b_axes or {}).items():
+        for _mid, _score in (_scores or {}).items():
+            b_axes_by_model.setdefault(_mid, {})[_metric] = _score
     measured_strengths = _measured_strengths(_stamp)
+
+    def _apply_bench_axes(entry: Dict[str, Any], m_id: str, base_source: str) -> None:
+        """Split the honest axes: webdev → coding, agent capability → reasoning, chat rating
+        → writing. Extra axes (agent, steerability, task outcome, tool efficiency, search,
+        vision) ride along in `axes` for the HUD's leaderboard tabs. A model scored only on
+        some axes carries the axis scores it has and leaves the rest honest (None)."""
+        axes_present = {k: v for k, v in (b_axes_by_model.get(m_id) or {}).items() if isinstance(v, int)}
+        webdev = axes_present.get("arena_webdev")
+        capability = axes_present.get("arena_capability")
+        chat = b_strengths.get(m_id)
+        if chat is not None or webdev is not None or capability is not None:
+            entry["coding"] = webdev if webdev is not None else chat
+            entry["reasoning"] = capability if capability is not None else chat
+            entry["writing"] = chat
+            entry["source"] = "benchmark"
+        else:
+            entry["source"] = base_source
+        if axes_present:
+            entry["axes"] = axes_present
+        cost = (b_costs.get(m_id) or {})
+        if cost.get("cost_per_task") is not None:
+            entry["cost_per_task"] = round(float(cost["cost_per_task"]), 2)
+        if cost.get("tokens_per_task") is not None:
+            entry["tokens_per_task"] = int(cost["tokens_per_task"])
 
     def _score_entry(entry: Dict[str, Any], m_id: str) -> None:
         """Scores come only from benchmarks.json (HF) and routing_weights.json (measured outcomes).
@@ -1378,12 +1536,15 @@ def _model_catalog(_stamp: Tuple[float, ...]) -> List[Dict[str, Any]]:
         s = b_strengths.get(m_id)
         if s is not None:
             entry.update({"coding": s, "reasoning": s, "writing": s, "source": "benchmark"})
+            _apply_bench_axes(entry, m_id, "benchmark")
             return
         s = measured_strengths.get((entry.get("provider") or "", m_id))
         if s is not None:
             entry.update({"coding": s, "reasoning": s, "writing": s, "source": "measured"})
-        else:
-            entry.update({"coding": None, "reasoning": None, "writing": None, "source": "unscored"})
+            _apply_bench_axes(entry, m_id, "measured")
+            return
+        entry.update({"coding": None, "reasoning": None, "writing": None})
+        _apply_bench_axes(entry, m_id, "unscored")
 
     catalog_map: Dict[Tuple[str, str], Dict[str, Any]] = {}  # By provider too: several have no model name.
     for m in _s.DEFAULT_MODELS:
@@ -1397,8 +1558,10 @@ def _model_catalog(_stamp: Tuple[float, ...]) -> List[Dict[str, Any]]:
             entry["reasoning"] = s
             entry["writing"] = s
             entry["source"] = "benchmark"
+            _apply_bench_axes(entry, m_id, "benchmark")
         else:
             entry["source"] = "default"
+            _apply_bench_axes(entry, m_id, "default")
         catalog_map[(entry["provider"], m_id)] = entry
 
     # Antigravity models discovery
@@ -1624,7 +1787,7 @@ def _dynamic_suffix_re() -> Optional[re.Pattern]:
     suffixes: Set[str] = set()
     entries: List[Dict[str, Any]] = []
     try:
-        entries.extend(_s.model_catalog() or [])
+        entries.extend(_s._model_catalog(_s._catalog_stamp()) or [])  # raw: model_catalog() checks _model_is_bad, which calls back here
     except Exception:
         pass
     try:
@@ -1651,6 +1814,20 @@ def _dynamic_suffix_re() -> Optional[re.Pattern]:
     if not suffixes:
         return None
     return re.compile(r"-(?:" + "|".join(re.escape(s) for s in sorted(suffixes, key=len, reverse=True)) + r")$")
+
+
+def _clear_model_bad(model: str) -> None:
+    """A model that just finished a worker is up: drop its bad_models.json record (exact id and bare id)."""
+    if not model:
+        return
+    ids = {model, model.split("/", 1)[1] if "/" in model else model}
+    with _s._state_lock("bad_models"):
+        bad = _s._load_json("bad_models.json")
+        gone = [k for k in list(bad) if k in ids]
+        for k in gone:
+            bad.pop(k, None)
+        if gone:
+            _s._save_json("bad_models.json", bad)
 
 
 def _clear_model_stall_cooldown(model: str) -> None:
@@ -1695,6 +1872,10 @@ def _match_bad_entry(bad: Dict[str, Any], model: str) -> Optional[Dict[str, Any]
 _BAD_FILES: Dict[str, Any] = {"key": None}
 _BAD_STATE_LOCK = threading.Lock()
 _BAD_PIN: Dict[str, Any] = {"depth": 0, "state": None}
+
+
+# A bad record with no reset time lapses after a few hours, not a day; a success clears it sooner.
+_BAD_RECORD_TTL = 4 * 3600
 
 
 def _prepare_bad(table: Dict[str, Any]) -> Dict[str, Any]:
@@ -1800,7 +1981,7 @@ def _model_is_bad(model: str) -> bool:
             ts = entry.get("timestamp") if isinstance(entry, dict) else entry
             if ts is not None:
                 try:
-                    if (time.time() - float(ts)) < 24 * 3600:
+                    if (time.time() - float(ts)) < _BAD_RECORD_TTL:
                         return True
                 except (TypeError, ValueError):
                     pass
@@ -2212,13 +2393,36 @@ def local_capacity(data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 capacity = local_capacity
 
 
+def _smallest_ctx_variant(name: str, candidates: List[Dict[str, Any]]) -> str:  # x-32k/x-64k/x-128k: smallest; plain x may be cut short
+    fam = re.sub(r"-\d+k$", "", name.split(":")[0])
+    sib = [m for m in candidates if re.fullmatch(re.escape(fam) + r"-\d+k", m["name"].split(":")[0])]
+    return min(sib, key=lambda m: m["needs"])["name"] if sib else name
+
 def choose_local_model(need_tools: bool, data: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """Largest general model that fits. Custom-trained models are only used when named."""
+    try:
+        from worker_supervision.reroute import get_model_reliability_penalty
+    except ImportError:
+        def get_model_reliability_penalty(provider: str, model: str) -> float:
+            return 0.0
+
     data = data or _s._source("local", 5.0).get("data") or {}
     fitting = [m for m in data.get("models") or [] if "completion" in m["capabilities"]
                and (not need_tools or "tools" in m["capabilities"]) and not re.search(r"critic|custom|finetune", m["name"])
                and _s.local_fit(m["name"], data)[0]]
-    return max(fitting, key=lambda m: m["needs"])["name"] if fitting else None
+
+    penalty_fn = lambda name: get_model_reliability_penalty("local", name)
+    healthy = [m for m in fitting if not _model_is_bad(m["name"]) and penalty_fn(m["name"]) < 0.95]
+    if healthy:
+        candidates = healthy
+    else:
+        fallback = [m for m in fitting if not _model_is_bad(m["name"])]
+        candidates = fallback if fallback else fitting
+
+    if not candidates:
+        return None
+    best = max(candidates, key=lambda m: (-penalty_fn(m["name"]), m["needs"]))
+    return _smallest_ctx_variant(best["name"], candidates)
 
 
 def _unload_local(model: str) -> None:
@@ -2295,7 +2499,7 @@ def _app_pi_dir_if_live() -> Optional[str]:
     its streams cut. Returns None when the app is not running (no local proxy
     listening), so callers fall back to their normal choice.
 
-    Only providers.deepai.baseUrl is read; apiKey values are never touched.
+    Only baseUrl is used; apiKey is checked only for an unset "$NAME" reference.
     """
     home = getattr(_s, "HOME", os.path.expanduser("~"))
     pattern = os.path.join(home, ".deepai-code", "userdata", "*", "pi", "*", "models.json")
@@ -2356,7 +2560,21 @@ def _pi_deepai_base_url(models_json: str) -> Optional[str]:
         return ""
     providers = data.get("providers") if isinstance(data, dict) else None
     deepai = providers.get("deepai") if isinstance(providers, dict) else None
-    url = deepai.get("baseUrl") if isinstance(deepai, dict) else None
+    if not isinstance(deepai, dict):
+        return ""
+    # The DeepAI app writes apiKey as an env reference ("$NAME" / "${NAME}") that only the
+    # app sets for its own pi. Headless runs without that variable see no models, so treat
+    # such a config as unusable (matches bin/pi-deep). The key value is never read.
+    key = str(deepai.get("apiKey", "") or "")
+    if key.startswith("${") and key.endswith("}"):
+        ref = key[2:-1]
+    elif key.startswith("$") and not key.startswith("$$"):
+        ref = key[1:]
+    else:
+        ref = ""
+    if ref and not os.environ.get(ref):
+        return ""
+    url = deepai.get("baseUrl")
     return str(url).strip() if url else ""
 
 

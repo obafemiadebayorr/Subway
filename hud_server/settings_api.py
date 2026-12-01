@@ -87,9 +87,20 @@ def value(key: str, cfg: Optional[Dict[str, Any]] = None) -> Any:
     return spec["default"]
 
 
+_NEW_SHAPE_NAMES = {"star", "bus", "ring", "hybrid"}
+_LEGACY_FOR = {"ring": "mesh"}
+
+
 def shape_enabled(name: str) -> bool:
     """True when Settings > Workers > Delegation allows this delegation shape."""
-    return str(name) in (value("delegation.shapes") or [])
+    saved = list(value("delegation.shapes") or [])
+    name = str(name)
+    if name in _NEW_SHAPE_NAMES and not any(n in _NEW_SHAPE_NAMES for n in saved):
+        # Old 4-item list without the new names: keep new shapes enabled for compatibility.
+        if name in _LEGACY_FOR:
+            return _LEGACY_FOR[name] in saved
+        return True
+    return name in saved
 
 
 def read_all(cfg: Optional[Dict[str, Any]] = None, scope: str = "global") -> Dict[str, Any]:

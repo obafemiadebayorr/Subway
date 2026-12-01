@@ -32,7 +32,11 @@ const SECTIONS=[
   ["@","In the composer: target a running worker (steer) or a chat (mail)."],
   ["#","In the composer: attach exact lines of a file as a code packet."],
   ["&","Start a line with & to fan out another worker with the same context."],
-  ["⌘ ↵","While steering a worker: recall it now instead of stacking."],
+  ["↵","In the composer: send. If the chat is mid-turn, the message waits and goes when the turn ends."],
+  ["⇧ ↵","In the composer: new line instead of sending."],
+  ["⌘ ↵","In the composer: send now. If the chat is mid-turn, stop the current run and send straight away. While steering a worker: recall it now instead of stacking."],
+  ["↑ ↓","In the composer: on the first line, ↑ steps back through what you sent; on the last line, ↓ steps forward, then back to your draft."],
+  ["⌘ Z  ⇧⌘ Z","In the composer: undo or redo a word, a paste or a replaced selection at a time."],
   ["Esc","Close a menu, stop a send, then close the composer (the draft is kept)."]]},
  {title:"Key terms",sub:"Words used throughout Subway",items:[
   ["Station","A connected chat window, such as Claude Code, Antigravity or OpenCode."],
@@ -54,6 +58,7 @@ const SECTIONS=[
   ["Watchdog","A worker that makes 12 tool calls without an edit is stopped so you can rebrief it."],
   ["Read budget","Limits how much the principal chat reads before delegating."],
   ["Principal small edits","principal_small_edit_lines: 0 blocks principal edits; N allows edits up to N changed lines."],
+  ["Principal turn cap","principal_turn_edit_lines: 0 = off; N caps changed lines across all small edits in one turn."],
   ["MCP relay","mcp_relay: each chat's Subway connection becomes a ~25 MB relay to the HUD instead of a ~100 MB server; off by default."]]},
  {title:"Thread lifecycle",sub:"What state a thread is in right now",items:[
   ["Working","A node in the thread is running now."],["Monitoring","Its workers finished or stopped; kept for review."],
@@ -138,7 +143,10 @@ function onScroll(){if(scrollRaf)return;scrollRaf=requestAnimationFrame(()=>{scr
   if(best&&best!==activeId){setActive(best);if(!inside)pulse(best);}});}
 
 function render(page){const q=query.toLowerCase();
-  const secs=SECTIONS.map(s=>({...s,items:s.items.filter(([t,d])=>!q||`${t} ${d} ${s.title}`.toLowerCase().includes(q))})).filter(s=>s.items.length);
+  /* Windows and Linux use Ctrl where macOS uses ⌘. */
+  const mac=/Mac|iPhone|iPad/.test((navigator.userAgentData&&navigator.userAgentData.platform)||navigator.platform||"");
+  const keyName=t=>mac?t:String(t).replace(/⌘ ?/g,"Ctrl ").replace(/⇧Ctrl/g,"Shift+Ctrl");
+  const secs=SECTIONS.map(s=>({...s,items:s.items.map(([t,d])=>[keyName(t),mac?d:String(d).replace(/⌘ ?/g,"Ctrl ")]).filter(([t,d])=>!q||`${t} ${d} ${s.title}`.toLowerCase().includes(q))})).filter(s=>s.items.length);
   const wrap=document.createElement("div");wrap.className="help";
   wrap.innerHTML=`<label class="help-search"><span class="sr">Search help</span><input type="search" placeholder="Filter sections, terms, tools or commands…" value="${esc(query)}"></label>
    <section class="help-card help-intro" id="help-what"><h2>What is Subway?</h2><p>A local MCP server that lets your AI coding chats — Claude Code, Antigravity, OpenCode, pi and others — share context and hand work to supervised workers. The HUD is its dashboard on 127.0.0.1.</p></section>

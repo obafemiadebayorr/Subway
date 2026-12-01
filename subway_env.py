@@ -13,5 +13,7 @@ def headless_env(base=None):
     for k in list(env):
         if k in _EDITOR_VARS or k.startswith("VSCODE_"):
             env.pop(k, None)
+    for k in ("SUBWAY_WORKER", "SUBWAY_WORKER_ID", "SUBWAY_WORKER_SECRET", "SUBWAY_THREAD_KIND"):
+        env.pop(k, None)  # a native chat started from inside a worker run is not that worker
     env["SUBWAY_HEADLESS"] = "1"
     return env

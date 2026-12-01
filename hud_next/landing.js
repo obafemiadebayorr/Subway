@@ -24,6 +24,8 @@ const CSS = `
 .ld-acts{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .ld-tag{font-size:11px;font-weight:600;padding:3px 8px;border-radius:99px;background:var(--surface);box-shadow:0 0 0 1px var(--hair);color:var(--muted)}
 .ld-tag.bad{color:#9C3F2B}.ld-tag.ok{color:#1A7F37}
+.ld-tag.warn{color:var(--ink);box-shadow:0 0 0 1px var(--ochre);background:color-mix(in srgb,var(--ochre) 16%,var(--surface))}
+.ld-warn-text{color:var(--ink)}
 .ld-btn{border:0;border-radius:8px;padding:7px 12px;font:inherit;font-size:12.5px;font-weight:500;cursor:pointer;background:var(--surface);box-shadow:0 0 0 1px var(--hair);color:var(--ink)}
 .ld-btn.primary{background:var(--sky-chip-hi);color:var(--sky-ink);box-shadow:none}
 .ld-btn.danger{color:#9C3F2B}
@@ -188,8 +190,14 @@ function branchRow(w) {
     <div class="ld-row-main">
       <div class="ld-title">${esc(w.branch_name || w.role || w.id)}</div>
       <div class="ld-meta">${esc(w.role || "worker")} · ${esc(w.id)} · ${esc(String(w.status || "").replace(/_/g, " "))}</div>
+      ${w.test_guard || w.falsifier ? `<div class="ld-meta ld-warn-text">${esc(w.test_guard || w.falsifier)}</div>` : ""}
     </div>
     <div class="ld-acts">
+      ${w.test_guard ? `<span class="ld-tag warn" title="${esc(w.test_guard)}">Weakens tests</span>` : ""}
+      ${w.falsifier ? `<span class="ld-tag warn" title="${esc(w.falsifier)}">Falsifier warning</span>` : ""}
+      ${w.verdict === "approve" ? `<span class="ld-tag ok">Review: approved</span>` : ""}
+      ${w.verdict === "reject" ? `<span class="ld-tag bad" title="${esc(w.verdict_reason || "")}">Review: rejected</span>` : ""}
+      ${w.awaiting_review ? `<span class="ld-tag">Awaiting review</span>` : ""}
       <button type="button" class="ld-btn" data-ld="diff-worker" data-key="${esc(key)}" data-wid="${esc(w.id)}" data-label="${esc(w.branch_name || w.role || w.id)}">View diff</button>
       ${!w.merged ? `<button type="button" class="ld-btn primary" data-ld="merge-worker" data-wid="${esc(w.id)}" data-branch="${esc(w.branch_name)}"${LD.busy[w.id] ? " disabled" : ""}>Merge</button><button type="button" class="ld-btn danger" data-ld="discard-worker" data-wid="${esc(w.id)}" data-branch="${esc(w.branch_name)}"${LD.busy[w.id] ? " disabled" : ""}>Discard</button>` : ""}
     </div>

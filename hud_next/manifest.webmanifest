@@ -1,0 +1,17 @@
+{
+  "name": "Subway",
+  "short_name": "Subway",
+  "start_url": "./#home",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F3F4EE",
+  "theme_color": "#F3F4EE",
+  "icons": [
+    {
+      "src": "logo/S1s.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

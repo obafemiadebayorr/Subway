@@ -8,6 +8,34 @@ import time
 from typing import Any, Dict
 
 import server as _s
+
+
+def _emit_lock_manifest(entity_id, action, holder, thread_id="main", from_holder=None, ttl_s=None) -> None:
+    """Emit a ``lock`` manifest block (6.23a). Best-effort: never break lock operations."""
+    try:
+        from manifest.envelope import make_envelope
+        from manifest.store import append_event
+
+        tid = str(thread_id or "main")
+        ev = make_envelope(
+            thread=tid,
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block={
+                "type": "lock",
+                "entity_id": str(entity_id),
+                "action": str(action),
+                "holder": str(holder),
+                "from_holder": from_holder,
+                "ttl_s": ttl_s,
+            },
+        )
+        append_event(tid, ev)
+    except Exception:
+        pass
+
+
 def _canon_path(filepath: str, project_dir: str = "") -> str:
     """One key per real file, so relative, absolute and symlinked paths can't dodge
     each other, and two repos with a README.md don't collide."""
@@ -80,6 +108,16 @@ def release_claims_for_peer(peer_id: str) -> int:
     return removed
 
 
+def _is_within_project(filepath: str, project_dir: str) -> bool:
+    """Return True if filepath is located within project_dir (or is identical)."""
+    if not filepath or not project_dir:
+        return False
+    real_file = os.path.normcase(os.path.normpath(os.path.realpath(filepath)))
+    real_proj = os.path.normcase(os.path.normpath(os.path.realpath(project_dir)))
+    prefix = real_proj if real_proj.endswith(os.sep) else real_proj + os.sep
+    return real_file == real_proj or real_file.startswith(prefix)
+
+
 def t_claim_file(filepath: str, holder: str = "", duration_seconds: int = 300, purpose: str = "",
                  baseline_commit: str = "", role: str = "implementer", project_dir: str = "",
                  peer_id: str = "") -> str:
@@ -88,6 +126,10 @@ def t_claim_file(filepath: str, holder: str = "", duration_seconds: int = 300, p
     if not filepath:
         return "Error: filepath is required."
     path = _s._canon_path(filepath, project_dir)
+
+    if purpose == "auto-claimed on first edit" and project_dir:
+        if not _is_within_project(path, project_dir):
+            return f"[NO AUTO-LEASE] '{path}' is outside project root '{project_dir}'."
 
     # A claim arriving from a linked station (peer_id set) is authenticated by its device
     # token; the local detected chat is the HUD's own window, not the caller, so it must
@@ -194,6 +236,7 @@ def t_claim_file(filepath: str, holder: str = "", duration_seconds: int = 300, p
     if override:
         _s._broadcast_track_internal(override, track="main", files=[path], station_id=holder,
                                   parent=parent, is_unverified=is_unverified)
+    _emit_lock_manifest(path, "claim", holder, thread_id="main", ttl_s=duration)
     exp_iso = _dt.datetime.fromtimestamp(expires_at).astimezone().strftime("%H:%M:%S")
     base_note = f" (baseline: {baseline})" if baseline else ""
     unv_note = " [unverified]" if is_unverified else ""
@@ -256,6 +299,7 @@ def t_signoff_file(filepath: str, verdict: str = "approved", notes: str = "", re
     _s._broadcast_track_internal(f"[SIGNOFF: {status_str}] '{path}' evaluated by {reviewer} at commit {commit_sha}. Notes: {final_notes}",
                               track="main", files=[path], decisions=[f"Sign-off {status_str} by {reviewer}"],
                               station_id=reviewer, parent=parent, is_unverified=is_unverified)
+    _emit_lock_manifest(path, "signoff", reviewer, thread_id="main")
     unv_note = " [unverified]" if is_unverified else ""
     if is_approved:
         return f"[SIGNOFF: APPROVED] '{path}' marked approved by {reviewer}{unv_note} (commit: {commit_sha}). Regression Shield active."
@@ -312,6 +356,8 @@ def t_release_file(filepath: str, holder: str = "", project_dir: str = "", force
 
         del data["locks"][lock_key]
         _s.save_locks(data)
+    release_holder = holder or lock_holder
+    _emit_lock_manifest(lock_key, "release", release_holder, thread_id="main", from_holder=lock_holder)
     release_note = f" released by {det_id} for ended worker {released_for}" if det is not None and released_for else ""
     disp = f"Symbol '{symbol}' in '{path}'" if symbol else f"'{path}'"
     return f"[RELEASED] {disp} is now free for modification by any agent.{release_note}"

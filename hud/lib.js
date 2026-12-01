@@ -233,3 +233,7 @@ export function providerColour(id) {
   const hue = Math.abs(hash) % 360;
   return `hsl(${hue}, 65%, 55%)`;
 }
+
+/* Steering targets go to the HUD composer (hud_next/composer.js); a page without it ignores them. */
+export const isWorkerId = (id) => /^worker_[0-9a-f]{6}$/.test(String(id || ""));
+export function steerFromComposer(target) { window.SubwayComposer?.setTarget?.(target); }

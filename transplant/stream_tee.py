@@ -155,6 +155,9 @@ def extract_text(provider: str, line: str) -> Optional[str]:
                 joined = "; ".join(str(x) for x in rec["errors"] if x)
                 msg = joined or None
             return msg + "\n" if msg else None
+        if t == "assistant" and "timestamp_ms" in rec:  # cursor: streamed chunks carry timestamp_ms; its final full copy doesn't
+            parts = (rec.get("message") or {}).get("content") or []
+            return "".join(p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text") or None
         if t != "stream_event":
             return None
         ev = rec.get("event") or {}
@@ -251,7 +254,191 @@ def _insert_flags(argv: List[str], flags: List[str]) -> List[str]:
     return [argv[0]] + list(flags) + argv[1:]
 
 
-def stream_child(provider: str, argv: List[str], stdout=None, stderr=None) -> int:
+class ClaudeStreamBusAdapter:
+    """Parse stream-json lines and publish partial/final events to a LiveBus."""
+
+    def __init__(self, thread: str, bus=None, provider: str = "".join(("clau", "de"))):
+        self.thread = str(thread)
+        if bus is None:
+            from manifest.bus import get_default_bus
+
+            bus = get_default_bus()
+        self.bus = bus
+        self.provider = provider
+        self.session_id: Optional[str] = None
+        self.model: Optional[str] = None
+        self.message_id: Optional[str] = None
+        self._blocks: dict[int, dict] = {}
+
+    def _event_id(self) -> str:
+        return str(self.message_id or self.session_id or f"{self.provider}-stream")
+
+    def _base_payload(self) -> dict:
+        payload = {
+            "provider": self.provider,
+            "model": self.model,
+            "role": "assistant",
+        }
+        if self.session_id:
+            payload["session_id"] = self.session_id
+        return payload
+
+    def feed_line(self, line: str):
+        raw = (line or "").rstrip("\r\n")
+        if not raw:
+            return None
+        try:
+            rec = json.loads(raw)
+        except Exception:
+            return None
+        if not isinstance(rec, dict):
+            return None
+
+        t = rec.get("type")
+        if t == "system" and rec.get("subtype") == "init":
+            sid = rec.get("session_id") or rec.get("sessionId")
+            if isinstance(sid, str) and sid:
+                self.session_id = sid
+            model = rec.get("model")
+            if isinstance(model, str) and model:
+                self.model = model
+            return {"type": "system", "session_id": self.session_id, "model": self.model}
+
+        if t == "stream_event":
+            ev = rec.get("event") or {}
+            if not isinstance(ev, dict):
+                return None
+            et = ev.get("type")
+
+            if et == "message_start":
+                msg = ev.get("message") or {}
+                if isinstance(msg, dict):
+                    mid = msg.get("id")
+                    if isinstance(mid, str) and mid:
+                        self.message_id = mid
+                    model = msg.get("model")
+                    if isinstance(model, str) and model:
+                        self.model = model
+                self._blocks.clear()
+                return {"type": "message_start", "id": self.message_id}
+
+            if et == "content_block_start":
+                idx = ev.get("index")
+                block = ev.get("content_block") or {}
+                if not isinstance(block, dict):
+                    block = {}
+                if isinstance(idx, int):
+                    self._blocks[idx] = {
+                        "type": block.get("type"),
+                        "id": block.get("id"),
+                        "name": block.get("name"),
+                    }
+                return {"type": "content_block_start", "index": idx}
+
+            if et == "content_block_delta":
+                idx = ev.get("index")
+                delta = ev.get("delta") or {}
+                if not isinstance(delta, dict):
+                    return None
+                block = self._blocks.get(idx, {}) if isinstance(idx, int) else {}
+                dt = delta.get("type")
+
+                if dt == "text_delta":
+                    text = delta.get("text")
+                    if not isinstance(text, str) or not text:
+                        return None
+                    payload = self._base_payload()
+                    payload.update({"text": text, "block_type": "text"})
+                    event_id = self._event_id()
+                    self.bus.publish_partial(self.thread, event_id, payload)
+                    return {"type": "partial", "block_type": "text", "id": event_id}
+
+                if dt == "thinking_delta":
+                    text = delta.get("thinking")
+                    if not isinstance(text, str) or not text:
+                        return None
+                    payload = self._base_payload()
+                    payload.update({"text": text, "block_type": "thinking"})
+                    event_id = self._event_id()
+                    self.bus.publish_partial(self.thread, event_id, payload)
+                    return {"type": "partial", "block_type": "thinking", "id": event_id}
+
+                if dt == "input_json_delta":
+                    text = delta.get("partial_json")
+                    if not isinstance(text, str) or not text:
+                        return None
+                    payload = self._base_payload()
+                    payload.update({
+                        "text": text,
+                        "block_type": "tool_use",
+                        "tool_name": block.get("name"),
+                        "tool_id": block.get("id"),
+                    })
+                    event_id = self._event_id()
+                    self.bus.publish_partial(self.thread, event_id, payload)
+                    return {"type": "partial", "block_type": "tool_use", "id": event_id}
+
+                return None
+
+            if et == "message_stop":
+                # Finalize cleanly / ready for final assistant/result event.
+                return {"type": "message_stop", "id": self.message_id}
+
+            return None
+
+        if t == "assistant" and "timestamp_ms" not in rec:
+            msg = rec.get("message") or {}
+            if not isinstance(msg, dict):
+                msg = {}
+            mid = msg.get("id") or self.message_id
+            if isinstance(mid, str) and mid:
+                self.message_id = mid
+            model = msg.get("model")
+            if isinstance(model, str) and model:
+                self.model = model
+            payload = self._base_payload()
+            payload.update({
+                "id": self._event_id(),
+                "event_id": self._event_id(),
+                "type": "assistant",
+                "message": msg,
+            })
+            self.bus.publish_final(self.thread, payload)
+            return {"type": "final", "id": self._event_id()}
+
+        if t == "result":
+            payload = self._base_payload()
+            payload.update({
+                "id": self._event_id(),
+                "event_id": self._event_id(),
+                "type": "result",
+                "is_error": bool(rec.get("is_error")),
+                "result": rec.get("result"),
+            })
+            if rec.get("is_error"):
+                payload["error"] = _extract_error_msg(rec) or rec.get("result")
+            for k in ("subtype", "cost_usd", "duration_ms", "duration_api_ms", "num_turns", "session_id"):
+                if k in rec:
+                    payload[k] = rec.get(k)
+            sid = rec.get("session_id")
+            if isinstance(sid, str) and sid:
+                self.session_id = sid
+                payload["session_id"] = sid
+            self.bus.publish_final(self.thread, payload)
+            return {"type": "final", "id": self._event_id()}
+
+        return None
+
+
+def feed_claude_stream_line(line: str, thread: str, bus=None, adapter=None):
+    """Convenience helper: feed one stream-json line into a bus adapter."""
+    if adapter is None:
+        adapter = ClaudeStreamBusAdapter(thread=thread, bus=bus)
+    result = adapter.feed_line(line)
+    return result
+
+
+def stream_child(provider: str, argv: List[str], stdout=None, stderr=None, *, bus=None, thread=None) -> int:
     """Run argv, streaming extracted text deltas to stdout. Returns child exit code."""
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
@@ -281,6 +468,27 @@ def stream_child(provider: str, argv: List[str], stdout=None, stderr=None) -> in
         except Exception:
             sender = None
 
+    if thread is None:
+        thread = os.environ.get("SUBWAY_MANIFEST_THREAD")
+    bus_adapter = None
+    if thread and kind == "partial_messages":
+        try:
+            bus_adapter = ClaudeStreamBusAdapter(thread=thread, bus=bus, provider=provider)
+        except Exception:
+            bus_adapter = None
+
+    live_writer = None
+    if thread:
+        try:
+            from manifest.live import LiveWriter
+            live_writer = LiveWriter(
+                thread=thread,
+                provider=provider,
+                key=live_key or f"{provider}-{thread}",
+            )
+        except Exception:
+            live_writer = None
+
     def _relay(chunk: str, done: bool = False):
         for s in (sender, real_sender):
             if s is not None:
@@ -294,6 +502,16 @@ def stream_child(provider: str, argv: List[str], stdout=None, stderr=None) -> in
             raw = line.rstrip("\r\n")
             if not raw:
                 continue
+            if bus_adapter is not None:
+                try:
+                    bus_adapter.feed_line(raw)
+                except Exception:
+                    pass
+            if live_writer is not None:
+                try:
+                    live_writer.feed_line(raw)
+                except Exception:
+                    pass
             # Map launched sid -> real conversation/thread/session id for new chats.
             try:
                 rec = json.loads(raw)

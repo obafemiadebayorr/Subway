@@ -36,17 +36,31 @@ function governorCommand() {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const repoCli = path.join(path.dirname(here), 'bin', 'subway.js');
   if (fs.existsSync(repoCli)) return ['node', [repoCli]];
+  if (process.platform === 'win32') return [process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'subway']];
   return ['subway', []];
+}
+
+function hookGuard(sessionId, toolName, toolInput, cwd) {
+  const [cmd, prefix] = governorCommand();
+  const ev = JSON.stringify({ tool_name: String(toolName||''), tool_input: toolInput||{}, session_id: String(sessionId||''), cwd: cwd || process.cwd() });
+  const r = spawnSync(cmd, [...prefix, 'hook-guard'], { input: ev, encoding: 'utf8', timeout: 5000, shell: false, windowsHide: true });
+  try { const o = JSON.parse(String(r.stdout||'{}')); const h = o.hookSpecificOutput||{}; if (h.permissionDecision==='deny') return h.permissionDecisionReason||'Blocked by Subway guard'; if (o.decision==='deny'||o.decision==='block') return o.reason||'Blocked by Subway guard'; } catch (_e) {}
+  return null;
 }
 
 export const SubwayGovernor = async () => ({
   'tool.execute.before': async (input, _output) => {
     // Subway workers have their own budgets and guards; the governor limits principals only.
-    if (process.env.SUBWAY_WORKER === '1') return;
+    const independent = process.env.SUBWAY_THREAD_KIND === 'independent';
+    if (process.env.SUBWAY_WORKER === '1' && !independent) return;
     try {
       const sessionId = input?.sessionID || input?.sessionId || '';
       const toolName = input?.tool || input?.name || '';
       const toolInput = input?.input || input?.args || input?.parameters || {};
+      if (independent) {
+        const reason = hookGuard(sessionId, toolName, toolInput, process.cwd());
+        if (reason) throw new Error(reason);
+      }
 
       let turnKey = null;
       try {

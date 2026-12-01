@@ -66,6 +66,7 @@ from .render import (
     to_exchanges,
     render_exchange,
     render_decisions,
+    extract_highlights,
     render_chat,
 )
 
@@ -175,6 +176,12 @@ from .devin import (
     devin_read_segments,
 )
 
+from .siri import (
+    list_siri_chats,
+    read_siri_turns,
+    format_siri_context,
+)
+
 from .dispatch import (
     all_chats,
     _project_names,
@@ -203,6 +210,7 @@ __all__ = [
     'to_exchanges',
     'render_exchange',
     'render_decisions',
+    'extract_highlights',
     'render_chat',
     'load_aliases',
     '_sync_opencode_agent_stubs',
@@ -281,6 +289,9 @@ __all__ = [
     'devin_list',
     'devin_read',
     'devin_read_segments',
+    'list_siri_chats',
+    'read_siri_turns',
+    'format_siri_context',
     'all_chats',
     '_project_names',
     '_newest',

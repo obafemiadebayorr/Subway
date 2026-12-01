@@ -136,6 +136,115 @@ def cursor_list(include_subagents: bool = False) -> List[Dict[str, Any]]:
     return out
 
 
+def _bubble_to_turns(bval: Dict[str, Any], default_ts: str) -> List[Dict[str, Any]]:
+    b_type = bval.get("type") if bval.get("type") is not None else bval.get("bubbleType")
+    role = "user" if b_type in (1, "user", "human") else "assistant"
+
+    # Extract thinking text
+    thought = ""
+    th_val = bval.get("thinking")
+    if isinstance(th_val, dict):
+        thought = str(th_val.get("text") or "").strip()
+    elif isinstance(th_val, str):
+        thought = th_val.strip()
+    elif th_val is None:
+        th_val = bval.get("thinkingText")
+        if isinstance(th_val, str):
+            thought = th_val.strip()
+
+    # Extract toolFormerData
+    tool_turns: List[Dict[str, Any]] = []
+    tfd = bval.get("toolFormerData")
+    if isinstance(tfd, str):
+        with contextlib.suppress(Exception):
+            tfd = json.loads(tfd)
+    if isinstance(tfd, dict):
+        tool_items = [tfd]
+    elif isinstance(tfd, list):
+        tool_items = [item for item in tfd if isinstance(item, dict)]
+    else:
+        tool_items = []
+
+    # Extract message text
+    txt = (bval.get("text") or "").strip()
+
+    if not thought and not txt and not tool_items:
+        return []
+
+    t_str = default_ts
+    b_ts = bval.get("createdAt")
+    if b_ts:
+        with contextlib.suppress(Exception):
+            t_str = _dt.datetime.fromtimestamp(
+                b_ts / 1000.0, tz=_dt.timezone.utc
+            ).isoformat()
+
+    turns: List[Dict[str, Any]] = []
+    if thought:
+        turns.append({"role": "assistant", "text": "", "thought": thought, "ts": t_str})
+    for item in tool_items:
+        name = str(item.get("name") or item.get("toolName") or item.get("tool") or "tool")
+        raw_args = item.get("rawArgs") or item.get("params") or item.get("args") or item.get("input")
+        if isinstance(raw_args, str):
+            with contextlib.suppress(Exception):
+                raw_args = json.loads(raw_args)
+        tool_turns.append({
+            "role": "assistant",
+            "text": f"[tool {name}]",
+            "tool": f"[tool {name}]",
+            "tool_name": name,
+            "tool_input": raw_args,
+            "ts": t_str,
+        })
+    turns.extend(tool_turns)
+    if txt:
+        turns.append({"role": role, "text": txt, "ts": t_str})
+    return turns
+
+
+def _bubble_to_turn(bval: Dict[str, Any], default_ts: str) -> Optional[Dict[str, Any]]:
+    turns = _bubble_to_turns(bval, default_ts)
+    return turns[0] if turns else None
+
+
+def _cursor_bubbles(
+    vcon: sqlite3.Connection, cid: str, headers: Any
+) -> List[Dict[str, Any]]:
+    header_order: Dict[str, int] = {}
+    if isinstance(headers, list):
+        for idx, item in enumerate(headers):
+            bid = (
+                item.get("bubbleId") or item.get("id")
+                if isinstance(item, dict)
+                else (item if isinstance(item, str) else None)
+            )
+            if bid and bid not in header_order:
+                header_order[str(bid)] = idx
+
+    prefix = f"bubbleId:{cid}:"
+    rows = vcon.execute(
+        "SELECT key, value FROM cursorDiskKV WHERE key LIKE ? AND value IS NOT NULL",
+        (f"{prefix}%",),
+    ).fetchall()
+
+    items: List[tuple[float, float, str, Dict[str, Any]]] = []
+    for key, val in rows:
+        try:
+            bval = json.loads(val)
+        except Exception:
+            continue
+        if not isinstance(bval, dict):
+            continue
+        bid = key[len(prefix):] if key.startswith(prefix) else key
+        b_ts = bval.get("createdAt")
+        ts_key = float(b_ts) if isinstance(b_ts, (int, float)) else float("inf")
+        ord_key = float(header_order[bid]) if bid in header_order else float("inf")
+        items.append((ts_key, ord_key, key, bval))
+
+    items.sort(key=lambda it: (it[0], it[1], it[2]))
+    return [it[3] for it in items]
+
+
 def cursor_read(cid: str) -> List[Dict[str, Any]]:
     """Read all turns for a Cursor conversation."""
     turns: List[Dict[str, Any]] = []
@@ -148,10 +257,13 @@ def cursor_read(cid: str) -> List[Dict[str, Any]]:
             "SELECT value FROM cursorDiskKV WHERE key = ?",
             (f"composerData:{cid}",),
         ).fetchone()
-        if not row or not row[0]:
-            return turns
+        data: Dict[str, Any] = {}
+        if row and row[0]:
+            with contextlib.suppress(Exception):
+                parsed = json.loads(row[0])
+                if isinstance(parsed, dict):
+                    data = parsed
 
-        data = json.loads(row[0])
         created = data.get("createdAt")
         ts_str = ""
         if created:
@@ -160,26 +272,19 @@ def cursor_read(cid: str) -> List[Dict[str, Any]]:
                     created / 1000.0, tz=_dt.timezone.utc
                 ).isoformat()
 
-        cmap = data.get("conversationMap") or {}
-        if isinstance(cmap, dict) and cmap:
-            # Bubbles in conversationMap
-            for _bid, bval in sorted(cmap.items(), key=lambda kv: kv[1].get("createdAt") or 0):
-                if not isinstance(bval, dict):
-                    continue
-                b_type = bval.get("type") or bval.get("bubbleType")
-                role = "user" if b_type in (1, "user", "human") else "assistant"
-                txt = bval.get("text") or ""
-                b_ts = bval.get("createdAt")
-                t_str = ts_str
-                if b_ts:
-                    with contextlib.suppress(Exception):
-                        t_str = _dt.datetime.fromtimestamp(
-                            b_ts / 1000.0, tz=_dt.timezone.utc
-                        ).isoformat()
-                if txt.strip():
-                    turns.append({"role": role, "text": txt.strip(), "ts": t_str})
+        bubbles = _cursor_bubbles(vcon, cid, data.get("fullConversationHeadersOnly"))
+        if bubbles:
+            for bval in bubbles:
+                turns.extend(_bubble_to_turns(bval, ts_str))
+        else:
+            cmap = data.get("conversationMap") or {}
+            if isinstance(cmap, dict) and cmap:
+                for _bid, bval in sorted(cmap.items(), key=lambda kv: kv[1].get("createdAt") or 0):
+                    if not isinstance(bval, dict):
+                        continue
+                    turns.extend(_bubble_to_turns(bval, ts_str))
 
-        # Fallback to top-level text if conversationMap was empty
+        # Fallback to top-level text if no bubble turns were found
         if not turns:
             top_text = (data.get("text") or "").strip()
             if top_text:

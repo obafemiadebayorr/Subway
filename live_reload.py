@@ -33,6 +33,7 @@ _RELOAD_ORDER = [
     "workers",
     "worker_supervision",
     "hud_server",
+    "model_benchmarks",
     "local_models",
     "usage",
     "cli_tools",

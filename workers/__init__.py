@@ -1,6 +1,8 @@
 import sys
 
-sys.modules.setdefault("server", sys.modules[__name__])  # one module object when run as a script
+if "server" not in sys.modules:  # imported on its own (a script): load server, which imports this package fully
+    sys.modules.pop(__name__, None)
+    import server  # noqa: E402,F401
 import server as _s  # noqa: E402
 
 from .records import _archive_dir, _worker_file, _exit_file, _log_file, _load_worker, _save_worker, _strftime, _pid_alive, _log_tail, _supervisor_log_file

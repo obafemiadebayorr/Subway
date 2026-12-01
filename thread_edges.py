@@ -1,6 +1,8 @@
-"""Thread-graph edges recorded where they happen: reviewed, briefed, handed_off, waited_on, merged.
+"""Thread-graph edges recorded where they happen: reviewed, briefed, handed_off, waited_on, merged, split.
 
-Every function is best effort and never raises: recording an edge must not change the action it records.
+`split` links a parent thread to a child worker spawned from a compaction highlight; `parked`
+marks a highlight deferred instead of spun (it is a node kind, not an edge). Every function is
+best effort and never raises: recording an edge must not change the action it records.
 """
 from __future__ import annotations
 

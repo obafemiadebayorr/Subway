@@ -3,12 +3,14 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const http = require('http');
+const net = require('net');
 const crypto = require('crypto');
 const cp = require('child_process');
 const EXT_VERSION = require('./package.json').version;
 // Must live inside the extension folder: a path like ../extensions/inline-estimate
 // resolves outside the installed extension and stops activate() from running at all.
 const est = require('./inline-estimate');
+const clipboardImage = require('./clipboard_image');
 
 const terminalStates = new WeakMap();
 const activeTerminals = new Set();
@@ -16,11 +18,23 @@ const eventRetryBuffer = [];
 let eventPostChain = Promise.resolve();
 let pollInterval = null;
 let probePollInterval = null;
+let probeWatcher = null;
+let runsWatcher = null;
+const PROBE_REQUEST_FILE = 'inline_probe_request.json';
+const AGY_REGISTRY_REFRESH_MS = 30000;
+const AGY_FALLBACK_POLL_MS = 1000;
 let heartbeatInterval = null;
 let notificationWatcher = null;
 let probeRunning = false;
 let hudSharingEnabled = false;
 let sharingPollInterval = null;
+let hudPanel = null;
+// The HUD keeps its place when its tab or sidebar is hidden; low-memory machines can release it instead.
+function keepHudAlive() {
+  return vscode.workspace.getConfiguration('subway').get('hud.keepAliveWhenHidden', true) !== false;
+}
+const hudReloaders = new Set();  // one per open HUD tab/sidebar: the Reload button re-sets each
+let extensionUri = null;
 
 function isTerminalSharingActive() {
   const vsSetting = vscode.workspace.getConfiguration('subway').get('terminalSharing.enabled', false);
@@ -45,6 +59,138 @@ function getHudPort() {
     }
   } catch (e) {}
   return 7890;
+}
+
+async function hudWebUri(port) {
+  const wf = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+  const local = vscode.Uri.parse(`http://127.0.0.1:${port}/` + (wf ? `?folder=${encodeURIComponent(wf)}` : ''));
+  return (await vscode.env.asExternalUri(local)).toString(true);  // forwards the port in SSH/WSL/containers
+}
+
+function hudHtml(src, cspSource) {
+  const origin = new URL(src).origin;
+  return `<!doctype html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src ${origin} http://127.0.0.1:* http://localhost:*; style-src 'unsafe-inline' ${cspSource}; script-src 'unsafe-inline';">
+<style>html,body,iframe{margin:0;padding:0;border:0;width:100%;height:100%;overflow:hidden;background:transparent}</style>
+</head><body><iframe src="${src}" allow="clipboard-read; clipboard-write; microphone; autoplay"></iframe>
+<script>(()=>{const vs=acquireVsCodeApi(),fr=document.querySelector('iframe'),o=${JSON.stringify(origin)};
+window.addEventListener('message',e=>{const d=e.data||{};
+if(e.source===fr.contentWindow&&e.origin===o&&d.type==='subway-clipboard-read'){vs.postMessage({type:'clipboard-read',id:String(d.id||''),image:!!d.image});}
+else if(e.source===fr.contentWindow&&e.origin===o&&d.type==='subway-clipboard-write'){vs.postMessage({type:'clipboard-write',text:String(d.text||'')});}
+else if(e.source!==fr.contentWindow&&d.type==='clipboard-text'){fr.contentWindow.postMessage({type:'subway-clipboard-text',id:d.id,text:d.text},o);}
+else if(e.source!==fr.contentWindow&&d.type==='clipboard-image'){fr.contentWindow.postMessage({type:'subway-clipboard-image',id:d.id,name:d.name,mime:d.mime,data:d.data,error:d.error},o);}});})();</script>
+</body></html>`;
+}
+
+function hudDownHtml(cspSource, remoteName) {
+  const remoteMsg = remoteName
+    ? `<p>Subway runs on the machine with your code. Start it there with: <code>subway hud --no-open</code></p>`
+    : `<p>The Subway HUD is not running on this machine.</p>`;
+  return `<!doctype html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' ${cspSource}; script-src 'unsafe-inline';">
+<style>body{font-family:var(--vscode-font-family,sans-serif);color:var(--vscode-foreground);background:var(--vscode-editor-background);padding:16px;line-height:1.4}
+button{color:var(--vscode-button-foreground);background:var(--vscode-button-background);border:0;padding:6px 12px;border-radius:2px;cursor:pointer}
+button:hover{background:var(--vscode-button-hoverBackground)}code{font-family:var(--vscode-editor-font-family,monospace)}</style>
+</head><body><h3>Subway HUD</h3>${remoteMsg}
+<p><button id="start">Start Subway</button></p>
+<script>const vscode=acquireVsCodeApi();document.getElementById('start').addEventListener('click',()=>vscode.postMessage({type:'start'}));</script>
+</body></html>`;
+}
+
+async function resolveHudHtml(webview) {
+  const port = getHudPort();
+  const ok = await checkHealth(port);
+  if (!ok) return { html: hudDownHtml(webview.cspSource, vscode.env.remoteName), ok: false, port };
+  const src = await hudWebUri(port);
+  return { html: hudHtml(src, webview.cspSource), ok: true, port };
+}
+
+async function attachHudWebview(webview, owner, onRefresh) {
+  webview.options = { enableScripts: true };
+  let silent = false;
+  const set = async () => {
+    const res = await resolveHudHtml(webview);
+    // A changed document makes the webview reload the HUD page (new shims, fresh state).
+    webview.html = res.html + `<!-- ${Date.now()} -->`;
+    if (silent) return;
+    if (!res.ok && vscode.env.remoteName) {
+      vscode.window.showInformationMessage(
+        'Subway runs on the machine with your code. Start it there with: subway hud --no-open',
+        'Start Subway'
+      ).then((pick) => { if (pick === 'Start Subway') vscode.commands.executeCommand('subway.runServer'); });
+    }
+  };
+  webview.onDidReceiveMessage(async (msg) => {
+    if (msg && msg.type === 'clipboard-write') {  // copy/cut from the HUD iframe, which can't reach the clipboard itself
+      try { await vscode.env.clipboard.writeText(String(msg.text || '').slice(0, 1000000)); } catch (e) {}
+      return;
+    }
+    if (msg && msg.type === 'clipboard-read') {  // the HUD iframe gets no paste event inside a webview
+      if (msg.image) {  // the webview clipboard is text-only: read the OS image on this host
+        let img = null;
+        try { img = await clipboardImage.readClipboardImage(); } catch (e) {}
+        if (img && img.data && img.size <= clipboardImage.MAX_BYTES) {
+          webview.postMessage({ type: 'clipboard-image', id: msg.id, name: img.name, mime: 'image/png', data: img.data });
+        } else {
+          webview.postMessage({ type: 'clipboard-image', id: msg.id, error: img && img.size > clipboardImage.MAX_BYTES ? 'too large' : 'no image' });
+        }
+        return;
+      }
+      let text = '';
+      try { text = await vscode.env.clipboard.readText(); } catch (e) {}
+      webview.postMessage({ type: 'clipboard-text', id: msg.id, text });
+      return;
+    }
+    if (msg && msg.type === 'start') {
+      await vscode.commands.executeCommand('subway.runServer');
+      // Give the server a moment to come up, then reload.
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        if (await checkHealth(getHudPort())) break;
+      }
+      await set();
+      if (onRefresh) onRefresh();
+    }
+  });
+  const reload = () => { silent = true; return set().finally(() => { silent = false; }); };
+  hudReloaders.add(reload);
+  if (owner && owner.onDidDispose) owner.onDidDispose(() => hudReloaders.delete(reload));
+  await set();
+}
+
+// Fill the window with the HUD tab. Commands differ by editor and version, so each is tried and a
+// missing one is skipped: the newer single command first, then the older pieces.
+async function maximizeHud() {
+  if (!vscode.workspace.getConfiguration('subway').get('hud.openMaximized', true)) return;
+  const run = async (id) => { try { await vscode.commands.executeCommand(id); return true; } catch (_) { return false; } };
+  const ids = await vscode.commands.getCommands(true).catch(() => []);
+  const has = (id) => ids.includes(id);
+  if (has('workbench.action.maximizeEditorHideSidebar')) await run('workbench.action.maximizeEditorHideSidebar');
+  else {
+    if (has('workbench.action.closeSidebar')) await run('workbench.action.closeSidebar');
+    // Not toggleMaximizeEditorGroup: a second open would un-maximize.
+    if (has('workbench.action.minimizeOtherEditors')) await run('workbench.action.minimizeOtherEditors');
+  }
+  if (has('workbench.action.closeAuxiliaryBar')) await run('workbench.action.closeAuxiliaryBar');
+  if (has('workbench.action.closePanel')) await run('workbench.action.closePanel');
+}
+
+function openHudPanel() {
+  if (hudPanel) {
+    hudPanel.reveal(vscode.ViewColumn.Active);
+    maximizeHud();
+    return hudPanel;
+  }
+  const panel = vscode.window.createWebviewPanel('subway.hud', 'Subway', vscode.ViewColumn.Active, {
+    enableScripts: true,
+    retainContextWhenHidden: keepHudAlive(),
+  });
+  hudPanel = panel;
+  if (extensionUri) panel.iconPath = vscode.Uri.joinPath(extensionUri, 'media', 'subway.svg');
+  panel.onDidDispose(() => { if (hudPanel === panel) hudPanel = null; });
+  attachHudWebview(panel.webview, panel);
+  maximizeHud();
+  return panel;
 }
 
 function checkHealth(port) {
@@ -278,8 +424,35 @@ function writeProbeResult(data, log) {
   }
 }
 
+function sendProbeResultOverTcp(port, data, log) {
+  const p = Number(port);
+  if (!Number.isFinite(p) || p <= 0) return;
+  try {
+    const sock = net.createConnection({ host: '127.0.0.1', port: p }, () => {
+      const payload = JSON.stringify({
+        nonce: data.nonce || '',
+        text: data.text || '',
+        method: data.method || 'extension',
+        duration_ms: typeof data.ms === 'number' ? data.ms : 0,
+      }) + '\n';
+      sock.end(payload, 'utf8');
+    });
+    sock.on('error', (err) => {
+      if (typeof log === 'function') log(`Inline probe TCP send failed: ${err && err.message ? err.message : String(err)}`);
+    });
+    sock.setTimeout(3000, () => { try { sock.destroy(); } catch (_) {} });
+  } catch (err) {
+    if (typeof log === 'function') log(`Inline probe TCP send failed: ${err && err.message ? err.message : String(err)}`);
+  }
+}
+
+function emitProbeResult(data, log, opts) {
+  writeProbeResult(data, log);
+  if (opts && opts.port) sendProbeResultOverTcp(opts.port, data, log);
+}
+
 function claimProbeRequest() {
-  const reqPath = path.join(subwayHomeFile(), 'inline_probe_request.json');
+  const reqPath = path.join(subwayHomeFile(), PROBE_REQUEST_FILE);
   let req = null;
   try {
     req = JSON.parse(fs.readFileSync(reqPath, 'utf8'));
@@ -431,7 +604,7 @@ async function probeInlineCompletion(opts = {}) {
       'Request one completion'
     );
     if (ok !== 'Request one completion') {
-      writeProbeResult({
+      emitProbeResult({
         version: EXT_VERSION,
         pid: process.pid,
         at: new Date().toISOString(),
@@ -443,7 +616,7 @@ async function probeInlineCompletion(opts = {}) {
         found: [],
         error: '',
         nonce: opts.nonce || ''
-      });
+      }, null, opts);
       return;
     }
   }
@@ -547,7 +720,7 @@ async function probeInlineCompletion(opts = {}) {
     vscode.window.showInformationMessage(summary);
 
     const status = gotText ? 'ok' : 'none';
-    writeProbeResult({
+    emitProbeResult({
       version: EXT_VERSION,
       pid: process.pid,
       at: new Date().toISOString(),
@@ -559,12 +732,12 @@ async function probeInlineCompletion(opts = {}) {
       found,
       error: '',
       nonce: opts.nonce || ''
-    }, log);
+    }, log, opts);
   } catch (err) {
     const errorMsg = err && err.message ? err.message : String(err);
     log(`Probe error: ${errorMsg}`);
     vscode.window.showErrorMessage(`Subway inline probe error: ${errorMsg}`);
-    writeProbeResult({
+    emitProbeResult({
       version: EXT_VERSION,
       pid: process.pid,
       at: new Date().toISOString(),
@@ -576,40 +749,89 @@ async function probeInlineCompletion(opts = {}) {
       found,
       error: errorMsg,
       nonce: opts.nonce || ''
-    }, log);
+    }, log, opts);
   }
 }
 
-function findServerLauncher() {
-  const serverPy = path.join(__dirname, '..', 'server.py');
-  if (fs.existsSync(serverPy)) {
-    const pyBin = process.env.PYTHON_BIN || (process.platform === 'win32' ? 'python' : 'python3');
-    return { cmd: pyBin, args: [serverPy] };
+function pythonCommand() {
+  const candidates = process.platform === 'win32' ? ['py', 'python', 'python3'] : ['python3', 'python'];
+  for (const cmd of candidates) {
+    try {
+      const r = cp.spawnSync(cmd, ['--version'], { stdio: 'ignore', shell: process.platform === 'win32' && cmd === 'py' });
+      if (r && r.status === 0) return cmd;
+    } catch (_) {}
   }
-  return { cmd: 'subway', args: [] };
+  return null;
+}
+
+function buildServerCandidates() {
+  const args = ['hud', String(arguments[0]), '--no-open'];
+  return [];
+}
+
+function serverCandidates(port) {
+  const hudArgs = ['hud', String(port), '--no-open'];
+  const candidates = [];
+  const serverPy = path.join(__dirname, '..', 'server.py');
+  const py = pythonCommand();
+  if (fs.existsSync(serverPy)) {
+    if (py) {
+      candidates.push({ cmd: py, args: [serverPy, ...hudArgs], shell: process.platform === 'win32' && py === 'py' });
+    }
+  }
+  candidates.push({ cmd: 'subway', args: hudArgs, shell: process.platform === 'win32' });
+  const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+  candidates.push({ cmd: npxCmd, args: ['-y', '@obafemi_adebayorr/subway', ...hudArgs], shell: process.platform === 'win32' });
+  if (py) {
+    candidates.push({ cmd: py, args: ['-m', 'server', ...hudArgs], shell: process.platform === 'win32' && py === 'py' });
+  }
+  return { candidates, py };
+}
+
+function spawnDetached(candidate, env) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = cp.spawn(candidate.cmd, candidate.args, {
+        detached: true,
+        stdio: 'ignore',
+        env,
+        shell: !!candidate.shell
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    let settled = false;
+    const done = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(child);
+    };
+    child.once('error', done);
+    child.once('spawn', () => done(null));
+    const timer = setTimeout(() => done(null), 500);
+  });
 }
 
 async function startOrRestartServer(port) {
-  const launcher = findServerLauncher();
   const env = Object.assign({}, process.env, { SUBWAY_HUD_NO_OPEN: '1' });
-  try {
-    const child = cp.spawn(launcher.cmd, [...launcher.args, 'hud', String(port), '--no-open'], {
-      detached: true,
-      stdio: 'ignore',
-      env
-    });
-    child.unref();
-  } catch (err) {
-    try {
-      const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-      const child = cp.spawn(npxCmd, ['-y', '@obafemi_adebayorr/subway', 'hud', String(port), '--no-open'], {
-        detached: true,
-        stdio: 'ignore',
-        env
-      });
-      child.unref();
-    } catch (e) {}
+  const { candidates, py } = serverCandidates(port);
+  if (!py) {
+    vscode.window.showErrorMessage('Subway could not find Python. Install Python 3 and make sure `python3`, `python`, or `py` is on PATH, then try again.');
   }
+  for (const candidate of candidates) {
+    try {
+      const child = await spawnDetached(candidate, env);
+      try { child.unref(); } catch (_) {}
+      return true;
+    } catch (_) {
+      // Missing program or spawn failure: try next candidate.
+    }
+  }
+  return false;
 }
 
 
@@ -633,6 +855,37 @@ function subwayHomeFile() {
   const legacy = path.join(os.homedir(), ".subway-context");
   try { if (fs.lstatSync(legacy).isDirectory()) return legacy; } catch (_) {}
   return fresh;
+}
+
+let editorUriKey = '';
+
+function ensureEditorUriKey() {
+  if (editorUriKey) return editorUriKey;
+  // Every editor window shares one key: reuse the station's key so a second window doesn't lock out the first.
+  try {
+    const existing = fs.readFileSync(path.join(subwayHomeFile(), 'editor_uri_key'), 'utf8').trim();
+    if (/^[0-9a-f]{32}$/.test(existing)) { editorUriKey = existing; return editorUriKey; }
+  } catch (_) {}
+  editorUriKey = crypto.randomBytes(16).toString('hex');
+  try {
+    const keyPath = path.join(subwayHomeFile(), 'editor_uri_key');
+    fs.mkdirSync(path.dirname(keyPath), { recursive: true });
+    fs.writeFileSync(keyPath, editorUriKey, { mode: 0o600 });
+    try { fs.chmodSync(keyPath, 0o600); } catch (_) {}
+  } catch (_) {}
+  return editorUriKey;
+}
+
+function editorUriKeyValid(key) {
+  const expected = ensureEditorUriKey();
+  const a = Buffer.from(String(key || ''), 'utf8');
+  const b = Buffer.from(String(expected || ''), 'utf8');
+  if (a.length !== b.length || b.length === 0) return false;
+  try {
+    return crypto.timingSafeEqual(a, b);
+  } catch (_) {
+    return false;
+  }
 }
 
 function agyLog(line) {
@@ -737,15 +990,25 @@ function startAgyWakeListener(context) {
     fs.mkdirSync(agyWakeDir(), { recursive: true });
   } catch (_) {}
   writeAgyWindowRegistration();
-  const timer = setInterval(() => {
-    writeAgyWindowRegistration();
-    drainAgySpool();
-  }, 1000);
+  drainAgySpool();
+  // Wake files arrive through fs.watch; the registry only needs refreshing well inside the
+  // wake driver's 120s staleness window, and on focus so the newest entry is the active window.
+  let watching = false;
   try {
     if (!agyWakeWatcher) {
       agyWakeWatcher = fs.watch(agyWakeDir(), () => drainAgySpool());
     }
+    watching = true;
   } catch (_) {}
+  const timer = setInterval(() => {
+    writeAgyWindowRegistration();
+    drainAgySpool();
+  }, watching ? AGY_REGISTRY_REFRESH_MS : AGY_FALLBACK_POLL_MS);
+  if (vscode.window.onDidChangeWindowState) {
+    context.subscriptions.push(vscode.window.onDidChangeWindowState((s) => {
+      if (s && s.focused) writeAgyWindowRegistration();
+    }));
+  }
   context.subscriptions.push({
     dispose() {
       clearInterval(timer);
@@ -757,6 +1020,8 @@ function startAgyWakeListener(context) {
 }
 
 function activate(context) {
+  extensionUri = context.extensionUri;
+  ensureEditorUriKey();
   const runServerCommand = vscode.commands.registerCommand('subway.runServer', async () => {
     const port = getHudPort();
     let reloaded = false;
@@ -787,11 +1052,28 @@ function activate(context) {
   context.subscriptions.push(runServerCommand);
 
   const openHudCommand = vscode.commands.registerCommand('subway.openHud', () => {
-    const port = getHudPort();
-    const url = `http://127.0.0.1:${port}`;
-    vscode.commands.executeCommand('simpleBrowser.show', url);  // It takes a plain URL string.
+    openHudPanel();
   });
   context.subscriptions.push(openHudCommand);
+
+  context.subscriptions.push(vscode.commands.registerCommand('subway.reloadHud', async () => {
+    if (!hudReloaders.size) { openHudPanel(); return; }
+    await Promise.all([...hudReloaders].map((r) => r()));
+  }));
+
+  const openHudInBrowserCommand = vscode.commands.registerCommand('subway.openHudInBrowser', () => {
+    const port = getHudPort();
+    const wf = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+    const url = `http://127.0.0.1:${port}` + (wf ? `/?folder=${encodeURIComponent(wf)}` : '');
+    vscode.commands.executeCommand('simpleBrowser.show', url);
+  });
+  context.subscriptions.push(openHudInBrowserCommand);
+
+  context.subscriptions.push(vscode.window.registerWebviewViewProvider('subway.hudView', {
+    resolveWebviewView(webviewView) {
+      attachHudWebview(webviewView.webview, webviewView);
+    }
+  }, { webviewOptions: { retainContextWhenHidden: keepHudAlive() } }));
 
   const probeInlineCompletionCommand = vscode.commands.registerCommand('subway.probeInlineCompletion', async () => {
     if (probeRunning) {
@@ -818,10 +1100,15 @@ function activate(context) {
 
   const uriHandler = vscode.window.registerUriHandler({
     handleUri(uri) {
+      let params;
+      try { params = new URLSearchParams(uri.query || ''); } catch (_) { params = new URLSearchParams(); }
+      const mutating = uri.path === '/probe-inline' || uri.path === '/agy-wake';
+      if (mutating && !editorUriKeyValid(params.get('key') || '')) {
+        return;
+      }
       if (uri.path === '/probe-inline') { handleProbeUri(uri); return; }
       if (uri.path === '/agy-wake') {
-        let text = '';
-        try { text = new URLSearchParams(uri.query || '').get('text') || ''; } catch (_) {}
+        const text = params.get('text') || '';
         antigravityWake(text).then(async (ok) => {
           try {
             const cmds = await antigravityAvailableCommands();
@@ -836,22 +1123,11 @@ function activate(context) {
         return;
       }
       let port = getHudPort();
-      if (uri.query) {
-        try {
-          const params = new URLSearchParams(uri.query);
-          const p = params.get('port');
-          if (p && !isNaN(Number(p))) {
-            port = Number(p);
-          }
-        } catch (e) {
-          const match = uri.query.match(/port=(\d+)/);
-          if (match) {
-            port = Number(match[1]);
-          }
-        }
+      const p = params.get('port');
+      if (p && !isNaN(Number(p))) {
+        port = Number(p);
       }
-      const url = `http://127.0.0.1:${port}`;
-      vscode.commands.executeCommand('simpleBrowser.show', url);
+      openHudPanel();
     }
   });
   context.subscriptions.push(uriHandler);
@@ -903,6 +1179,7 @@ function activate(context) {
     }
     entry.allowCommands = !entry.allowCommands;
     await postJson('/api/terminal_opt_in', terminalOptInBody(terminal, entry));
+    if (entry.allowCommands) void pollTerminalRuns(terminal, entry);  // runs queued before the toggle
     vscode.window.showInformationMessage(
       `Commands from the HUD ${entry.allowCommands ? 'allowed' : 'blocked'} for this terminal.`
     );
@@ -1006,7 +1283,7 @@ function activate(context) {
   }, 30000);
   context.subscriptions.push(estDoc, { dispose() { clearInterval(estTimer); } });
 
-  pollInterval = setInterval(() => {
+  const checkTerminalRuns = () => {
     if (!isTerminalSharingActive()) return;
     for (const terminal of activeTerminals) {
       const entry = terminalStates.get(terminal);
@@ -1014,23 +1291,47 @@ function activate(context) {
         void pollTerminalRuns(terminal, entry);
       }
     }
-  }, 3000);
+  };
+  // Queued commands are files under terminals/_runs: watch them, and poll only if watching fails.
+  try {
+    const runsDir = path.join(subwayHomeFile(), 'terminals', '_runs');
+    fs.mkdirSync(runsDir, { recursive: true });
+    runsWatcher = fs.watch(runsDir, () => checkTerminalRuns());
+  } catch (_) {
+    runsWatcher = null;
+    pollInterval = setInterval(checkTerminalRuns, 3000);
+  }
+  checkTerminalRuns();
 
   void updateHudSharingStatus();
-  sharingPollInterval = setInterval(updateHudSharingStatus, 30000);
 
   writeWindowHeartbeat();
   heartbeatInterval = setInterval(writeWindowHeartbeat, 30000);
   startNotificationListener();
 
-  probePollInterval = setInterval(async () => {
+  const runProbeIfRequested = async () => {
     if (probeRunning) return;
     const req = claimProbeRequest();
     if (!req) return;
     probeRunning = true;
-    try { await probeInlineCompletion({ preapproved: true, nonce: req.nonce }); }
+    try { await probeInlineCompletion({ preapproved: true, nonce: req.nonce, port: req.port }); }
     finally { probeRunning = false; }
-  }, 2000);
+  };
+  // Probe requests and the sharing flag (config.json) are files in the Subway home: watch them,
+  // and poll only if watching fails.
+  try {
+    fs.mkdirSync(subwayHomeFile(), { recursive: true });
+    probeWatcher = fs.watch(subwayHomeFile(), (_evt, name) => {
+      const n = name ? String(name) : '';
+      if (!n || n === PROBE_REQUEST_FILE) void runProbeIfRequested();
+      if (!n || n === 'config.json') void updateHudSharingStatus().then(checkTerminalRuns);
+    });
+  } catch (_) {
+    probeWatcher = null;
+    probePollInterval = setInterval(runProbeIfRequested, 2000);
+    sharingPollInterval = setInterval(updateHudSharingStatus, 30000);
+  }
+  void runProbeIfRequested();
 
   // Activation onStartupFinished: if the HUD answers /healthz, do nothing more, never auto-open.
   const port = getHudPort();
@@ -1054,6 +1355,10 @@ function deactivate() {
     clearInterval(probePollInterval);
     probePollInterval = null;
   }
+  try { if (probeWatcher) probeWatcher.close(); } catch (_) {}
+  probeWatcher = null;
+  try { if (runsWatcher) runsWatcher.close(); } catch (_) {}
+  runsWatcher = null;
   if (heartbeatInterval) {
     clearInterval(heartbeatInterval);
     heartbeatInterval = null;

@@ -49,6 +49,48 @@ import server as _s
 MAX_LINEAGE_DEPTH = 3
 
 
+def ram_gb() -> float:
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / (1024 ** 3)
+    except Exception:
+        try:
+            import psutil  # type: ignore
+            return float(psutil.virtual_memory().total) / (1024 ** 3)
+        except Exception:
+            return 8.0
+
+
+def fanout_cap(depth: int, ram: float | None = None) -> int:
+    if depth >= 2:
+        return 2
+    ram = ram_gb() if ram is None else float(ram)
+    if ram <= 8:
+        lead, sub = 3, 2
+    elif ram < 32:
+        lead, sub = 4, 2
+    else:
+        lead, sub = 6, 4
+    return lead if depth == 0 else sub
+
+
+def split_budget(parent_tokens: int, n_children: int, reserve: float = 0.2) -> int:
+    if parent_tokens <= 0:
+        return 0
+    return int(parent_tokens * (1 - reserve) / max(1, n_children))
+
+
+def _active_children(parent_id: str) -> int:
+    try:
+        return sum(
+            1
+            for w in _s._all_workers()
+            if str(w.get("parent_id") or "") == str(parent_id)
+            and str(w.get("status") or "") in _s.ACTIVE_WORKER_STATES
+        )
+    except Exception:
+        return 0
+
+
 def _lineage_depth(worker_meta: Optional[Dict[str, Any]]) -> int:
     if not worker_meta:
         return 0
@@ -78,6 +120,11 @@ def _lineage_error(parent: Optional[Dict[str, Any]]) -> Optional[str]:
     depth = _lineage_depth(parent)
     if depth >= MAX_LINEAGE_DEPTH:
         return f"Error: maximum sub-worker lineage depth ({MAX_LINEAGE_DEPTH}) reached."
+    pid = str(parent.get("id") or "")
+    n = _active_children(pid)
+    cap = fanout_cap(depth)
+    if n >= cap:
+        return f"Error: worker '{pid}' already has {n} active sub-workers (cap {cap} on this machine); wait for one to finish."
     return None
 
 def _lineage_parent() -> Optional[Dict[str, Any]]:

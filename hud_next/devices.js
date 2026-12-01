@@ -172,7 +172,7 @@ const CSS = `
 .dv-tag.read{background:var(--hair);color:var(--muted)}
 .dv-dim{color:var(--muted)}
 .dv-rel{display:inline-block;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;padding:2px 8px;border-radius:999px;background:var(--hair);color:var(--ink);margin-left:6px;vertical-align:1px}
-.dv-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--muted);margin-right:6px;vertical-align:0}
+.dv-dot{display:inline-block;width:var(--dot);height:var(--dot);border-radius:50%;background:var(--muted);margin-right:6px;vertical-align:0}
 .dv-dot.on{background:#22A06B}
 .dv-link{color:var(--sky-ink);text-decoration:none;font-size:12px;font-weight:600}
 .dv-link:hover{text-decoration:underline}

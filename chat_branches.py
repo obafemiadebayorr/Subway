@@ -83,6 +83,43 @@ def auto_enabled() -> bool:
         return False
 
 
+def _emit_land_manifest(
+    entity_id: Any,
+    branch: Any,
+    target_branch: Any,
+    action: Any,
+    files: Any = None,
+    conflicts: Any = None,
+    commit_sha: Any = None,
+    thread_id: Any = "main",
+) -> None:
+    try:
+        from manifest.envelope import make_envelope
+        from manifest.store import append_event
+
+        block = {
+            "type": "land",
+            "entity_id": str(entity_id),
+            "branch": str(branch),
+            "target_branch": str(target_branch),
+            "action": str(action),
+            "files": list(files or []),
+            "conflicts": list(conflicts or []),
+            "commit_sha": commit_sha,
+        }
+        ev = make_envelope(
+            thread=str(thread_id or "main"),
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block=block,
+            actor={"kind": "station", "id": str(entity_id or "subway"), "verified": True},
+        )
+        append_event(str(thread_id or "main"), ev, base_dir=getattr(_s, "SUBWAY_DIR", None))
+    except Exception:
+        pass
+
+
 def start(station: str, repo_hint: str) -> str:
     if not station or station.startswith("host-"):
         return "Error: Subway can't identify this chat, so it can't give it a branch."
@@ -124,10 +161,30 @@ def land(station: str) -> str:
     if not _git(repo, "rev-list", f"{base}..{branch}", check=False):
         _close(data, station, mine)
         return f"Nothing to land on {branch}; the chat branch is closed."
+    target_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False).strip() or "HEAD"
+    diff_files = [f for f in _git(repo, "diff", "--name-only", f"{base}..{branch}", check=False).splitlines() if f.strip()]
     from workers.spawn import _merge_worker_branch
     ok, msg = _merge_worker_branch(repo, branch, base, "chat branch", station)
     if not ok:
+        conflicts = [f for f in _git(repo, "diff", "--name-only", "--diff-filter=U", check=False).splitlines() if f.strip()]
+        _emit_land_manifest(
+            entity_id=station,
+            branch=branch,
+            target_branch=target_branch,
+            action="conflict",
+            files=diff_files,
+            conflicts=conflicts,
+        )
         return msg + " The chat branch stays open: fix it there and call land_chat() again, or resolve it from the Landing view."
+    commit_sha = _git(repo, "rev-parse", "HEAD", check=False).strip() or None
+    _emit_land_manifest(
+        entity_id=station,
+        branch=branch,
+        target_branch=target_branch,
+        action="merge",
+        files=diff_files,
+        commit_sha=commit_sha,
+    )
     _close(data, station, mine)
     return msg + " Chat branch closed."
 
@@ -139,6 +196,13 @@ def drop(station: str) -> str:
         return "This chat has no open chat branch."
     if _git(mine["worktree"], "status", "--porcelain", check=False):
         return f"Error: {mine['worktree']} has uncommitted changes. Commit or remove them, then drop again."
+    target_branch = _git(mine["repo"], "rev-parse", "--abbrev-ref", "HEAD", check=False).strip() or "HEAD"
+    _emit_land_manifest(
+        entity_id=station,
+        branch=mine.get("branch", ""),
+        target_branch=target_branch,
+        action="discard",
+    )
     _git(mine["repo"], "worktree", "remove", mine["worktree"], check=False)
     data["branches"].pop(station, None)
     _save(data)

@@ -33,7 +33,12 @@ _orig_self_id = _self_id
 
 # Worker session ids change slowly; a 5s TTL avoids re-reading every worker file per call.
 _WORKER_IDS_TTL = 5.0
-_WORKER_IDS_CACHE: Optional[Tuple[float, Set[str]]] = None
+_WORKER_IDS_CACHE: Optional[Tuple[float, Set[str], Tuple[int, ...]]] = None
+
+
+def _worker_dirs_key() -> Tuple[int, ...]:
+    import server, workers
+    return tuple(os.stat(d).st_mtime_ns if os.path.isdir(d) else 0 for d in (server.WORKERS_DIR, workers._archive_dir()))
 _WORKER_IDS_LOCK = threading.Lock()
 
 
@@ -42,11 +47,12 @@ def _worker_chat_session_ids() -> Set[str]:
     now = time.monotonic()
     with _WORKER_IDS_LOCK:
         cached = _WORKER_IDS_CACHE
-    if cached is not None and now - cached[0] < _WORKER_IDS_TTL:
+    key = _worker_dirs_key()  # atomic worker writes bump the dir mtime, so the cache can live longer
+    if cached is not None and now - cached[0] < 6 * _WORKER_IDS_TTL and cached[2] == key:
         return set(cached[1])
     ids = _worker_chat_session_ids_uncached()
     with _WORKER_IDS_LOCK:
-        _WORKER_IDS_CACHE = (time.monotonic(), set(ids))
+        _WORKER_IDS_CACHE = (time.monotonic(), set(ids), key)
     return ids
 
 

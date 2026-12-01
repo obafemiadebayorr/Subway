@@ -68,7 +68,18 @@ def _copilot_session_store() -> Dict[str, Dict[str, Any]]:
         return {}
 
 
+_CWI_CACHE: list = [None, {}]  # [key, index]; key = worker dir mtimes plus a 30 s bucket
+
+
 def _copilot_worker_index() -> Dict[str, Dict[str, Any]]:
+    """Cached: worker writes are atomic renames, which bump the directory mtime."""
+    key = tuple(os.stat(d).st_mtime_ns if os.path.isdir(d) else 0 for d in (_s.WORKERS_DIR, _s._archive_dir())) + (int(time.time() // 30),)
+    if _CWI_CACHE[0] != key:
+        _CWI_CACHE[1], _CWI_CACHE[0] = _copilot_worker_index_scan(), key
+    return dict(_CWI_CACHE[1])
+
+
+def _copilot_worker_index_scan() -> Dict[str, Dict[str, Any]]:
     """Map Copilot session ids back to Subway worker records without updating worker state."""
     result: Dict[str, Dict[str, Any]] = {}
     paths = glob.glob(os.path.join(_s.WORKERS_DIR, "worker_*.json"))

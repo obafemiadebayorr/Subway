@@ -2,6 +2,7 @@
 provider's native session (transplant/engine.py), with a primer launch as fallback. Only an explicit
 swap calls this; a plain chat send never does."""
 from __future__ import annotations
+import inspect
 import os
 import subprocess
 from typing import Any, Dict, List, Optional
@@ -118,7 +119,7 @@ def full_turns(rec: dict, c: Optional[dict]) -> List[dict]:
         else:
             turns.extend(engine.sent_turns(seg))
     turns.sort(key=lambda t: float(t.get("ts") or 0))
-    return _dedupe_turns(turns)
+    return _filter_cut_turns(_dedupe_turns(turns), rec)
 
 
 def _count_exchanges(turns: List[dict]) -> int:
@@ -150,6 +151,25 @@ def _dedupe_turns(turns: List[dict]) -> List[dict]:
         seen.add(key)
         out.append(t)
     return out
+
+
+def _filter_cut_turns(turns: List[dict], rec: Optional[dict]) -> List[dict]:
+    cut = (rec or {}).get("cut")
+    if not isinstance(cut, dict):
+        return turns
+    hidden = set(cut.get("hidden") or [])
+    if hidden:
+        try:
+            from cli_tools.chats import turn_id
+            turns = [t for t in turns if turn_id(t.get("role", ""), t.get("ts"), t.get("text") or t.get("content") or "") not in hidden]
+        except Exception:
+            pass
+    tid = cut.get("tid")
+    if tid:
+        trimmed = fork_cut(turns, cut.get("at"), tid)
+        if trimmed:
+            turns = trimmed
+    return turns
 
 
 def tail_turns(rec: dict, c: Optional[dict], k: int, full: bool = False) -> List[dict]:
@@ -205,7 +225,7 @@ def tail_turns(rec: dict, c: Optional[dict], k: int, full: bool = False) -> List
             collected = seg_turns + collected
 
     collected.sort(key=lambda t: float(t.get("ts") or 0))
-    return _trim_to_user_boundary(_dedupe_turns(collected), k)
+    return _filter_cut_turns(_trim_to_user_boundary(_dedupe_turns(collected), k), rec)
 
 
 def _estimate_tokens(turns: List[dict]) -> int:
@@ -261,6 +281,47 @@ def build_handoff_stats(
     }
 
 
+def _emit_handoff_entry(
+    thread_id: str,
+    from_provider: str,
+    from_model: str,
+    to_provider: str,
+    to_model: str,
+    method: str,
+    segment_id: str,
+    stats: Optional[Dict[str, Any]] = None,
+) -> None:
+    try:
+        from manifest.envelope import make_envelope
+        from manifest.store import append_event
+
+        thread = str(thread_id or segment_id or "default")
+        provider = str(to_provider or from_provider or "subway")
+        m_model = str(to_model or "")
+        block = {
+            "type": "handoff",
+            "from_provider": str(from_provider or ""),
+            "from_model": str(from_model or ""),
+            "to_provider": str(to_provider or ""),
+            "to_model": str(to_model or ""),
+            "method": method,
+            "segment_id": str(segment_id or ""),
+            "stats": dict(stats) if isinstance(stats, dict) else {},
+        }
+        ev = make_envelope(
+            thread=thread,
+            provider=provider,
+            model=m_model,
+            origin="subway",
+            role="subway",
+            block=block,
+        )
+        base_dir = os.environ.get("SUBWAY_DIR") or None
+        append_event(thread, ev, base_dir=base_dir)
+    except Exception:
+        pass
+
+
 def _result(ok: bool, provider: str, chat_id: str, method: str, detail: str = "", note: str = "", **more) -> Dict[str, Any]:
     out = {"ok": ok, "delivered": ok, "via": "handoff", "provider": provider, "chat_id": chat_id,
            "handoff_chat_id": chat_id, "method": method, "detail": detail, "note": note}
@@ -281,6 +342,42 @@ def _readback_settings():
     return max(5, min(20, turns)), full
 
 
+def _try_model_only_swap(c: Optional[dict], cid: str, rec: Optional[dict], resolved_source: str, clean_target: str, text: str, model: str, effort: str, project_dir: str) -> Optional[Dict[str, Any]]:
+    if not (model or "").strip() and not (effort or "").strip():
+        return None
+    if (resolved_source or "").strip().lower() != (clean_target or "").strip().lower():
+        return None
+    fn = globals().get(f"switch_{clean_target.lower()}_session_model")
+    if not callable(fn):
+        return None
+    from transplant import engine
+    cur = engine.current_segment(rec) if rec else None
+    session_id = str((cur or {}).get("session_id") or (c or {}).get("session_id") or cid or "").strip()
+    if not session_id:
+        return None
+    kwargs = {"session_id": session_id, "model": model, "cwd": project_dir, "effort": effort}
+    try:
+        sig = inspect.signature(fn)
+        if "text" in sig.parameters:
+            kwargs["text"] = text
+    except Exception:
+        pass
+    res = fn(**kwargs)
+    if isinstance(res, dict) and res.get("ok"):
+        thread_id = (c or {}).get("thread_root") or (c or {}).get("thread") or cid
+        _emit_handoff_entry(
+            thread_id=thread_id,
+            from_provider=resolved_source,
+            from_model="",
+            to_provider=clean_target,
+            to_model=model,
+            method="native_model",
+            segment_id=session_id,
+        )
+        return _result(True, clean_target, session_id, "model_only", res.get("detail", ""), model=model, same_session=True)
+    return None
+
+
 def swap_chat(c: Optional[dict], cid: str, resolved_source: str, clean_target: str, text: str, model: str = "", effort: str = "", project_dir: str = "") -> Dict[str, Any]:
     """Move conversation cid (current provider resolved_source) to clean_target and send text there.
 
@@ -293,11 +390,20 @@ def swap_chat(c: Optional[dict], cid: str, resolved_source: str, clean_target: s
     root, rec = engine.conversation_for(cid)
     if rec is None:
         root, rec = engine.start_conversation(cid, resolved_source, project_dir)
+    # The tab sent from may be an earlier segment (the root pi chat after a move to Codex): the
+    # conversation's current provider is where it is now, for the handoff header and the swap.
+    live = engine.current_segment(rec)
+    if live and live.get("provider"):
+        resolved_source = str(live["provider"]).lower()
     project_dir = project_dir or rec.get("project_dir") or ""
     if project_dir and not os.path.isdir(project_dir):
         alt = str((c or {}).get("_project_path") or (c or {}).get("cwd") or "")
         if alt and os.path.isdir(alt):
             project_dir = alt
+
+    fast = _try_model_only_swap(c, cid, rec, resolved_source, clean_target, text, model, effort, project_dir)
+    if fast is not None:
+        return fast
     hdr = git_header(project_dir)
     target = engine.segment_for(rec, clean_target)
     if target is not None and engine.segment_full(target, model):
@@ -306,7 +412,7 @@ def swap_chat(c: Optional[dict], cid: str, resolved_source: str, clean_target: s
     cur = engine.current_segment(rec)
     if target and cur and target.get("session_id") == cur.get("session_id") and target.get("provider") == cur.get("provider"):
         # Already there (e.g. a second send from the old tab): plain message, no repeated delta.
-        res = _send_to_segment(c, cid, root, target, text, resolved_source, clean_target, model, effort, project_dir, 0)
+        res = _send_to_segment(c, cid, root, target, text, resolved_source, clean_target, model, effort, project_dir, 0, stay=True)
         if res is not None:
             return res
         rec, target = engine.conversation_for(root)[1] or rec, None
@@ -332,9 +438,20 @@ def swap_chat(c: Optional[dict], cid: str, resolved_source: str, clean_target: s
         rec = engine.conversation_for(root)[1] or rec  # stale session dropped: start a new one below
 
     turns, full = _readback_settings()
-    selected_turns = tail_turns(rec, c, turns, full=full)
+    from transplant import ir
+    mconv = {}
+    try:
+        mconv = ir.from_manifest(root, k=turns, full=full, target_provider=clean_target, target_model=model) or {}
+    except Exception:
+        mconv = {}
+    if mconv.get("turns"):
+        selected_turns = mconv["turns"]
+        git_val = mconv.get("git") or {}
+    else:
+        selected_turns = tail_turns(rec, c, turns, full=full)
+        git_val = {}
     conv = {"id": root, "source": resolved_source, "project_dir": project_dir,
-            "title": str((c or {}).get("title") or ""), "turns": selected_turns, "git": {}}
+            "title": str((c or {}).get("title") or ""), "turns": selected_turns, "git": git_val}
     preface = f"[SUBWAY: this conversation moved here from {resolved_source}. Read the repo for current state.]"
     if hdr:
         preface += "\n" + hdr
@@ -344,6 +461,17 @@ def swap_chat(c: Optional[dict], cid: str, resolved_source: str, clean_target: s
     if res.get("method") == engine.TRANSPLANT:
         if res.get("ok"):
             _set_principal(c, cid, res["chat_id"], f"Cross-provider transplant from {resolved_source} to {clean_target}")
+            thread_id = (c or {}).get("thread_root") or (c or {}).get("thread") or root or cid
+            _emit_handoff_entry(
+                thread_id=thread_id,
+                from_provider=resolved_source,
+                from_model="",
+                to_provider=clean_target,
+                to_model=model,
+                method="transplant",
+                segment_id=res["chat_id"],
+                stats=handoff_stats,
+            )
         return _result(bool(res.get("ok")), clean_target, res["chat_id"], "transplant", res.get("detail", ""),
                        note=res.get("note", ""), exchanges=res.get("exchanges"), handoff_stats=handoff_stats)
 
@@ -357,6 +485,17 @@ def swap_chat(c: Optional[dict], cid: str, resolved_source: str, clean_target: s
     engine.add_segment(root, clean_target, target_cid, target_cid, engine.PRIMER, reason=res.get("reason", ""))
     engine.note_sent(root, target_cid, text, (info or {}).get("log") or "", (info or {}).get("offset") or 0)
     _set_principal(c, cid, target_cid, f"Cross-provider takeover from {resolved_source} to {clean_target}")
+    thread_id = (c or {}).get("thread_root") or (c or {}).get("thread") or root or cid
+    _emit_handoff_entry(
+        thread_id=thread_id,
+        from_provider=resolved_source,
+        from_model="",
+        to_provider=clean_target,
+        to_model=model,
+        method="primer",
+        segment_id=target_cid,
+        stats=handoff_stats,
+    )
     return _result(True, clean_target, target_cid, "primer", f"handed off to {clean_target}",
                    note=res.get("note", ""), handoff_stats=handoff_stats)
 
@@ -395,15 +534,27 @@ def preview_swap(chat_id: str, to_provider: str = "") -> Dict[str, Any]:
     }
 
 
-def _send_to_segment(c, cid, root, target, msg, resolved_source, clean_target, model, effort, project_dir, n_delta):
-    """Deliver into an existing segment. None when its session is gone (segment dropped)."""
+def _send_to_segment(c, cid, root, target, msg, resolved_source, clean_target, model, effort, project_dir, n_delta, stay=False):
+    """Deliver into an existing segment. None when its session is gone (segment dropped).
+
+    stay: the conversation is already on this segment, so this is a plain send: no principal
+    change and no handoff entry (a Devin chat sent to Devin is not a handoff)."""
     import time
     import provider_lines as fl
     from transplant import engine
     started = time.time()
     if target.get("method") == engine.TRANSPLANT:
+        # The provider may have deleted the transplanted session (its store file is gone, or
+        # its CLI says "not found"): drop the segment so the caller transplants afresh.
+        store_path = str(target.get("path") or "")
+        if store_path and not os.path.exists(store_path):
+            engine.drop_segment(root, target["session_id"])
+            return None
         res = engine.continue_segment(root, target, msg, cwd=project_dir, model=model, effort=effort, finder=fl._find_headless_bin)
         ok, detail, method = bool(res.get("ok")), res.get("detail", ""), "switch_back"
+        if not ok and "not found" in str(detail).lower():
+            engine.drop_segment(root, target["session_id"])
+            return None
     elif clean_target in fl.HEADLESS_CONTINUE and not fl.is_online({"source": clean_target, "chat_id": target["session_id"]}):
         # No open window: a live push would only queue. Resume the session headless so it replies now.
         h_ok, h_detail, _info = fl._continue_headless(clean_target, target["session_id"], msg, project_dir, model=model, effort=effort)
@@ -419,9 +570,24 @@ def _send_to_segment(c, cid, root, target, msg, resolved_source, clean_target, m
             engine.drop_segment(root, target["session_id"])
             return None
         ok, detail, method = bool(res.get("delivered") or res.get("ok")), res.get("detail", ""), res.get("method", "switch_back")
+    if ok and stay:
+        engine.activate(root, target["session_id"], at=started)
+        return _result(ok, clean_target, target["session_id"], method, detail)
     if ok:
         engine.activate(root, target["session_id"], at=started)
         _set_principal(c, cid, target["session_id"], f"Cross-provider switch-back from {resolved_source} to {clean_target}")
+        thread_id = (c or {}).get("thread_root") or (c or {}).get("thread") or root or cid
+        handoff_stats = {"n_delta": n_delta}
+        _emit_handoff_entry(
+            thread_id=thread_id,
+            from_provider=resolved_source,
+            from_model="",
+            to_provider=clean_target,
+            to_model=model,
+            method="away_delta" if n_delta else "native_model",
+            segment_id=target.get("session_id", ""),
+            stats=handoff_stats,
+        )
     return _result(ok, clean_target, target["session_id"], method, detail,
                    note=f"back on its {clean_target} session, {n_delta} new turns" if n_delta else "")
 
@@ -467,9 +633,52 @@ def fork_chat(c, cid, resolved_source, target, text, cut_ts, tid="", model="", e
     if rec is None:  # read-only view of the plain chat; nothing is persisted unless the fork launches
         rec = {"segments": [{"session_id": cid, "provider": resolved_source, "method": "native"}]}
     project_dir = project_dir or (rec or {}).get("project_dir") or str((c or {}).get("_project_path") or (c or {}).get("cwd") or "")
-    turns = fork_cut(full_turns(rec, c), cut_ts, tid)
+    all_turns = full_turns(rec, c)
+    turns = fork_cut(all_turns, cut_ts, tid)
     if not turns:
         return _result(False, target, cid, "fork", "nothing to fork before that turn")
+
+    NATIVE = ("claude", "pi", "opencode")
+    if target.lower() == resolved_source.lower() and target.lower() in NATIVE and len(turns) == len(all_turns):
+        _r2, conv0 = engine.conversation_for(cid)
+        if conv0 is None or len((conv0 or {}).get("segments") or []) == 1:
+            ok, ncid, info = fl._launch_handoff_session(target, target_model=model, project_dir=project_dir, seed_prompt=text, effort=effort, fork_from=cid)
+            if ok:
+                fid = engine.fork_conversation(cid, tid, target)
+                engine.add_segment(fid, target, ncid, ncid, "native")
+                engine.note_sent(fid, ncid, text, (info or {}).get("log") or "", (info or {}).get("offset") or 0)
+                return _result(True, target, ncid, "native", f"{target} native fork", fork_id=fid)
+
+    # Claude forks natively at any turn: --resume <sid> --fork-session --resume-session-at <uuid>.
+    if target.lower() == resolved_source.lower() == "claude" and len(turns) < len(all_turns) and (c or {}).get("path"):
+        _r2, conv0 = engine.conversation_for(cid)
+        if conv0 is None or len((conv0 or {}).get("segments") or []) == 1:
+            import forks
+            last = turns[-1]
+            at = forks.claude_fork_point(str(c["path"]), cut_ts, str(last.get("role") or "assistant"), str(last.get("text") or ""))
+            if at:
+                ok, ncid, info = fl._launch_handoff_session(target, target_model=model, project_dir=project_dir, seed_prompt=text,
+                                                            effort=effort, fork_from=cid, fork_at=at)
+                if ok:
+                    fid = engine.fork_conversation(cid, tid, target)
+                    engine.add_segment(fid, target, ncid, ncid, "native")
+                    engine.note_sent(fid, ncid, text, (info or {}).get("log") or "", (info or {}).get("offset") or 0)
+                    return _result(True, target, ncid, "native", f"{target} native fork at that turn", fork_id=fid)
+
+    # Every other provider: copy its own stored session up to that turn under a new id, then resume it.
+    if target.lower() == resolved_source.lower():
+        _r3, conv1 = engine.conversation_for(cid)
+        if conv1 is None or len((conv1 or {}).get("segments") or []) == 1:
+            import forks_store
+            last = turns[-1]
+            new_id = forks_store.fork_at(target, cid, cut_ts, str(last.get("role") or "assistant"), str(last.get("text") or ""), c)
+            if new_id:
+                ok, detail, info = fl._continue_headless(target.lower(), new_id, text, project_dir=project_dir, model=model, effort=effort)
+                if ok:
+                    fid = engine.fork_conversation(cid, tid, target)
+                    engine.add_segment(fid, target, new_id, new_id, "native")
+                    engine.note_sent(fid, new_id, text, (info or {}).get("log") or "", (info or {}).get("offset") or 0)
+                    return _result(True, target, new_id, "native", f"{target} native fork at that turn", fork_id=fid)
 
     hdr = git_header(project_dir)
     preface = (f"[SUBWAY: this chat is a FORK of a {resolved_source} conversation, branched at an earlier turn. "
@@ -502,6 +711,59 @@ def fork_chat(c, cid, resolved_source, target, text, cut_ts, tid="", model="", e
                    note=res.get("note", ""), fork_id=fid)
 
 
+def revert_native(c, cid, source, text, model="", effort="", project_dir=""):
+    """Send into a reverted chat natively: the provider's own session cut at the revert turn. None when it can't."""
+    import provider_lines as fl
+    from transplant import engine
+    cut = engine.cut_for(cid)
+    if not cut or cut.get("sent"):
+        return None
+    root, rec = engine.conversation_for(cid)
+    if not rec or len(rec.get("segments") or []) > 1:
+        return None
+    try:
+        from cli_tools import chats as _chats
+        rows = (_chats.chat_turns(cid, turns=100, apply_cut=False) or {}).get("turns") or []
+    except Exception:
+        return None
+    tids = [r.get("tid") for r in rows]
+    if cut.get("tid") not in tids:
+        return None
+    i = tids.index(cut["tid"])
+    row = rows[i]
+    role, rtext = str(row.get("role") or "assistant"), str(row.get("text") or "")
+    try:
+        ts = float(row.get("ts") or cut.get("ts") or 0)
+    except (TypeError, ValueError):
+        ts = 0.0
+    if not ts:
+        return None
+    project_dir = project_dir or str((c or {}).get("_project_path") or (c or {}).get("cwd") or "")
+    src = str(source or "").lower()
+    ok, new_id, info = False, "", {}
+    try:
+        if src == "claude":
+            if not (c or {}).get("path"):
+                return None
+            import forks
+            at = forks.claude_fork_point(str(c["path"]), ts, role, rtext)
+            if at:
+                ok, new_id, info = fl._launch_handoff_session("claude", target_model=model, project_dir=project_dir, seed_prompt=text, effort=effort, fork_from=cid, fork_at=at)
+        else:
+            import forks_store
+            new_id = forks_store.fork_at(src, cid, ts, role, rtext, c)
+            if new_id:
+                ok, _d, info = fl._continue_headless(src, new_id, text, project_dir=project_dir, model=model, effort=effort)
+    except Exception:
+        return None
+    if not ok or not new_id:
+        return None
+    engine.add_segment(root, src, new_id, new_id, "revert")
+    engine.note_sent(root, new_id, text, (info or {}).get("log") or "", (info or {}).get("offset") or 0)
+    engine.mark_cut_sent(cid, tids[i + 1:])
+    return {"delivered": True, "ok": True, "method": "revert", "source": src, "chat_id": new_id, "detail": f"{src} continued natively from the reverted turn"}
+
+
 def continue_engine_session(root: str, seg: dict, text: str, model: str = "", effort: str = "") -> Dict[str, Any]:
     """A plain send into a session the engine made (it may have no chat reader)."""
     import provider_lines as fl
@@ -509,8 +771,183 @@ def continue_engine_session(root: str, seg: dict, text: str, model: str = "", ef
     _r, rec = engine.conversation_for(seg["session_id"])
     cwd = seg.get("cwd") or (rec or {}).get("project_dir") or ""
     res = engine.continue_segment(root, seg, text, cwd=cwd, model=model, effort=effort, finder=fl._find_headless_bin)
+    if res.get("ok"):
+        engine.activate(root, seg["session_id"])
+        _set_principal(None, root, seg["session_id"], f"Continued engine session on {seg.get('provider', '')}")
     return _result(bool(res.get("ok")), seg.get("provider", ""), seg["session_id"], "headless", res.get("detail", ""),
                    source=seg.get("provider", ""), pid=res.get("pid"))
+
+
+def switch_pi_session_model(session_id: str, model: str, session_path: str = "", cwd: str = "",
+                            effort: str = "", rpc_send=None, runner=None, text: str = "") -> Dict[str, Any]:
+    """Same-session pi model switch (manifest 4.1): set_model over RPC when available,
+    else `pi --session <id> --model <model>`."""
+    import local_models
+    model = (model or "").strip()
+    effort = (effort or "").strip()
+    text = (text or "").strip()
+    if not model and not effort:
+        return _result(False, "pi", session_id, "same_session", "model or effort is required")
+    if model:
+        try:
+            ids = local_models._discovered_model_ids("pi", block=False)
+        except Exception:
+            ids = []
+        if ids:
+            ok, _eff, detail = local_models._validate_model_for_provider("pi", model)
+            if not ok:
+                return _result(False, "pi", session_id, "same_session", detail or f"model is required: {model}")
+    if callable(rpc_send):
+        if model:
+            if "/" in model:
+                p, m = model.split("/", 1)
+                payload = {"type": "set_model", "provider": p, "modelId": m}
+            else:
+                payload = {"type": "set_model", "model": model}
+            rpc_send(payload)
+        if effort:
+            rpc_send({"type": "set_thinking_level", "level": effort})
+        detail_model = model or "current model"
+        return _result(True, "pi", session_id, "rpc_set_model", f"switched to {detail_model}", model=model)
+    cmd = list(local_models._pi_cmd()) + ["--session", session_path or session_id]
+    if model:
+        cmd += ["--model", model]
+    if effort:
+        cmd += ["--thinking", effort]
+    if text:
+        cmd += ["-p", text]
+    if callable(runner):
+        proc = runner(cmd, env=local_models.pi_env(), cwd=cwd or None)
+    else:
+        proc = subprocess.run(cmd, env=local_models.pi_env(), cwd=cwd or None, capture_output=True, text=True, timeout=60)
+    ok = bool(getattr(proc, "returncode", 0) == 0)
+    if ok:
+        detail = (getattr(proc, "stdout", "") or "").strip() or f"switched to {model or effort}"
+    else:
+        detail = (getattr(proc, "stderr", "") or "").strip() or f"pi model switch failed (exit {getattr(proc, 'returncode', '?')})"
+    return _result(ok, "pi", session_id, "cli_model_switch", detail, model=model)
+
+
+def switch_claude_session_model(session_id: str, model: str, cwd: str = "", effort: str = "",
+                                text: str = "", binary: str = "", runner=None) -> Dict[str, Any]:
+    """Same-session Claude model switch (manifest 4.2): `claude -p --resume <id> --model <model>`."""
+    import shutil
+    import local_models
+    session_id = (session_id or "").strip()
+    model = (model or "").strip()
+    if not session_id:
+        return _result(False, "claude", session_id, "same_session", "session_id is required")
+    if not model:
+        return _result(False, "claude", session_id, "same_session", "model is required")
+    try:
+        ids = local_models._discovered_model_ids("claude", block=False)
+    except Exception:
+        ids = []
+    if ids:
+        ok, _eff, detail = local_models._validate_model_for_provider("claude", model)
+        if not ok:
+            return _result(False, "claude", session_id, "same_session", detail or f"model is required: {model}")
+    cl_bin = binary or shutil.which("claude") or "claude"
+    cmd = [cl_bin, "-p", "--resume", session_id, "--model", model]
+    if effort:
+        cmd += ["--effort", effort]
+    if text:
+        cmd += [text]
+    if text and not callable(runner):  # 4.2: detached resume (streams to the transcript) instead of a 60 s blocking run
+        import provider_lines as fl
+        h_ok, h_detail, _info = fl._continue_headless("claude", session_id, text, cwd, model=model, effort=effort)
+        return _result(bool(h_ok), "claude", session_id, "headless_model_switch", h_detail, model=model)
+    proc = runner(cmd, cwd=cwd or None) if callable(runner) else subprocess.run(cmd, cwd=cwd or None, capture_output=True, text=True, timeout=60)
+    ok = bool(getattr(proc, "returncode", 0) == 0)
+    if ok:
+        detail = (getattr(proc, "stdout", "") or "").strip() or f"switched to {model}"
+    else:
+        detail = (getattr(proc, "stderr", "") or "").strip() or f"claude model switch failed (exit {getattr(proc, 'returncode', '?')})"
+    return _result(ok, "claude", session_id, "cli_model_switch", detail, model=model)
+
+
+def switch_opencode_session_model(session_id: str, model: str = "", cwd: str = "", effort: str = "",
+                                   text: str = "", binary: str = "", runner=None) -> Dict[str, Any]:
+    """Same-session OpenCode model/effort switch via `opencode run --session ...`."""
+    import shutil
+    session_id = (session_id or "").strip()
+    model = (model or "").strip()
+    effort = (effort or "").strip()
+    text = (text or "").strip()
+    if not session_id:
+        return _result(False, "opencode", session_id, "same_session", "session_id is required")
+    oc_bin = binary or shutil.which("opencode") or "opencode"
+    cmd = [oc_bin, "run", "--session", session_id]
+    if model:
+        cmd += ["--model", model]
+    if effort:
+        cmd += ["--thinking", effort]
+    if text:
+        cmd += [text]
+    if callable(runner):
+        proc = runner(cmd, cwd=cwd or None)
+    else:
+        proc = subprocess.run(cmd, cwd=cwd or None, capture_output=True, text=True, timeout=60)
+    ok = bool(getattr(proc, "returncode", 0) == 0)
+    detail = ((getattr(proc, "stdout", "") or "").strip() or (getattr(proc, "stderr", "") or "").strip()
+              or (f"switched to {model or effort}" if ok else f"opencode model switch failed (exit {getattr(proc, 'returncode', '?')})"))
+    return _result(ok, "opencode", session_id, "cli_model_switch", detail, model=model)
+
+
+def switch_antigravity_session_model(session_id: str, model: str = "", cwd: str = "", effort: str = "",
+                                     text: str = "", binary: str = "", runner=None) -> Dict[str, Any]:
+    """Same-session Antigravity model/effort switch."""
+    import shutil
+    session_id = (session_id or "").strip()
+    model = (model or "").strip()
+    effort = (effort or "").strip()
+    text = (text or "").strip()
+    if not session_id:
+        return _result(False, "antigravity", session_id, "same_session", "session_id is required")
+    ag_bin = binary or shutil.which("antigravity") or "antigravity"
+    cmd = [ag_bin, "-p", "--resume", session_id]
+    if model:
+        cmd += ["--model", model]
+    if effort:
+        cmd += ["--effort", effort]
+    if text:
+        cmd += [text]
+    if callable(runner):
+        proc = runner(cmd, cwd=cwd or None)
+    else:
+        proc = subprocess.run(cmd, cwd=cwd or None, capture_output=True, text=True, timeout=60)
+    ok = bool(getattr(proc, "returncode", 0) == 0)
+    detail = ((getattr(proc, "stdout", "") or "").strip() or (getattr(proc, "stderr", "") or "").strip()
+              or (f"switched to {model or effort}" if ok else f"antigravity model switch failed (exit {getattr(proc, 'returncode', '?')})"))
+    return _result(ok, "antigravity", session_id, "cli_model_switch", detail, model=model)
+
+
+def switch_copilot_session_model(session_id: str, model: str = "", cwd: str = "", effort: str = "",
+                                 text: str = "", binary: str = "", runner=None) -> Dict[str, Any]:
+    """Same-session Copilot model/effort switch."""
+    import shutil
+    session_id = (session_id or "").strip()
+    model = (model or "").strip()
+    effort = (effort or "").strip()
+    text = (text or "").strip()
+    if not session_id:
+        return _result(False, "copilot", session_id, "same_session", "session_id is required")
+    cp_bin = binary or shutil.which("copilot") or "copilot"
+    cmd = [cp_bin, "--resume", session_id]
+    if model:
+        cmd += ["--model", model]
+    if effort:
+        cmd += ["--reasoning-effort", effort]
+    if text:
+        cmd += ["-p", text, "--output-format", "json"]
+    if callable(runner):
+        proc = runner(cmd, cwd=cwd or None)
+    else:
+        proc = subprocess.run(cmd, cwd=cwd or None, capture_output=True, text=True, timeout=60)
+    ok = bool(getattr(proc, "returncode", 0) == 0)
+    detail = ((getattr(proc, "stdout", "") or "").strip() or (getattr(proc, "stderr", "") or "").strip()
+              or (f"switched to {model or effort}" if ok else f"copilot model switch failed (exit {getattr(proc, 'returncode', '?')})"))
+    return _result(ok, "copilot", session_id, "cli_model_switch", detail, model=model)
 
 
 def swap(chat_id: str, to_provider: str, text: str = "", model: str = "", effort: str = "") -> Dict[str, Any]:

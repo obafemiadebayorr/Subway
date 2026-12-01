@@ -220,17 +220,21 @@ def _find_template(store_dir, tmpdir):
 
 
 def _ids(con):
-    traj_id, cascade_id = con.execute("SELECT trajectory_id, cascade_id FROM trajectory_meta").fetchone()
-    blob = con.execute("SELECT data FROM trajectory_metadata_blob").fetchone()[0]
+    tm_row = con.execute("SELECT trajectory_id, cascade_id FROM trajectory_meta").fetchone()
+    if not tm_row:
+        raise RuntimeError("trajectory_meta is empty")
+    traj_id, cascade_id = tm_row[0], tm_row[1]
+    blob_row = con.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
+    blob = blob_row[0] if blob_row and blob_row[0] else b""
     executor = con.execute("SELECT data FROM executor_metadata ORDER BY idx LIMIT 1").fetchone()
-    workspace = get(blob, (1, 1))
+    workspace = get(blob, (1, 1)) if blob else None
     ids = {
         "trajectory": traj_id,
         "cascade": cascade_id,
-        "blob_id": (get(blob, (3,)) or b"").decode() or None,
-        "executor": (get(executor[0], (9,)) or b"").decode() if executor else None,
+        "blob_id": ((get(blob, (3,)) or b"").decode() or None) if blob else None,
+        "executor": (get(executor[0], (9,)) or b"").decode() if executor and executor[0] else None,
         "workspace_uri": workspace.decode() if workspace else None,
-        "branch": ((get(blob, (1, 4)) or b"").decode() or None),
+        "branch": (((get(blob, (1, 4)) or b"").decode() or None) if blob else None),
     }
     return ids
 
@@ -238,6 +242,16 @@ def _ids(con):
 def _reply_text(turn):
     from transplant import writer
     return writer.render_assistant_text(turn)
+
+
+def _add_results(out, cols, row, tool, pairs, ts, n):
+    from transplant.adapters import antigravity_tools as tools
+    for cid, action in pairs:
+        payload, meta = tools.result_step(tool, cid, action, ts)
+        res = dict(row, idx=n, step_type=tool["result"]["step_type"], step_payload=payload, metadata=meta)
+        out.execute("INSERT INTO steps (%s) VALUES (%s)" % (", ".join(cols), ", ".join("?" * len(cols))), [res[c] for c in cols])
+        n += 1
+    return n
 
 
 def write_session(adapter, conv, *, cwd, model="", extra=None):
@@ -271,24 +285,50 @@ def write_session(adapter, conv, *, cwd, model="", extra=None):
         if branch and old["branch"] and branch != old["branch"]:
             mapping[old["branch"]] = branch
 
+        os.makedirs(store_dir, exist_ok=True)
         tmp = dest + ".tmp"
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        for suffix in ("", "-wal", "-shm"):
+            if os.path.exists(tmp + suffix):
+                os.remove(tmp + suffix)
         out = sqlite3.connect(tmp)
         out.execute("PRAGMA secure_delete = ON")
         try:
+            uv = con.execute("PRAGMA user_version").fetchone()[0]
             for (sql,) in con.execute(
                 "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' "
                 "ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END"
             ):
                 out.execute(sql)
-            row = con.execute("SELECT trajectory_id, cascade_id, trajectory_type, source FROM trajectory_meta").fetchone()
-            out.execute("INSERT INTO trajectory_meta VALUES (?, ?, ?, ?)",
-                        (mapping[old["trajectory"]], session_id, row[2], row[3]))
-            for rid, data in con.execute("SELECT id, data FROM trajectory_metadata_blob"):
-                out.execute("INSERT INTO trajectory_metadata_blob VALUES (?, ?)", (rid, swap_strings(data, mapping)))
-            for idx, data in con.execute("SELECT idx, data FROM executor_metadata"):
-                out.execute("INSERT INTO executor_metadata VALUES (?, ?)", (idx, swap_strings(data, mapping)))
+            out.execute("PRAGMA user_version = %d" % int(uv))
+
+            tm_cols = [r[1] for r in con.execute("PRAGMA table_info(trajectory_meta)")]
+            tm_row = con.execute("SELECT %s FROM trajectory_meta" % ", ".join(tm_cols)).fetchone()
+            if tm_row:
+                tm = dict(zip(tm_cols, tm_row))
+                if "trajectory_id" in tm:
+                    tm["trajectory_id"] = mapping[old["trajectory"]]
+                if "cascade_id" in tm:
+                    tm["cascade_id"] = session_id
+                out.execute(
+                    "INSERT INTO trajectory_meta (%s) VALUES (%s)" % (", ".join(tm_cols), ", ".join("?" * len(tm_cols))),
+                    [tm[c] for c in tm_cols],
+                )
+
+            for table in ("trajectory_metadata_blob", "executor_metadata"):
+                cols = [r[1] for r in con.execute("PRAGMA table_info(%s)" % table)]
+                if not cols:
+                    continue
+                rows = con.execute("SELECT %s FROM %s" % (", ".join(cols), table)).fetchall()
+                for row in rows:
+                    d = dict(zip(cols, row))
+                    for c in cols:
+                        v = d[c]
+                        if isinstance(v, (bytes, bytearray)):
+                            d[c] = swap_strings(bytes(v), mapping)
+                    out.execute(
+                        "INSERT INTO %s (%s) VALUES (%s)" % (table, ", ".join(cols), ", ".join("?" * len(cols))),
+                        [d[c] for c in cols],
+                    )
 
             user_tpl = swap_strings(user_tpl, mapping)
             reply_tpl = swap_strings(reply_tpl, mapping)
@@ -301,7 +341,10 @@ def write_session(adapter, conv, *, cwd, model="", extra=None):
             now = time.time()
             prev = 0.0
             gen = 0
-            for idx, turn in enumerate(turns):
+            n = 0
+            tool = (adapter.data.get("write") or {}).get("tool")
+            for turn in turns:
+                idx = n
                 ts = float(turn.get("ts") or 0) or now
                 ts = max(ts, prev + 0.001)
                 prev = ts
@@ -313,10 +356,13 @@ def write_session(adapter, conv, *, cwd, model="", extra=None):
                     step_type = USER_STEP
                 else:
                     payload = reply_tpl
-                    text = _reply_text(turn).encode("utf-8")
+                    acts = turn.get("actions") if tool else None
+                    text = ((turn.get("text") or "") if acts else _reply_text(turn)).encode("utf-8")
                     payload = set_field(payload, P_REPLY_TEXT, text)
                     payload = set_field(payload, P_REPLY_TEXT2, text)
                     payload = drop_field(payload, P_REPLY_THINKING)
+                    from transplant.adapters import antigravity_tools as tools
+                    payload, pairs = tools.with_calls(payload, tool, acts)
                     payload = drop_field(payload, P_REPLY_SIGNATURE)
                     payload = set_field(payload, P_REPLY_BOT, ("bot-%s" % uuid.uuid4()).encode())
                     step_type = REPLY_STEP
@@ -339,16 +385,27 @@ def write_session(adapter, conv, *, cwd, model="", extra=None):
                     "INSERT INTO steps (%s) VALUES (%s)" % (", ".join(cols), ", ".join("?" * len(cols))),
                     [row[c] for c in cols],
                 )
+                n += 1
+                if step_type == REPLY_STEP:
+                    n = _add_results(out, cols, row, tool, pairs, ts, n)
             out.commit()
             out.execute("VACUUM")  # no template bytes left in page slack
+            out.execute("PRAGMA journal_mode = WAL")
+            out.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         finally:
             out.close()
             con.close()
         os.replace(tmp, dest)
+        for suffix in ("-wal", "-shm"):
+            p = tmp + suffix
+            if os.path.exists(p):
+                os.remove(p)
     except BaseException:
-        if os.path.exists(dest + ".tmp"):
-            os.remove(dest + ".tmp")
+        for suffix in ("", "-wal", "-shm"):
+            p = dest + ".tmp" + suffix
+            if os.path.exists(p):
+                os.remove(p)
         raise
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
-    return {"session_id": session_id, "path": dest, "records": len(turns), "template": os.path.basename(template_path)}
+    return {"session_id": session_id, "path": dest, "records": n, "template": os.path.basename(template_path)}

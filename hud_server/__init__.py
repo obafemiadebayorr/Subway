@@ -42,7 +42,7 @@ from .notifications import (_log_notification_failure, _run_notification_command
 from .clients import (_config_has_subway, _subway_sessions, _app_installed, detect_clients)
 from .views import (_window, _state_of, _other_sessions, _other_sessions_for_hud, _source_record_age, _other_sessions_uncached, _claude_view, _agy_view, _copilot_view, _kimi_view, _opencode_view, _local_view, _pi_view, discover_connected_providers)
 from .data import (_compile_hud_data, mark_hud_cache_stale, _bg_refresh_hud, get_hud_data, t_hud_status)
-from .lifecycle import (_hud_port, hud_token, _hud_url, _hud_probe, _autostart_hud, _editors, _host_editor, _cli_path, _has_extension, _find_editor_cli, _open_hud, t_start_hud, _stop_hud_on_port, t_restart_hud, start_hud_server, _maybe_open_hud_on_use, t_run_server, _notification_log_lock, _hud_cache_lock, _hud_cache, _hud_token_cache, EDITOR_HINT, MAX_BODY_BYTES, _hud_server_instance, _sampler_running, _hud_opened_on_use, _hud_open_lock, _hud_open_thread)
+from .lifecycle import (_hud_port, hud_token, _hud_url, _hud_probe, _autostart_hud, _editors, _host_editor, _cli_path, _has_extension, _find_editor_cli, _open_hud, t_start_hud, _stop_hud_on_port, t_restart_hud, start_hud_server, _start_manifest_sources, _maybe_open_hud_on_use, t_run_server, _notification_log_lock, _hud_cache_lock, _hud_cache, _hud_token_cache, EDITOR_HINT, MAX_BODY_BYTES, _hud_server_instance, _sampler_running, _hud_opened_on_use, _hud_open_lock, _hud_open_thread)
 from .handlers import (SubwayHUDHandler, SubwayHUDServer)
 
 __all__ = [
@@ -88,6 +88,7 @@ __all__ = [
     '_stop_hud_on_port',
     't_restart_hud',
     'start_hud_server',
+    '_start_manifest_sources',
     '_maybe_open_hud_on_use',
     't_run_server',
     '_notification_log_lock',

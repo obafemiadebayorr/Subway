@@ -1,4 +1,4 @@
-"""Unit-chained workers: one manifest (.subway-units.json), one short fresh worker per unit.
+"""Unit-chained workers: one manifest per chain (.subway-units/<chain_id>.json), one short fresh worker per unit.
 
 Each unit runs in an isolated worktree and lands by merge before the next unit starts, so a
 half-finished unit never leaves the main tree broken. A unit is done only when its worker
@@ -15,6 +15,7 @@ import subprocess
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 MANIFEST_NAME = ".subway-units.json"
+MANIFEST_DIR = ".subway-units"
 VERIFY_TIMEOUT = 600
 MAX_UNITS = 12
 SUMMARY_CHARS = 600  # about 150 tokens
@@ -56,16 +57,37 @@ def _lock():
         yield
 
 
-def manifest_path(cwd: str) -> str:
+def manifest_path(cwd: str, chain_id: str = "") -> str:
+    if chain_id:
+        return os.path.join(cwd, MANIFEST_DIR, f"{chain_id}.json")
     return os.path.join(cwd, MANIFEST_NAME)
 
 
-def load_manifest(cwd: str) -> Optional[Dict[str, Any]]:
+def load_manifest(cwd: str, chain_id: str = "") -> Optional[Dict[str, Any]]:
+    path = manifest_path(cwd, chain_id)
     try:
-        with open(manifest_path(cwd), "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
-        return None
+        data = None
+    if data is None and not chain_id:
+        # Single-chain compat: if legacy is absent, fall back to per-chain manifests.
+        d = os.path.join(cwd, MANIFEST_DIR)
+        try:
+            files = [os.path.join(d, n) for n in os.listdir(d) if n.endswith(".json")]
+        except OSError:
+            files = []
+        if files:
+            # Prefer the most recently modified manifest for single-chain callers.
+            files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+            for path in files:
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except (OSError, ValueError):
+                    data = None
+                if isinstance(data, dict):
+                    break
     if not isinstance(data, dict) or not isinstance(data.get("units"), list) or not data["units"]:
         return None
     for entry in data["units"]:
@@ -74,8 +96,13 @@ def load_manifest(cwd: str) -> Optional[Dict[str, Any]]:
     return data
 
 
-def save_manifest(cwd: str, manifest: Dict[str, Any]) -> None:
-    path = manifest_path(cwd)
+def save_manifest(cwd: str, manifest: Dict[str, Any], chain_id: str = "") -> None:
+    if not chain_id:
+        chain_id = str(manifest.get("chain_id") or "")
+    path = manifest_path(cwd, chain_id)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     try:
         import store
         store._write_json_atomic(path, manifest)
@@ -137,19 +164,25 @@ def summary(manifest: Dict[str, Any]) -> str:
 def unit_meta(clean: List[Dict[str, Any]], index: int, cwd: str) -> Dict[str, Any]:
     return {"index": index, "cwd": cwd, "title": clean[index]["title"], "verify": clean[index]["verify"],
             "brief": clean[index]["prompt"],
-            "total": len(clean), "after": clean[index].get("after", "success")}
+            "total": len(clean), "after": clean[index].get("after", "success"),
+            "chain_id": units_hash(clean)[:12]}
 
 
 def unit_prompt(cwd: str, index: int, clean: Optional[List[Dict[str, Any]]] = None,
-                pinned_verify: Optional[str] = None, pinned_brief: Optional[str] = None) -> str:
+                pinned_verify: Optional[str] = None, pinned_brief: Optional[str] = None,
+                chain_id: str = "") -> str:
     """Manifest summary + this unit's brief. Built when the unit starts so the statuses are current.
 
     F6: verify/brief pinned at spin time (unit_meta/chain_steps) override the manifest file when
     provided — the manifest sits uncommitted in the tree and a tampered `verifies[i]` used to be
     executed with shell=True in the main checkout on the resume path."""
-    manifest = load_manifest(cwd)
+    if not chain_id and clean:
+        chain_id = units_hash(clean)[:12]
+    manifest = load_manifest(cwd, chain_id)
+    if not manifest and chain_id:
+        manifest = load_manifest(cwd)  # legacy fallback
     if not manifest or index >= len(manifest["units"]):
-        raise ValueError(f"no unit {index + 1} in {manifest_path(cwd)}")
+        raise ValueError(f"no unit {index + 1} in {manifest_path(cwd, chain_id)}")
     entry = manifest["units"][index]
     brief = (clean[index]["prompt"] if clean else
              (pinned_brief if pinned_brief is not None else (manifest.get("briefs") or [""] * (index + 1))[index]))
@@ -162,7 +195,7 @@ def unit_prompt(cwd: str, index: int, clean: Optional[List[Dict[str, Any]]] = No
     if verify:
         lines += ["", f"Verify (must exit 0): {verify}"]
     lines += ["", "When done: run the verify command if there is one, then `git add <the files you changed>` "
-              "(never git add -A; do not commit .subway-units.json) and `git commit -m \"<unit title>\"`. "
+              "(never git add -A; do not commit .subway-units/ or .subway-units.json) and `git commit -m \"<unit title>\"`. "
               "Stop right after committing."]
     return "\n".join(lines)
 
@@ -189,8 +222,13 @@ def plan(units: Any, cwd: str, max_tool_calls: int = 0) -> Tuple[Optional[Dict[s
     if err:
         return None, err
     digest = units_hash(clean)
+    chain_id = digest[:12]
     with _lock():
-        manifest = load_manifest(cwd)
+        manifest = load_manifest(cwd, chain_id)
+        if not manifest:
+            legacy = load_manifest(cwd)  # read-only fallback so old chains still resume
+            if legacy and legacy.get("hash") == digest and len(legacy["units"]) == len(clean):
+                manifest = legacy
         if not manifest or manifest.get("hash") != digest or len(manifest["units"]) != len(clean):
             base = head_sha(cwd)
             if not base:
@@ -204,14 +242,15 @@ def plan(units: Any, cwd: str, max_tool_calls: int = 0) -> Tuple[Optional[Dict[s
                     e["status"], e["sha"] = TODO, ""
                 elif e["status"] == FAILED:
                     e["status"] = TODO
+        manifest["chain_id"] = chain_id
         manifest["briefs"] = [u["prompt"] for u in clean]
         manifest["verifies"] = [u["verify"] for u in clean]
-        save_manifest(cwd, manifest)
+        save_manifest(cwd, manifest, chain_id)
     start = next((i for i, e in enumerate(manifest["units"]) if e["status"] != DONE), None)
     if start is None:
         return {"done_all": True, "start": len(clean), "summary": summary(manifest)}, ""
     return {"done_all": False, "start": start, "role": f"Unit {start + 1}: {clean[start]['title']}"[:60],
-            "prompt": unit_prompt(cwd, start, clean), "code": list(clean[start]["code"]),
+            "prompt": unit_prompt(cwd, start, clean, chain_id=chain_id), "code": list(clean[start]["code"]),
             "steps": chain_steps(clean, start, cwd), "unit": unit_meta(clean, start, cwd)}, ""
 
 
@@ -225,9 +264,11 @@ def call_pool_remaining(manifest: Optional[Dict[str, Any]]) -> int:
     return max(4, pool - int(manifest.get("calls_used") or 0))
 
 
-def _mark(cwd: str, index: int, status: str, sha: str = "", note: str = "") -> None:
+def _mark(cwd: str, index: int, status: str, sha: str = "", note: str = "", chain_id: str = "") -> None:
     with _lock():
-        manifest = load_manifest(cwd)
+        manifest = load_manifest(cwd, chain_id)
+        if not manifest and chain_id:
+            manifest = load_manifest(cwd)
         if not manifest or index >= len(manifest["units"]):
             return
         entry = manifest["units"][index]
@@ -236,7 +277,7 @@ def _mark(cwd: str, index: int, status: str, sha: str = "", note: str = "") -> N
             entry["note"] = note[:300]
         else:
             entry.pop("note", None)
-        save_manifest(cwd, manifest)
+        save_manifest(cwd, manifest, chain_id if chain_id else "")
 
 
 def on_unit_done(worker_id: str, meta: Dict[str, Any], status: str,
@@ -246,7 +287,10 @@ def on_unit_done(worker_id: str, meta: Dict[str, Any], status: str,
     cwd, index = str(unit.get("cwd") or ""), unit.get("index")
     if not cwd or not isinstance(index, int):
         return False
-    manifest = load_manifest(cwd)
+    chain_id = str(unit.get("chain_id") or "")
+    manifest = load_manifest(cwd, chain_id)
+    if not manifest and chain_id:
+        manifest = load_manifest(cwd)  # legacy fallback
     if not manifest or index >= len(manifest["units"]):
         return False
     try:
@@ -255,24 +299,26 @@ def on_unit_done(worker_id: str, meta: Dict[str, Any], status: str,
         used = 0
     if used:
         with _lock():
-            fresh = load_manifest(cwd)
+            fresh = load_manifest(cwd, chain_id)
+            if not fresh and chain_id:
+                fresh = load_manifest(cwd)
             if fresh:
                 fresh["calls_used"] = int(fresh.get("calls_used") or 0) + used
-                save_manifest(cwd, fresh)
+                save_manifest(cwd, fresh, chain_id)
                 manifest = fresh
     if status != "completed":
-        _mark(cwd, index, FAILED, note=f"worker {worker_id} ended {status}")
+        _mark(cwd, index, FAILED, note=f"worker {worker_id} ended {status}", chain_id=chain_id)
         return False
     if meta.get("isolate") and not meta.get("merged"):
         note = meta.get("land_note") or "clash or no changes"
-        _mark(cwd, index, FAILED, note=f"worker {worker_id} branch not merged: {note}")
+        _mark(cwd, index, FAILED, note=f"worker {worker_id} branch not merged: {note}", chain_id=chain_id)
         return False
     sha = head_sha(cwd)
     # Compare against the last unit that actually landed: with after="any" the one just before may have failed.
     prior = next((str(e.get("sha") or "") for e in reversed(manifest["units"][:index])
                   if e.get("status") == DONE and e.get("sha")), manifest["base"])
     if not sha or sha == prior:
-        _mark(cwd, index, FAILED, note=f"worker {worker_id} made no commit")
+        _mark(cwd, index, FAILED, note=f"worker {worker_id} made no commit", chain_id=chain_id)
         return False
     verify = str(unit.get("verify") or "").strip()
     if verify:
@@ -283,9 +329,9 @@ def on_unit_done(worker_id: str, meta: Dict[str, Any], status: str,
         except (OSError, subprocess.SubprocessError) as exc:
             code, tail = 1, str(exc)
         if code != 0:
-            _mark(cwd, index, FAILED, note=f"verify exited {code}: {tail}".strip())
+            _mark(cwd, index, FAILED, note=f"verify exited {code}: {tail}".strip(), chain_id=chain_id)
             return False
-    _mark(cwd, index, DONE, sha=sha)
+    _mark(cwd, index, DONE, sha=sha, chain_id=chain_id)
     return True
 
 

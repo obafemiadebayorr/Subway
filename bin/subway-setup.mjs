@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * `subway setup --headless`: one command (after `npm i -g`) to bring a headless
- * station online. Implements plan/headless-station.md §2, steps 1-5.
+ * station online. Implements plan/collab-remote.md (headless station).
  *
  * Everything except key/directory creation is a dry run unless --apply is passed.
  * OS service definitions and commands come from service_install.py, which never

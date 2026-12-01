@@ -4,6 +4,7 @@ import contextlib
 import datetime as _dt
 import json
 import os
+import time
 from typing import Any, Dict, List, Optional
 
 import server as _s
@@ -274,8 +275,54 @@ def _deliver_pending_worker_notes(worker_id: str) -> str:
     if w:
         w["note_delivered_at"] = _dt.datetime.now().astimezone().isoformat()
         _s._save_worker(w)
+    for n in notes:
+        ntext = str(n.get("text", ""))
+        if ntext.startswith("[STACKED INSTRUCTION]") or ntext.startswith("[URGENT INSTRUCTION]"):
+            _emit_stack_manifest(
+                worker_id=worker_id,
+                thread_id=str((w or {}).get("thread") or (w or {}).get("track") or worker_id),
+                mode="recall" if ntext.startswith("[URGENT INSTRUCTION]") else "stack",
+                text=ntext,
+                delivered=True,
+                delivered_at=time.time(),
+            )
     parts = [f"\n\n[SUBWAY NOTE from {n.get('from', 'operator')}]: {n.get('text', '')}" for n in notes]
     return "".join(parts)
+
+
+def _emit_stack_manifest(
+    worker_id: str,
+    thread_id: str,
+    mode: str,
+    text: str,
+    delivered: bool,
+    delivered_at: Optional[float] = None,
+    entity_id: str = "",
+) -> None:
+    try:
+        from manifest.envelope import make_envelope
+        from manifest.store import append_event
+        tid = str(thread_id or worker_id or "main")
+        eid = entity_id or f"stack_{worker_id}_{int(time.time() * 1000)}"
+        ev = make_envelope(
+            thread=tid,
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block={
+                "type": "stack",
+                "entity_id": eid,
+                "worker_id": str(worker_id),
+                "mode": "recall" if mode == "recall" else "stack",
+                "text": str(text),
+                "delivered": bool(delivered),
+                "delivered_at": delivered_at,
+            },
+            actor={"kind": "worker", "id": str(worker_id), "verified": True},
+        )
+        append_event(tid, ev)
+    except Exception:
+        pass
 
 
 def t_instruct_worker(worker_id: str, text: str, now: bool = False, attachments: Optional[List[str]] = None) -> str:
@@ -300,6 +347,14 @@ def t_instruct_worker(worker_id: str, text: str, now: bool = False, attachments:
     if caller and caller != "unknown":
         import thread_edges
         thread_edges.edge("briefed", caller, worker_id, {"now": bool(now)})
+    _emit_stack_manifest(
+        worker_id=worker_id,
+        thread_id=str(w.get("thread") or w.get("track") or worker_id),
+        mode="recall" if now else "stack",
+        text=text,
+        delivered=False,
+        delivered_at=None,
+    )
     if now:
         w["instruction"] = text
         w["recalled"] = True
@@ -320,7 +375,18 @@ def t_whoami() -> str:
     label = {"claude": "Claude Code", "antigravity": "Antigravity", "opencode": "OpenCode"}.get(d["source"], d["source"])
     tab = f" (tab: {d.get('tab_name')})" if d.get("tab_name") else ""
     scope = " Window-level id: pass your chat id as my_chat_id for check_notes." if d.get("synthetic") else ""
-    return f"Running under {label} line: {d['id']}{tab}.{scope}"
+    wid = _s.live_worker_id()
+    thread_txt = ""
+    if wid:
+        try:
+            import spawn_thread
+            tid = spawn_thread.thread_of(wid)
+            e = spawn_thread.registry().get(tid) or {}
+            if tid:
+                thread_txt = f" Thread: {tid} ({e.get('name','')}, kind={e.get('kind','child')}), run {wid}."
+        except Exception:
+            pass
+    return f"Running under {label} line: {d['id']}{tab}.{scope}{thread_txt}"
 
 
 def _ping_launcher(launcher: str, text: str, from_id: str = "") -> None:
@@ -345,6 +411,10 @@ def _ping_launcher(launcher: str, text: str, from_id: str = "") -> None:
                         "text": text,
                     }) + "\n")
 
+# Senders that are Subway itself, not a chat (schedules.py sends run results as "scheduler").
+SYSTEM_SENDERS = frozenset({"scheduler"})
+
+
 def t_reply_note(msg_id: str, text: str, from_chat: str = "") -> str:
     if _fastmail is None:
         return "Error: fastmail unavailable."
@@ -354,6 +424,14 @@ def t_reply_note(msg_id: str, text: str, from_chat: str = "") -> str:
     to = str(original.get("from") or "")
     if not to:
         return f"Error: original `{msg_id}` has no sender to reply to."
+    if to in SYSTEM_SENDERS:
+        # Mail from Subway itself (a schedule run) has no chat behind it to deliver to: the reply
+        # is an acknowledgement, so mark the original replied instead of failing to resolve a chat.
+        try:
+            _fastmail.set_state(msg_id, "replied")
+        except Exception:
+            pass
+        return f"Marked `{msg_id}` replied: it came from the {to}, which has no chat to deliver a reply to."
     result = t_send_note(to=to, text=text, from_chat=from_chat, mode="fast", reply_to=msg_id)
     if not str(result or "").startswith("Error"):
         # A5: only mark the original as replied when the send actually succeeded.

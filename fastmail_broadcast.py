@@ -191,6 +191,36 @@ def digest(broadcast_id: str, replies: List[Dict[str, Any]], skipped: int) -> st
     return "\n".join(lines)
 
 
+def _emit_room_manifest(entity_id, action, participants=None, collected=0, window_s=None,
+                        summary="", thread_id="main"):
+    """Best-effort room-entry event; never raises into callers."""
+    try:
+        import manifest.envelope as _envelope
+        import manifest.store as _store
+
+        tid = str(thread_id or "main")
+        block = {
+            "type": "room",
+            "entity_id": str(entity_id),
+            "action": str(action),
+            "participants": list(participants or []),
+            "collected": int(collected),
+            "window_s": window_s,
+            "summary": str(summary or "")[:500],
+        }
+        ev = _envelope.make_envelope(
+            thread=tid,
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block=block,
+            actor={"kind": "station", "id": tid, "verified": True},
+        )
+        _store.append_event(tid, ev, base_dir=getattr(_s, "SUBWAY_DIR", None))
+    except Exception:
+        pass
+
+
 def t_ask_room(text: str, project: str = "", wait_seconds: int = 0, mode: str = "",
                track: str = "main") -> str:
     if not str(text or "").strip():
@@ -203,9 +233,15 @@ def t_ask_room(text: str, project: str = "", wait_seconds: int = 0, mode: str = 
     skipped = max(0, len(tgts) - cap)
     result = send(text, tgts, mode=(mode or "normal"), project=project)
     broadcast_id = result["broadcast_id"]
+    part_ids = [str(t.get("id") or "") for t in result["targets"]]
     if int(wait_seconds or 0) <= 0:
         names = ", ".join(str(t.get("id") or "")[:8] for t in result["targets"])
+        _emit_room_manifest(broadcast_id, "ask_room", participants=part_ids, collected=0,
+                            window_s=0, summary=str(text or "")[:500], thread_id=track)
         return (f"Ask the room → broadcast {broadcast_id} to {len(result['targets'])} chats "
                 f"({names}); {skipped} skipped. Poll with fastmail_status(broadcast_id=\"{broadcast_id}\").")
     replies = collect(broadcast_id, float(wait_seconds))
+    _emit_room_manifest(broadcast_id, "ask_room", participants=part_ids,
+                        collected=len(replies), window_s=float(wait_seconds),
+                        summary=str(text or "")[:500], thread_id=track)
     return digest(broadcast_id, replies, skipped)

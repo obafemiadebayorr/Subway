@@ -216,6 +216,22 @@ def _select_pool(provider: Dict[str, Any], model: str) -> Optional[Dict[str, Any
     return pools[0]
 
 
+def _arm_resume_for_caller(provider: dict, window: dict) -> None:
+    """When the calling chat's own provider is nearly out, queue a note that wakes this chat at the reset.
+    Off with config auto_resume_at_reset=false. Never raises."""
+    try:
+        if not _s._load_json("config.json").get("auto_resume_at_reset", True):
+            return
+        me = _s.detect_self() or {}
+        src, pid = str(me.get("source") or "").lower(), str(provider.get("id") or "").lower()
+        if not me.get("id") or not src or not pid or not (src in pid or pid in src):
+            return
+        import schedules
+        schedules.arm_resume(me["id"], float(window["resets_at"]), str(provider.get("name") or ""))
+    except Exception:
+        pass
+
+
 def low_limit_notice() -> str:
     """Ping once when any agent reaches its threshold, then stay quiet until that limit window resets."""
     now = time.time()
@@ -232,6 +248,8 @@ def low_limit_notice() -> str:
                 if w.get("resets_at") and w["resets_at"] <= now:
                     continue
                 level = 10 if w["left_pct"] <= 10 else threshold  # A second ping at 10%.
+                if w["left_pct"] <= 10 and w.get("resets_at"):
+                    _arm_resume_for_caller(p, w)
                 reset = int(w.get("resets_at") or 0)
                 key = f"{p['id']}|{pool['name']}|{w['label']}|{reset}|{level}"
                 text = (f"{p['name']} ({pool['name']}): {w['left_pct']}% of its {w['label']} limit left, "
