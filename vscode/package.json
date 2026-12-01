@@ -1,9 +1,9 @@
 {
   "name": "subway",
   "displayName": "Subway",
-  "description": "Subway HUD integration for VS Code and Antigravity",
+  "description": "Connect your AI coding agents across editors: Subway's HUD, threads and workers inside your editor.",
   "version": "0.1.3",
-  "publisher": "subway",
+  "publisher": "singularity-robotics",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/obafemiadebayorr/Subway.git",
@@ -61,5 +61,6 @@
         }
       }
     }
-  }
+  },
+  "homepage": "https://github.com/obafemiadebayorr/Subway"
 }
