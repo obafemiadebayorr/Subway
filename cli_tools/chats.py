@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -224,6 +225,9 @@ def t_read_chat(chat_id: str, mode: str = "recent", turns: int = 6, start: Optio
         raise ValueError("since must be 'last' or 'bridge -N'")
 
     c = _s.resolve(chat_id, source, project)
+    with contextlib.suppress(Exception):
+        if c is not None:
+            import task_import; task_import.sync_chat(c)
     if threads.is_chat_excluded(c, base_dir=_s.SUBWAY_DIR):
         raise ValueError(f"Chat {chat_id} is excluded by app/project exclusion rules")
     c["mode"] = mode
@@ -297,6 +301,108 @@ def t_read_chat(chat_id: str, mode: str = "recent", turns: int = 6, start: Optio
     return text
 
 
+def _emit_split_manifest(thread_id, era_from, era_to, action, highlights=None, summary="") -> None:
+    """Best-effort manifest entry for a compaction-split transition; never raises."""
+    try:
+        from manifest.envelope import make_envelope
+        from manifest.store import append_event
+
+        tid = str(thread_id or "main")
+        block = {
+            "type": "split",
+            "era_from": int(era_from),
+            "era_to": int(era_to),
+            "action": str(action),
+            "highlights": list(highlights or []),
+            "summary": str(summary or "")[:500],
+        }
+        ev = make_envelope(
+            thread=tid,
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block=block,
+            actor={"kind": "station", "id": tid, "verified": True},
+        )
+        append_event(thread_id, ev, base_dir=getattr(_s, "SUBWAY_DIR", None))
+    except Exception:
+        pass
+
+
+def _split_manifest_era(thread_id) -> int:
+    """Current manifest era for a thread; 0 when state is missing or corrupt."""
+    try:
+        from manifest.state import load_state
+        return int(load_state(str(thread_id or "main"), base_dir=getattr(_s, "SUBWAY_DIR", None)).get("era", 0))
+    except Exception:
+        return 0
+
+
+def t_split_compaction(chat_id: str, action: str = "status", track: str = "main", ids=None) -> str:
+    """R17 split view & selection: 'status' shows saved plan, 'plan' proposes (never spawns), 'spin'/'park' act on chosen highlight ids."""
+    import json as _json
+    import time as _time
+    from usage import compaction as _c
+    action = (action or "status").strip().lower()
+    if action not in ("status", "plan", "spin", "park", "continue"):
+        return "Error: action must be 'status', 'plan', 'spin', 'park' or 'continue'."
+    plan_highlights = []
+    plan_thread_id = ""
+    try:
+        if action == "plan":
+            data = _c.plan_compaction_split(chat_id, track=track)
+            plan_highlights = [h for h in (data.get("highlights") or []) if isinstance(h, dict)] if isinstance(data, dict) else []
+            plan_thread_id = str(data.get("thread_id") or "") if isinstance(data, dict) else ""
+        elif action == "status":
+            data = _c._load_split_plan(chat_id) or {"status": "none"}
+        else:
+            if not isinstance(ids, (list, tuple)) or not ids or any(not isinstance(i, str) or not i.strip() for i in ids):
+                return "Error: ids must be a non-empty list of highlight ids."
+            plan = _c._load_split_plan(chat_id) or {}
+            plan_thread_id = str(plan.get("thread_id") or "")
+            plan_highlights = [h for h in (plan.get("highlights") or []) if isinstance(h, dict)]
+            known = {h.get("id") for h in plan_highlights}
+            unknown = [i for i in ids if i not in known]
+            if unknown:
+                return f"Error: unknown highlight id(s): {', '.join(unknown)}"
+            if action in ("spin", "continue"):
+                res = _c.execute_compaction_split(chat_id, choose=list(ids), track=track,
+                                                  continue_ids=list(ids) if action == "continue" else None)
+                # The result rides on the saved plan so a caller can redraw every topic's state.
+                data = {**(_c._load_split_plan(chat_id) or {}), **res}
+            else:
+                id_set = set(ids)
+                for h in plan_highlights:
+                    if h.get("id") in id_set:
+                        h["status"] = "parked"
+                        h["disposition"] = "user"
+                plan["compact_index_markdown"] = _c._render_compact_index(plan)
+                plan["updated_at"] = _time.time()
+                _c._save_split_plan(str(plan.get("thread_id") or chat_id), plan)
+                data = plan
+    except Exception as e:
+        return f"Error: {e}"
+
+    # Split manifest entries are best effort: they must never change the tool result.
+    try:
+        tid = str(plan_thread_id or (data.get("thread_id") if isinstance(data, dict) else None) or chat_id)
+        era = _split_manifest_era(tid)
+        emit_action = {"plan": "proposed", "spin": "spun", "park": "parked", "continue": "spun"}.get(action)
+        id_set = set(str(i) for i in ids) if isinstance(ids, (list, tuple)) else set()
+        highlights = ([h for h in plan_highlights if h.get("id") in id_set]
+                      if action in ("spin", "park", "continue") else plan_highlights)
+        summary = str((data.get("compact_index_markdown") or data.get("index") or "") if isinstance(data, dict) else "")
+        if emit_action:
+            _emit_split_manifest(thread_id=tid, era_from=era, era_to=era, action=emit_action,
+                                 highlights=highlights, summary=summary)
+        if action in ("spin", "continue") and isinstance(data, dict) and data.get("status") == "executed" and (data.get("spun") or data.get("continued")):
+            _emit_split_manifest(thread_id=tid, era_from=era, era_to=era + 1, action="compacted",
+                                 highlights=highlights, summary=summary)
+    except Exception:
+        pass
+    return _json.dumps(data, default=str, indent=1)
+
+
 def _chat_exchanges(chat_id: str, source: str) -> tuple:
     """Resolve a chat (honouring exclusions) and return (chat dict, exchanges)."""
     c = _s.resolve(chat_id, source, "")
@@ -340,11 +446,220 @@ def turn_id(role: str, ts: Any, text: str) -> str:
     return hashlib.sha1(f"{role}|{ts}|{(text or '')[:200]}".encode()).hexdigest()[:12]
 
 
+def _norm_ts_seconds(v: Any) -> float:
+    """Normalise a timestamp to seconds; ms values (>1e12) are scaled down."""
+    try:
+        t = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    if t != t or t in (float("inf"), float("-inf")):  # NaN / inf
+        return 0.0
+    if t > 1e12:
+        t /= 1000.0
+    return t
+
+
+def _norm_ws(s: Any) -> str:
+    return re.sub(r"\s+", " ", str(s or "")).strip()
+
+
+def resolve_turn(rows: List[Dict[str, Any]], at: Any) -> Optional[str]:
+    """Match a manifest `at` hint (role/ts/text[/seq]) to a chat row `tid`.
+
+    Same role; whitespace-normalised text where one side is a prefix of the other
+    (compare first 200 chars; Claude can join several assistant blocks into one row).
+    Among text matches pick the row whose ts is nearest `at.ts` (ts in seconds or ms;
+    values >1e12 are treated as ms). Fallback when no text matches: the last row of
+    that role with ts <= at.ts (+2s slack). Returns None when `at` is not a dict or
+    there are no rows.
+    """
+    if not isinstance(at, dict):
+        return None
+    cands = [r for r in (rows or []) if isinstance(r, dict) and r.get("tid")]
+    if not cands:
+        return None
+    role = "user" if str(at.get("role") or "").strip().lower() == "user" else "assistant"
+    same = [r for r in cands if str(r.get("role") or "").strip().lower() == role]
+    if not same:
+        return None
+    at_ts = _norm_ts_seconds(at.get("ts"))
+    at_text = _norm_ws(at.get("text"))[:200]
+
+    def _text_match(r: Dict[str, Any]) -> bool:
+        rt = _norm_ws(r.get("text"))[:200]
+        if not at_text or not rt:
+            return False
+        return rt.startswith(at_text) or at_text.startswith(rt)
+
+    matches = [r for r in same if _text_match(r)]
+    if matches:
+        best = min(enumerate(matches), key=lambda p: (abs(_norm_ts_seconds(p[1].get("ts")) - at_ts), p[0]))
+        return str(best[1].get("tid"))
+
+    threshold = at_ts + 2.0
+    eligible = [(i, r) for i, r in enumerate(same) if _norm_ts_seconds(r.get("ts")) <= threshold]
+    if eligible:
+        best = max(eligible, key=lambda p: (_norm_ts_seconds(p[1].get("ts")), p[0]))
+        return str(best[1].get("tid"))
+    return None
+
+
+def _thread_for_conversation(chat_id: str) -> Optional[str]:
+    """Return the thread_ registry key whose worker's conversation matches chat_id."""
+    cid = str(chat_id or "").strip()
+    if not cid or cid.startswith("thread_"):
+        return None
+    try:
+        import spawn_thread
+        reg = spawn_thread.registry() or {}
+    except Exception:
+        return None
+    if not isinstance(reg, dict):
+        return None
+    for tid, ent in reg.items():
+        if not isinstance(ent, dict):
+            continue
+        wid = str(ent.get("worker_id") or "")
+        rec = _s._load_worker(wid) if wid else None
+        if not isinstance(rec, dict):
+            continue
+        if not (rec.get("spawned_thread") or rec.get("thread_kind") or ent.get("kind")):
+            continue
+        if str(rec.get("conversation") or "").strip() == cid:
+            return str(tid)
+    return None
+
+
+def _spawned_thread_turns(chat_id: str, turns: int, max_chars: int, follow: bool = True) -> Optional[dict]:
+    """Render a spawned thread tab (thread_<6hex>) as a worker transcript."""
+    if not str(chat_id).startswith("thread_"):
+        return None
+    try:
+        import spawn_thread
+        reg = spawn_thread.registry()
+    except Exception:
+        return None
+    entry = reg.get(chat_id)
+    if not isinstance(entry, dict):
+        return None
+    worker_id = str(entry.get("worker_id") or "")
+    rec = _s._load_worker(worker_id) if worker_id else None
+    if not isinstance(rec, dict):
+        rec = {}
+    conversation = str(rec.get("conversation") or "").strip()
+    if conversation and follow:
+        return {"_redirect": conversation}
+
+    limit = max(1, int(turns))
+    limit_chars = max(0, int(max_chars))
+
+    def _ts(v: Any) -> Optional[float]:
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0:
+            return float(v)
+        if isinstance(v, str) and v:
+            try:
+                from transplant.ir import norm_ts
+                n = norm_ts(v)
+                if isinstance(n, (int, float)) and float(n) > 0:
+                    return float(n)
+            except Exception:
+                pass
+        return None
+
+    created = _ts(rec.get("created_at"))
+    completed = _ts(rec.get("completed_at"))
+    log_file = str(rec.get("log_file") or (os.path.join(_s.WORKERS_DIR, f"{worker_id}.log") if worker_id else ""))
+    mtime = None
+    if log_file and os.path.exists(log_file):
+        try:
+            mtime = float(os.path.getmtime(log_file))
+        except OSError:
+            mtime = None
+    now = float(__import__("time").time())
+    first_ts = created or mtime or completed or now
+    last_ts = completed or mtime or created or now
+    mid_ts = mtime or created or completed or now
+
+    out: List[Dict[str, Any]] = []
+    prompt = str(rec.get("prompt") or "").strip()
+    if prompt:
+        out.append({"role": "user", "text": prompt[:limit_chars], "ts": first_ts, "tid": turn_id("user", first_ts, prompt)})
+
+    # Condense worker log: skip [cap], collapse [tool]/[denied or failed] to 160 chars,
+    # group consecutive kept lines into assistant turns.
+    lines: List[str] = []
+    if log_file and os.path.exists(log_file):
+        try:
+            with open(log_file, "rb") as f:  # Tail only: the HUD refreshes this often, logs grow to MBs.
+                f.seek(max(0, os.path.getsize(log_file) - 262144))
+                lines = f.read().decode("utf-8", "replace").splitlines()
+        except OSError:
+            lines = []
+    group: List[str] = []
+    for raw in lines:
+        line = str(raw)
+        if line.startswith("[cap]"):
+            if group:
+                text = "\n".join(group).strip()
+                if text:
+                    out.append({"role": "assistant", "text": text[:limit_chars], "ts": mid_ts, "tid": turn_id("assistant", mid_ts, text)})
+                group = []
+            continue
+        if line.startswith("[tool]") or line.startswith("[denied or failed]"):
+            line = line[:160]
+        group.append(line)
+    if group:
+        text = "\n".join(group).strip()
+        if text:
+            out.append({"role": "assistant", "text": text[:limit_chars], "ts": mid_ts, "tid": turn_id("assistant", mid_ts, text)})
+
+    report = str(rec.get("report") or "").strip()
+    if report:
+        out.append({"role": "assistant", "text": report[:limit_chars], "ts": last_ts, "tid": turn_id("assistant", last_ts, report)})
+
+    out = out[-limit:]
+    # Never emit 0 timestamps.
+    for r in out:
+        ts = r.get("ts")
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool) or float(ts) <= 0:
+            r["ts"] = now
+
+    title = str(entry.get("name") or rec.get("role") or rec.get("label") or chat_id)
+    status = str(rec.get("status") or entry.get("status") or "")
+    return {
+        "id": chat_id,
+        "source": str(entry.get("provider") or rec.get("provider") or "thread"),
+        "title": title,
+        "turns": out,
+        "total": len(out),
+        "more": False,
+        "_thread_status": status,
+    }
+
+
 def chat_turns(chat_id: str, source: str = "all", turns: int = 20, max_chars: int = 4000, _pre: Optional[tuple] = None, apply_cut: bool = True) -> dict:
     """Recent user/assistant turns for the HUD: user text plus the assistant's final text only.
     Huge Claude transcripts are read from the tail; `more` says older turns exist beyond what was read."""
     limit = max(1, int(turns))
+    st = _spawned_thread_turns(chat_id, limit, max_chars)
+    if isinstance(st, dict):
+        if "_redirect" in st:
+            r = chat_turns(str(st["_redirect"]), source=source, turns=turns, max_chars=max_chars, _pre=None, apply_cut=apply_cut)
+            if r.get("turns"):
+                return r
+            st = _spawned_thread_turns(chat_id, limit, max_chars, follow=False) or {}
+        if st:
+            st.pop("_thread_status", None)
+            return st
     c, ex, partial = _pre if _pre is not None else _chat_exchanges_tail(chat_id, source, limit)
+    if not ex and _pre is None:
+        tk = _thread_for_conversation(c.get("id", chat_id)) or _thread_for_conversation(chat_id)
+        if tk:
+            st = _spawned_thread_turns(tk, limit, max_chars, follow=False)
+            if isinstance(st, dict) and st:
+                st.pop("_thread_status", None)
+                st["id"] = c.get("id", chat_id)
+                return st
     limit_chars = max(0, int(max_chars))
     out: List[Dict[str, Any]] = []
     for e in ex[-limit:]:
@@ -361,8 +676,12 @@ def chat_turns(chat_id: str, source: str = "all", turns: int = 20, max_chars: in
         else:
             ts = None
         user_text = str(e.get("user") or "").strip()
-        if user_text:
-            out.append({"role": "user", "text": user_text[:limit_chars], "ts": ts, "tid": turn_id("user", ts, user_text)})
+        user_images = [str(p).strip() for p in (e.get("images") or []) if isinstance(p, str) and str(p).strip()]
+        if user_text or user_images:
+            row: Dict[str, Any] = {"role": "user", "text": user_text[:limit_chars], "ts": ts, "tid": turn_id("user", ts, user_text)}
+            if user_images:
+                row["images"] = user_images
+            out.append(row)
         asst = e.get("assistant") or []
         # Each break marks a reply that ended before a hook/Subway event started the next one.
         for b in sorted(set(e.get("breaks") or [])):
@@ -424,7 +743,41 @@ def _tool_line(t: Any) -> str:
 
 def chat_live(chat_id: str, source: str = "all", turns: int = 8, max_chars: int = 6000) -> dict:
     """chat_turns plus the in-progress tail: what the agent is doing right now."""
-    pre = _chat_exchanges_tail(chat_id, source, max(1, int(turns)))
+    limit = max(1, int(turns))
+    st = _spawned_thread_turns(chat_id, limit, max_chars)
+    if isinstance(st, dict):
+        if "_redirect" in st:
+            r = chat_live(str(st["_redirect"]), source=source, turns=turns, max_chars=max_chars)
+            if r.get("turns"):
+                return r
+            st = _spawned_thread_turns(chat_id, limit, max_chars, follow=False) or {}
+        if st:
+            status = str(st.pop("_thread_status", "") or "")
+            st["live"] = {
+                "working": status in ("running", "starting", "pending", "approved"),
+                "activity": [],
+                "text": "",
+                "user": "",
+            }
+            st["path"] = ""
+            return st
+    pre = _chat_exchanges_tail(chat_id, source, limit)
+    if not pre[1]:
+        c_res = pre[0] if isinstance(pre[0], dict) else {}
+        tk = _thread_for_conversation(c_res.get("id", chat_id)) or _thread_for_conversation(chat_id)
+        if tk:
+            st = _spawned_thread_turns(tk, limit, max_chars, follow=False)
+            if isinstance(st, dict) and st:
+                status = str(st.pop("_thread_status", "") or "")
+                st["id"] = c_res.get("id", chat_id)
+                st["live"] = {
+                    "working": status in ("running", "starting", "pending", "approved"),
+                    "activity": [],
+                    "text": "",
+                    "user": "",
+                }
+                st["path"] = str(c_res.get("path") or "")
+                return st
     out = chat_turns(chat_id, source, turns=turns, max_chars=max_chars, _pre=pre)
     c, ex = pre[0], pre[1]
     last = ex[-1] if ex else {}

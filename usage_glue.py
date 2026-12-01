@@ -23,6 +23,7 @@ QUOTA_ERROR_PATTERNS: Dict[str, List[str]] = {
         r"resource_exhausted",
         r"authentication\s+required",
         r"provider\s+authentication\s+required",
+        r"model\s+is\s+unavailable",
     ],
     "antigravity": [
         r"usage\s+limit\s+reached",
@@ -46,6 +47,7 @@ QUOTA_ERROR_PATTERNS: Dict[str, List[str]] = {
         r"resource_exhausted",
         r"quota",
         r"insufficient",
+        r"model\s+is\s+unavailable",
     ],
 }
 

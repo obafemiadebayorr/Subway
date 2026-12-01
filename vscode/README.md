@@ -1,37 +1,52 @@
-# Subway Editor Extension
+# The Subway
 
-This extension integrates the Subway HUD directly into VS Code, Cursor, Windsurf, and Google Antigravity IDE using VS Code's internal browser (`simpleBrowser`).
+The Subway editor extension brings the Subway HUD into VS Code, Cursor, Windsurf, and Antigravity IDE.
+
+## Features
+
+- **HUD in your editor**: Open Subway as an editor webview panel or use the Subway sidebar view.
+- **Maximized HUD tab**: The HUD tab can open maximized, with editor side panels hidden until you bring them back.
+- **Keep HUD state**: Keep the HUD where you left it when switching tabs or panels, or disable keep-alive on low-memory machines.
+- **Browser fallback**: Open the HUD in your system/browser view when you want it outside the editor webview.
+- **Terminal sharing controls**: Share a terminal with Subway, stop sharing it, or allow HUD-driven commands in that terminal.
+- **Reload and wake commands**: Reload the HUD webview and deliver text to the Antigravity agent panel from the command palette.
+
+## Commands
+
+- **Subway: Run / Restart Server** (`subway.runServer`) - Start or restart the local Subway HUD server.
+- **Subway: Open HUD** (`subway.openHud`) - Open the HUD in an editor webview panel. When `subway.hud.openMaximized` is enabled, Subway maximizes the HUD editor group and hides side panels.
+- **Subway: Open HUD in Browser** (`subway.openHudInBrowser`) - Open the HUD in the editor's built-in browser view.
+- **Subway: Share This Terminal** (`subway.shareTerminal`) - Opt the active terminal into Subway terminal capture.
+- **Subway: Stop Sharing This Terminal** (`subway.stopSharingTerminal`) - Stop sharing the active terminal.
+- **Subway: Allow Commands From HUD In This Terminal** (`subway.allowTerminalCommands`) - Allow HUD-requested commands in the active shared terminal.
+- **Subway: Probe Inline Completion** (`subway.probeInlineCompletion`) - Run the Subway inline completion probe.
+- **Subway: Deliver text to the Antigravity agent panel** (`subway.agyWake`) - Send text to the Antigravity agent panel.
+- **Reload HUD** (`subway.reloadHud`) - Reload open Subway HUD webviews.
+
+## Settings
+
+- **`subway.terminalSharing.enabled`** (boolean, default `false`) - Enable capturing commands from terminals you explicitly share with Subway.
+- **`subway.hud.openMaximized`** (boolean, default `true`) - Open the HUD tab maximized. Subway fills the editor group and hides side panels until you restore them.
+- **`subway.hud.keepAliveWhenHidden`** (boolean, default `true`) - Keep the HUD where you left it when you switch to another tab or panel. Turn off on low-memory machines; the HUD reloads when you return.
 
 ## Installation
 
-### Automatic (Recommended)
-The Subway installer sets up the extension automatically for detected editors:
+Install from the editor marketplace as **The Subway** (publisher: Singularity Robotics and Systems, extension ID `singularity-robotics.usesubway`), or install with the Subway CLI:
+
 ```bash
-python3 install.py
-```
-Or with auto-install:
-```bash
-python3 install.py --yes
+subway install
 ```
 
-### Manual Installation
-If you prefer to install it manually:
+To rebuild and install the latest local extension build into detected editors:
 
-1. Build the `.vsix` package (if not already packaged):
-   ```bash
-   npm run build:vsix
-   ```
-   Or inside `vscode/`:
-   ```bash
-   npx -y @vscode/vsce@3 package --allow-missing-repository --skip-license -o subway.vsix
-   ```
-
-2. Install the `.vsix` into your editor:
-   - **VS Code**: `code --install-extension vscode/subway.vsix`
-   - **Cursor**: `cursor --install-extension vscode/subway.vsix`
-   - **Windsurf**: `windsurf --install-extension vscode/subway.vsix`
-   - **Antigravity IDE**: `~/.antigravity-ide/antigravity-ide/bin/agy-ide --install-extension vscode/subway.vsix`
+```bash
+subway update-extension
+```
 
 ## Usage
-- Open the Command Palette (`Cmd+Shift+P` / `Ctrl+Shift+P`) and run **Subway: Open HUD**.
-- When the Subway HUD server starts or when using `--open-url`, the editor URI handler (`vscode://subway.subway-context/open?port=N` or `antigravity://subway.subway-context/open?port=N`) will automatically open the dashboard in your editor.
+
+1. Start or connect Subway.
+2. Run **Subway: Open HUD** from the Command Palette (`Cmd+Shift+P` / `Ctrl+Shift+P`).
+3. Use the HUD editor tab or the Subway sidebar view to work with chats, threads, workers, and settings.
+
+The extension also handles Subway editor URIs such as `vscode://singularity-robotics.usesubway/open?port=7890` (and equivalent `cursor://`, `windsurf://`, and `antigravity-ide://` URIs) to open the HUD.

@@ -34,6 +34,7 @@ const state = {
   threads: [],
   history: [],
   workers: [],
+  dags: [],
   error: "",
   loading: false,
   loadedAt: 0,
@@ -65,7 +66,7 @@ const CSS = `
 .zoom-pct{min-width:44px;text-align:center;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--muted)}
 .atlas-legend{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:11.5px;color:var(--muted);padding:0 4px}
 .legend-item{display:inline-flex;align-items:center;gap:5px}
-.dot{width:8px;height:8px;border-radius:99px;display:inline-block;background:var(--muted)}
+.dot{width:var(--dot);height:var(--dot);border-radius:99px;display:inline-block;background:var(--muted)}
 .dot.working{background:var(--accent,#2563eb)}
 .dot.waiting{background:var(--ochre,#d97706)}
 .dot.monitoring{background:#0ea5e9}
@@ -78,6 +79,7 @@ const CSS = `
 .edge-path{fill:none;stroke:var(--hair);stroke-width:1.75;transition:opacity .12s,stroke .12s,stroke-width .12s}
 .edge-path.forked{stroke-dasharray:6 4}
 .edge-path.handed_off{stroke-dasharray:2 4}
+.edge-path.dag{stroke-dasharray:4 4;stroke:var(--accent,#2563eb);opacity:.85}
 .edge-path.is-hi{stroke:var(--accent,#2563eb);stroke-width:2.5;opacity:1}
 .edge-path.is-dim{opacity:.18}
 .atlas-node{position:absolute;width:214px;padding:10px 12px;border-radius:12px;border:1px solid var(--hair);background:var(--surface);box-shadow:0 2px 8px rgba(0,0,0,.05);cursor:pointer;display:flex;flex-direction:column;gap:5px;transition:opacity .12s,border-color .12s,box-shadow .12s}
@@ -254,6 +256,15 @@ function buildGraph() {
     if (parentId) addEdge(parentId, wid, w.forked_from ? "forked" : w.handed_off_to ? "handed_off" : "spawned");
   }
 
+  for (const dag of state.dags || []) {
+    if (!dag || !Array.isArray(dag.edges)) continue;
+    for (const e of dag.edges) {
+      if (e && e.from && e.to) {
+        addEdge(e.from, e.to, "dag:" + (dag.topology || "dag"));
+      }
+    }
+  }
+
   const q = state.query.trim().toLowerCase();
   const matchesQuery = (n) => !q || [n.title, n.project, n.provider, n.id, n.station, n.principal].some((v) => String(v || "").toLowerCase().includes(q));
   const allNodes = [...nodes.values()];
@@ -371,10 +382,11 @@ async function loadData(force = false) {
   state.loading = true;
   try {
     const scope = state.scope || "subway";
-    const [tRes, hRes, sRes] = await Promise.allSettled([
+    const [tRes, hRes, sRes, dRes] = await Promise.allSettled([
       api(`/api/threads?scope=${encodeURIComponent(scope)}&limit=200`),
       api("/api/history?limit=100"),
       api("/api/status"),
+      api("/api/dags").catch(() => []),
     ]);
     if (tRes.status === "fulfilled" && tRes.value) {
       const d = tRes.value;
@@ -389,6 +401,11 @@ async function loadData(force = false) {
     }
     if (sRes.status === "fulfilled" && sRes.value) {
       state.workers = sRes.value.workers || [];
+    }
+    if (dRes && dRes.status === "fulfilled" && Array.isArray(dRes.value)) {
+      state.dags = dRes.value;
+    } else {
+      state.dags = [];
     }
   } finally {
     state.loading = false;
@@ -415,9 +432,26 @@ function fitToStage(stage, pos) {
   state.panY = Math.round(20 - minY * state.zoom);
 }
 
+const qpTasksCache = new Map();
+const qpTasksLoading = new Set();
+function loadQpTasks(id) {
+  if (!id || qpTasksCache.has(id) || qpTasksLoading.has(id)) return;
+  qpTasksLoading.add(id);
+  fetch("/api/tasks?thread=" + encodeURIComponent(id), { cache: "no-store" })
+    .then((r) => r.json())
+    .then((d) => { qpTasksCache.set(id, Array.isArray(d && d.tasks) ? d.tasks : []); })
+    .catch(() => { qpTasksCache.set(id, []); })
+    .finally(() => { qpTasksLoading.delete(id); paint(); });
+}
+
 function renderQuickPeek(node) {
   if (!node) return null;
   const pinned = node.pinned || state.pinnedLocal.has(node.id);
+  const tid = node.chatId || node.id;
+  loadQpTasks(tid);
+  const openTasks = (qpTasksCache.get(tid) || [])
+    .filter((t) => t && t.status !== "done" && t.status !== "dropped" && t.status !== "scrapped")
+    .slice(0, 5);
   return h("div", { class: "quick-peek", onpointerdown: (e) => e.stopPropagation() },
     h("div", { class: "qp-head" },
       h("div", null,
@@ -432,6 +466,7 @@ function renderQuickPeek(node) {
       h("div", { class: "qp-kv" }, h("div", { class: "qp-k" }, "Station"), h("div", { class: "qp-v" }, node.station || "local")),
       h("div", { class: "qp-kv" }, h("div", { class: "qp-k" }, "Principal"), h("div", { class: "qp-v" }, node.principal || "—"))
     ),
+    openTasks.length ? h("div", { class: "qp-tasks" }, openTasks.map((t) => h("div", { class: "qp-task" }, `${String(t.status || "").replace(/_/g, " ")} · ${t.title}`))) : null,
     h("div", { class: "qp-actions" },
       h("button", { class: "btn primary", type: "button", onclick: () => openInHome(node.chatId || node.id) }, "Open in Home"),
       h("button", { class: "btn", type: "button", onclick: () => togglePin(node) }, pinned ? "Unpin" : "Pin"),
@@ -462,7 +497,8 @@ function renderCanvas(graph) {
     const dx = Math.max(40, Math.abs(x2 - x1) * 0.5);
     const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
     const isHi = hiSet && hiSet.has(e.from) && hiSet.has(e.to);
-    const cls = ["edge-path", e.kind || "spawned", hiSet ? (isHi ? "is-hi" : "is-dim") : ""].filter(Boolean).join(" ");
+    const kindClass = e.kind && e.kind.startsWith("dag:") ? "dag" : (e.kind || "spawned");
+    const cls = ["edge-path", kindClass, hiSet ? (isHi ? "is-hi" : "is-dim") : ""].filter(Boolean).join(" ");
     p.setAttribute("class", cls);
     p.setAttribute("d", `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`);
     p.setAttribute("aria-label", EDGE_LABEL[e.kind] || e.kind);
@@ -593,7 +629,8 @@ function paint() {
 
   const legend = h("div", { class: "atlas-legend" },
     ...LIFECYCLES.map((l) => h("span", { class: "legend-item" }, h("span", { class: `dot ${l}` }), LIFECYCLE_LABEL[l])),
-    h("span", { class: "legend-item" }, "Edges: spawned · forked · handed_off")
+    h("span", { class: "legend-item" }, "Edges: spawned · forked · handed_off"),
+    h("span", { class: "legend-item" }, "Delegation graph")
   );
 
   const parts = [toolbar, legend];

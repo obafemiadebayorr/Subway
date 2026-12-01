@@ -1,8 +1,8 @@
 {
-  "name": "subway",
-  "displayName": "Subway",
+  "name": "usesubway",
+  "displayName": "The Subway",
   "description": "Connect your AI coding agents across editors: Subway's HUD, threads and workers inside your editor.",
-  "version": "0.1.3",
+  "version": "0.1.10",
   "publisher": "singularity-robotics",
   "repository": {
     "type": "git",
@@ -13,14 +13,55 @@
     "vscode": "^1.93.0"
   },
   "categories": [
+    "AI",
+    "Chat",
     "Other"
+  ],
+  "keywords": [
+    "ai",
+    "agents",
+    "claude",
+    "gemini",
+    "codex",
+    "cursor",
+    "copilot",
+    "devin",
+    "multi-agent",
+    "mcp",
+    "hud",
+    "antigravity",
+    "opencode"
+  ],
+  "extensionKind": [
+    "workspace",
+    "ui"
   ],
   "activationEvents": [
     "onStartupFinished",
-    "onUri"
+    "onUri",
+    "onView:subway.hudView",
+    "onCommand:subway.openHud"
   ],
   "main": "./extension.js",
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "subway",
+          "title": "Subway",
+          "icon": "media/subway.svg"
+        }
+      ]
+    },
+    "views": {
+      "subway": [
+        {
+          "type": "webview",
+          "id": "subway.hudView",
+          "name": "HUD"
+        }
+      ]
+    },
     "commands": [
       {
         "command": "subway.runServer",
@@ -29,6 +70,10 @@
       {
         "command": "subway.openHud",
         "title": "Subway: Open HUD"
+      },
+      {
+        "command": "subway.openHudInBrowser",
+        "title": "Subway: Open HUD in Browser"
       },
       {
         "command": "subway.shareTerminal",
@@ -49,6 +94,12 @@
       {
         "command": "subway.agyWake",
         "title": "Subway: Deliver text to the Antigravity agent panel"
+      },
+      {
+        "command": "subway.reloadHud",
+        "title": "Reload HUD",
+        "category": "Subway",
+        "icon": "$(refresh)"
       }
     ],
     "configuration": {
@@ -58,9 +109,37 @@
           "type": "boolean",
           "default": false,
           "description": "Enable capturing commands from terminals you explicitly share with Subway."
+        },
+        "subway.hud.openMaximized": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open the HUD tab maximized: its editor group fills the window and the side panels (Explorer, the IDE's agent panel) are hidden until you bring them back."
+        },
+        "subway.hud.keepAliveWhenHidden": {
+          "type": "boolean",
+          "default": true,
+          "description": "Keep the HUD where you left it when you switch to another tab or panel. Turn off on low-memory machines: the HUD then reloads each time you come back. Takes effect after a window reload."
         }
       }
+    },
+    "menus": {
+      "editor/title": [
+        {
+          "command": "subway.reloadHud",
+          "when": "activeWebviewPanelId == 'subway.hud'",
+          "group": "navigation"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "subway.reloadHud",
+          "when": "view == subway.hudView",
+          "group": "navigation"
+        }
+      ]
     }
   },
-  "homepage": "https://github.com/obafemiadebayorr/Subway"
+  "homepage": "https://github.com/obafemiadebayorr/Subway",
+  "license": "SEE LICENSE IN LICENSE",
+  "icon": "media/icon.png"
 }

@@ -49,7 +49,25 @@
     "default": 1000000
   },
   "write": {
-    "session_id": "uuid4"
+    "session_id": "uuid4",
+    "tool": {
+      "call_path": [
+        20,
+        7
+      ],
+      "call": {
+        "id": 1,
+        "name": 2,
+        "args": 3
+      },
+      "result": {
+        "step_type": 132,
+        "meta_call": 4,
+        "output": 140,
+        "error": 31,
+        "text": 2
+      }
+    }
   },
   "probe": {
     "ask": "Reply with only the exact text of my previous message, nothing else."

@@ -248,6 +248,8 @@ def t_claim_symbol(filepath: str, symbol: str, holder: str = "", duration_second
             data["authors"][key]["unverified"] = True
         _s.save_locks(data)
 
+    from cli_tools.locks import _emit_lock_manifest
+    _emit_lock_manifest(key, "claim_symbol", holder, thread_id="main", ttl_s=duration)
     exp_iso = _dt.datetime.fromtimestamp(expires_at).astimezone().strftime("%H:%M:%S")
     unv_note = " [unverified]" if is_unverified else ""
     return (f"[LEASE ACQUIRED] Symbol '{symbol}' in '{canon_path}' claimed by {holder}{unv_note} "

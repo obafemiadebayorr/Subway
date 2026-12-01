@@ -53,7 +53,7 @@ if (args[0] === 'tunnel') {
 }
 
 // `subway setup --headless [--apply] [--uninstall]`: first-run setup for a headless station
-// (identity + link code + start-on-login service). See plan/headless-station.md §2.
+// (identity + link code + start-on-login service). See plan/collab-remote.md (headless station).
 if (args[0] === 'setup') {
   const setup = spawn(process.execPath, [path.join(__dirname, 'subway-setup.mjs'), ...args.slice(1)], {
     stdio: 'inherit',

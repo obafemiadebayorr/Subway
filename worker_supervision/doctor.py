@@ -429,24 +429,77 @@ def _mark_doctor(meta: Dict[str, Any]) -> None:
         pass
 
 
+def _notify_post_mortem(worker_id: str, meta: Dict[str, Any], plan: Dict[str, Any]) -> None:
+    """Best-effort notification for non-doctor self-heal actions."""
+    try:
+        from worker_supervision import triggers as _triggers
+        chat_id = _triggers._originating_chat_for_worker(meta)
+        if not chat_id or chat_id == "hud":
+            return
+        cls = str(plan.get("class") or (meta.get("failure_class") or {}).get("failure_class") or "UNKNOWN_ERROR")
+        action = str(plan.get("action") or "record")
+        reason = str(plan.get("reason") or "").strip()
+        suggestion = str(meta.get("heal_suggestion") or "").strip()
+        parts = [f"[SUBWAY SELF-HEAL] worker {worker_id} {action} ({cls})"]
+        if reason:
+            parts.append(f"Reason: {reason}")
+        if suggestion:
+            parts.append(f"Suggestion: {suggestion}")
+        text = "\n".join(parts)
+        with contextlib.suppress(Exception):
+            _s.t_send_note(to=chat_id, text=text)
+    except Exception:
+        return
+
+
 def queue_failure_doctor(worker_id: str, meta: Dict[str, Any],
-                         result: Dict[str, Any]) -> Dict[str, Any]:
+                         result: Dict[str, Any],
+                         cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Queue one doctor for a failed worker. Never auto-approved."""
     meta = meta or {}
     result = result or {}
-    cfg = _config()
+    cfg = cfg if cfg is not None else _config()
     status = str(result.get("status") or meta.get("status") or "").strip().lower()
     if not should_doctor(meta, status=status, cfg=cfg):
         return {"queued": False, "reason": "not eligible", "worker_id": worker_id}
     if not worker_id:
         return {"queued": False, "reason": "no worker id"}
 
+    heal_plan: Dict[str, Any] = {"action": "doctor"}
+    try:
+        from worker_supervision import self_heal as _self_heal
+        heal_plan = _self_heal.handle_worker_post_mortem(worker_id, meta, result, cfg) or {"action": "doctor"}
+    except Exception:
+        heal_plan = {"action": "doctor"}
+    try:
+        with _s._state_lock("workers"):
+            cur = _s._load_worker(worker_id) or meta
+            # Preserve claim state if already set; merge self-heal metadata.
+            if isinstance(meta.get("failure_class"), dict):
+                cur["failure_class"] = meta.get("failure_class")
+            if meta.get("heal_suggestion"):
+                cur["heal_suggestion"] = meta.get("heal_suggestion")
+            _s._save_worker(cur)
+            meta = cur
+    except Exception:
+        pass
+    if str(heal_plan.get("action") or "doctor") != "doctor":
+        _notify_post_mortem(worker_id, meta, heal_plan)
+        return {"queued": False, "reason": str(heal_plan.get("action") or "record"), "worker_id": worker_id}
+
     budget = doctor_budget_for(meta, cfg)
     provider, model = pick_doctor_model(meta)
     brief = doctor_brief(meta, result)
+    if heal_plan.get("brief_extra"):
+        brief += "\n\n" + str(heal_plan.get("brief_extra"))
     failed_budget = meta.get("budget") if isinstance(meta.get("budget"), dict) else {}
     diagnose_only = status.lower() in BUDGET_STATUSES
     spin_role = f"{DOCTOR_ROLE} (diagnose only)" if diagnose_only else DOCTOR_ROLE
+    if failed_budget.get("max_tokens"):
+        try:
+            budget = min(int(budget), int(1.5 * int(failed_budget.get("max_tokens") or 0)))
+        except Exception:
+            pass
 
     # Claim the failed worker first: exactly one doctor per failed worker.
     try:
@@ -499,6 +552,14 @@ def queue_failure_doctor(worker_id: str, meta: Dict[str, Any],
         doctor_meta = _s._load_worker(doctor_id) or {}
     if doctor_meta:
         _mark_doctor(doctor_meta)
+        try:
+            with _s._state_lock("workers"):
+                dm = _s._load_worker(doctor_id) or doctor_meta
+                dm["heal_attempt"] = int(heal_plan.get("attempt") or (int(meta.get("heal_attempt") or 0) + 1))
+                dm["heal_parent"] = worker_id
+                _s._save_worker(dm)
+        except Exception:
+            pass
     try:
         with _s._state_lock("workers"):
             cur = _s._load_worker(worker_id) or meta
@@ -532,6 +593,11 @@ def maybe_queue_failure_doctor(worker_id: str, result: Dict[str, Any]) -> Dict[s
         meta = None
     if not meta:
         return {"queued": False, "reason": "no worker record", "worker_id": worker_id}
+    _tid = str(meta.get("thread_id") or "")
+    if _tid:
+        import spawn_thread
+        if spawn_thread.is_closed(_tid):
+            return {"queued": False, "reason": "thread closed", "worker_id": worker_id}
     try:
         return queue_failure_doctor(worker_id, meta, result or {})
     except Exception as exc:

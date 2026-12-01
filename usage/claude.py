@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
 import concurrent.futures
 import contextlib
@@ -208,9 +209,130 @@ def _scan_ledger(paths: List[str], parse: Callable[[str], List[Tuple[float, int,
     return result
 
 
+_TAILS_RETENTION_SECONDS = 8 * 86400
+_tails_lock = threading.Lock()
+_tails_loaded = False
+_tails_dirty = False
+
+
+def _tails_cache_path() -> str:
+    return os.path.join(_s.SUBWAY_DIR, "cache", "claude_usage_tails.json")
+
+
+def _load_tails_once() -> None:
+    global _tails_loaded
+    if _tails_loaded:
+        return
+    with _tails_lock:
+        if _tails_loaded:
+            return
+        try:
+            try:
+                with open(_tails_cache_path(), "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                return
+            if not isinstance(data, dict):
+                return
+            for p, entry in data.items():
+                if not isinstance(p, str) or not isinstance(entry, dict) or p in _s._usage_tails:
+                    continue
+                offset = entry.get("offset")
+                rows = entry.get("rows")
+                if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0 or not isinstance(rows, dict):
+                    continue
+                if not os.path.isfile(p):
+                    continue
+                try:
+                    if offset > os.path.getsize(p):
+                        continue
+                except OSError:
+                    continue
+                by_message: Dict[str, Tuple[float, int, int, int]] = {}
+                ok = True
+                for mid, vals in rows.items():
+                    if not isinstance(mid, str) or not isinstance(vals, (list, tuple)) or len(vals) != 4:
+                        ok = False
+                        break
+                    try:
+                        by_message[mid] = (float(vals[0]), int(vals[1]), int(vals[2]), int(vals[3]))
+                    except (TypeError, ValueError):
+                        ok = False
+                        break
+                if ok:
+                    _s._usage_tails[p] = (offset, by_message)
+        finally:
+            _tails_loaded = True
+
+
+def _save_tails() -> None:
+    global _tails_dirty
+    if not _tails_dirty:
+        return
+    with _tails_lock:
+        if not _tails_dirty:
+            return
+        _tails_dirty = False
+        cutoff = time.time() - _TAILS_RETENTION_SECONDS
+        payload: Dict[str, Dict[str, Any]] = {}
+        for p, val in list(_s._usage_tails.items()):
+            if not isinstance(p, str) or not isinstance(val, tuple) or len(val) != 2:
+                continue
+            offset, by_message = val
+            if not isinstance(offset, int) or not isinstance(by_message, dict):
+                continue
+            try:
+                size = os.path.getsize(p)
+            except OSError:
+                size = offset
+            kept_mem: Dict[str, Tuple[float, int, int, int]] = {}
+            kept_json: Dict[str, List[Any]] = {}
+            for mid, tup in list(by_message.items()):
+                if not isinstance(mid, str) or not isinstance(tup, (tuple, list)) or len(tup) != 4:
+                    continue
+                ts = float(tup[0])
+                if ts < cutoff:
+                    continue
+                inp, out, cache_read = int(tup[1]), int(tup[2]), int(tup[3])
+                kept_mem[mid] = (ts, inp, out, cache_read)
+                kept_json[mid] = [ts, inp, out, cache_read]
+            cur = _s._usage_tails.get(p)
+            if len(kept_mem) != len(by_message) and cur is not None and cur[1] is by_message:
+                _s._usage_tails[p] = (offset, kept_mem)
+            payload[p] = {"offset": offset, "size": size, "rows": kept_json}
+        cache_path = _tails_cache_path()
+        cache_dir = os.path.dirname(cache_path)
+        tmp_path: Optional[str] = None
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".claude_usage_tails.", suffix=".tmp", dir=cache_dir)
+            try:
+                f = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with f:
+                json.dump(payload, f, separators=(",", ":"))
+            os.replace(tmp_path, cache_path)
+            tmp_path = None
+        except OSError:
+            _tails_dirty = True
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+
+atexit.register(_save_tails)
+
+
 def _parse_claude_usage(path: str) -> List[Tuple[float, int, int, int]]:
     """Transcripts only grow, so read from where the last scan stopped. One can be hundreds of MB."""
-    offset, by_message = _s._usage_tails.get(path, (0, {}))  # A streamed reply repeats across lines.
+    global _tails_dirty
+    _load_tails_once()
+    offset, prev_by_message = _s._usage_tails.get(path, (0, {}))  # A streamed reply repeats across lines.
+    by_message = dict(prev_by_message)
     if os.path.getsize(path) < offset:
         offset, by_message = 0, {}
     with open(path, "rb") as f:
@@ -232,8 +354,12 @@ def _parse_claude_usage(path: str) -> List[Tuple[float, int, int, int]]:
                                        int(u.get("input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0),
                                        int(u.get("output_tokens") or 0), int(u.get("cache_read_input_tokens") or 0))
     _s._usage_tails[path] = (offset, by_message)
+    _tails_dirty = True
     return list(by_message.values())
 
 
 def _fetch_claude_tokens() -> Dict[str, Any]:
-    return _s._scan_ledger(_s.claude_files(include_subagents=True), _s._parse_claude_usage)
+    try:
+        return _s._scan_ledger(_s.claude_files(include_subagents=True), _s._parse_claude_usage)
+    finally:
+        _save_tails()

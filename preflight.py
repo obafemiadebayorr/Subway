@@ -1,6 +1,7 @@
 import os
 import re
 import shutil
+import subprocess
 from typing import List, Optional
 
 # Match path-like tokens: relative paths, paths with ~, /, or http/https
@@ -292,11 +293,100 @@ def check_solid_block(prompt: str, project_dir: str, provider: str, model: str) 
     return []
 
 
+def check_quoted_strings(prompt: str, project_dir: str, limit: int = 3) -> List[str]:
+    warnings: List[str] = []
+    try:
+        marker = "=== CODE (all you need"
+        if marker in prompt:
+            brief, packet = prompt.split(marker, 1)
+        else:
+            brief, packet = prompt, ""
+        packet_files = set()
+        for m in re.finditer(r"^--- (.+?):\d+-\d+ ---$", packet, re.M):
+            packet_files.add(m.group(1))
+        candidates = []
+        # Only backtick references in prose: double-quoted strings and indented lines are usually
+        # the new code the brief hands over, not pointers to existing code.
+        prose = "\n".join(ln for ln in brief.splitlines()
+                           if not ln.startswith(("    ", "\t")) and " def " not in f" {ln}" and " = " not in ln)
+        for m in re.finditer(r"`([^`\n]{6,80})`", prose):
+            cand = m.group(1)
+            if not cand or re.fullmatch(r"[A-Za-z]+", cand):
+                continue
+            if cand.startswith(("python3", "git", "node", "cd")):
+                continue
+            if "/" in cand and " " not in cand:
+                continue
+            if cand not in candidates:
+                candidates.append(cand)
+        for cand in candidates:
+            if len(warnings) >= limit:
+                break
+            if cand in packet:
+                continue
+            try:
+                proc = subprocess.run(
+                    ["git", "grep", "-n", "-w", "-F", "-I", "--max-count=1", "-e", cand, "--",
+                     "*.py", "*.js", "*.ts", "*.tsx", "*.css", "*.html"],
+                    cwd=project_dir, timeout=5, capture_output=True, text=True,
+                )
+            except Exception:
+                continue
+            if proc.returncode != 0:
+                continue
+            files = []
+            for line in (proc.stdout or "").splitlines():
+                if ":" not in line:
+                    continue
+                fpath = line.split(":", 1)[0]
+                if fpath.startswith("tests/") or fpath.startswith("plan/"):
+                    continue
+                if fpath not in files:
+                    files.append(fpath)
+                if len(files) >= 2:
+                    break
+            if not files:
+                continue
+            if any(f in packet_files for f in files):
+                continue
+            warn = f'brief quotes "{cand[:40]}" but it lives in {", ".join(files)}, not in the code packet — add path:symbol from there'
+            if warn not in warnings:
+                warnings.append(warn)
+    except Exception:
+        return warnings
+    return warnings[:limit]
+
+
+def trim(lines: List[str], cap: int = 3) -> List[str]:
+    """Drop noise: missing-path warnings for files a brief is expected to create (tests, plans, data,
+    bare names), duplicates; cap the rest."""
+    out: List[str] = []
+    for ln in lines:
+        s = str(ln or "").strip()
+        if not s or s in out:
+            continue
+        if s.startswith("brief quotes"):
+            out.append(s)
+            continue
+        if s.startswith("missing path: "):
+            p = s[len("missing path: "):].strip()
+            if ("/" not in p or p.startswith("tests/") or p.startswith("plan/")
+                    or p.endswith((".json", ".jsonl", ".md")) or p.startswith(("SUBWAY_DIR", "~"))):
+                continue
+        out.append(s)
+    return out[:cap]
+
+
 def run(prompt: str, project_dir: str, provider: str, model: str) -> List[str]:
     results: List[str] = []
 
     try:
         results.extend(check_brief(prompt, project_dir))
+    except Exception:
+        pass
+
+    try:
+        results.extend(check_quoted_strings(prompt, project_dir))
     except Exception:
         pass
 
@@ -319,4 +409,4 @@ def run(prompt: str, project_dir: str, provider: str, model: str) -> List[str]:
     except Exception:
         pass
 
-    return results
+    return trim(results)

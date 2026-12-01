@@ -81,12 +81,21 @@ def _file_sig(path):
         return None
 
 
+def _expand_dir(parts):
+    """Join a provider_data dir list; {xdg_data}/{home}/{env:VAR} expand per OS, a leading ~ to the home dir."""
+    joined = os.path.join(*[str(p) for p in parts])
+    if "{" in joined:
+        from manifest.sources import expand_store_patterns
+        return (expand_store_patterns([joined]) or [joined])[0]
+    return os.path.expanduser(joined)
+
+
 def _db_sig(provider):
     # Turns come from a provider SQLite DB; use the DB file signature for cache keys.
     db_sig = ((_PROVIDER_DATA.get("db_sig") or {}).get(provider or "") or {})
     dir_parts = db_sig.get("dir") or []
     if dir_parts:
-        base = os.path.join(*(os.path.expanduser(dir_parts[0]),) + tuple(dir_parts[1:]))
+        base = _expand_dir(dir_parts)
     else:
         base = ""
     names = db_sig.get("names") or []
@@ -235,6 +244,10 @@ def session_segment(chat_id):
     sid = _norm_id(chat_id)
     for seg in rec.get("segments") or []:
         if seg.get("session_id") == sid and seg.get("method") == TRANSPLANT:
+            segs = rec.get("segments") or []
+            last = segs[-1] if segs else None
+            if last and last.get("method") == "revert" and last.get("session_id") != sid:
+                return root, last
             return root, seg
     return None, None
 
@@ -311,6 +324,32 @@ def activate(root, session_id, at=None, provider=""):
     return None
 
 
+def rebind_segment(old_sid, new_sid):
+    """Re-point a transplanted segment from a placeholder session id to the provider's real id."""
+    old = _norm_id(old_sid)
+    new = _norm_id(new_sid)
+    if not old or not new or old == new:
+        return False
+    with _lock:
+        data = _load()
+        changed = False
+        for root, rec in (data.get("conversations") or {}).items():
+            for seg in rec.get("segments") or []:
+                if _norm_id(seg.get("session_id")) != old:
+                    continue
+                prov = seg.get("provider", "")
+                seg["session_id"] = new
+                seg["ref"] = new
+                sessions = data.setdefault("sessions", {})
+                sessions.pop(_session_key(old, prov), None)
+                sessions.pop(old, None)
+                sessions[_session_key(new, prov)] = root
+                changed = True
+        if changed:
+            _save(data)
+        return changed
+
+
 def note_sent(root, session_id, text, log_path, offset=0):
     """Remember a message sent into an engine-made session (its delta source on the way back)."""
     with _lock:
@@ -321,8 +360,26 @@ def note_sent(root, session_id, text, log_path, offset=0):
         for seg in rec["segments"]:
             if seg.get("session_id") == _norm_id(session_id):
                 seg.setdefault("sent", []).append({"ts": time.time(), "text": text, "log": log_path, "offset": int(offset or 0)})
+                seg["pending_run"] = {"ts": time.time(), "text": text, "log": log_path, "offset": int(offset or 0)}
                 _save(data)
                 return
+
+
+def pending_run(seg):
+    """The run launched into this segment and not yet cleared, or None."""
+    run = (seg or {}).get("pending_run")
+    return dict(run) if isinstance(run, dict) and run else None
+
+
+def clear_pending_run(root, session_id):
+    """Mark the segment's in-flight run finished."""
+    with _lock:
+        data = _load()
+        for seg in (data["conversations"].get(root) or {}).get("segments") or []:
+            if seg.get("session_id") == _norm_id(session_id) and seg.pop("pending_run", None):
+                _save(data)
+                return True
+    return False
 
 
 # ---------------------------------------------------------------- budget / binary
@@ -440,7 +497,7 @@ def _align_utf8(raw: bytes) -> bytes:
     return raw
 
 
-def resume(adapter, ref, text, *, binary, cwd, model="", effort="", launcher=None):
+def resume(adapter, ref, text, *, binary, cwd, model="", effort="", launcher=None, thread_root: str = ""):
     """Run the adapter's resume argv for an existing session, detached."""
     key = "%s:%s" % (adapter.id, ref)
     prev = _runs.get(key)
@@ -452,6 +509,7 @@ def resume(adapter, ref, text, *, binary, cwd, model="", effort="", launcher=Non
     if adapter.id in streaming_ids:
         os.environ["SUBWAY_LIVE_KEY"] = "%s-%s" % (adapter.id, sid_str)
         os.environ["SUBWAY_LAUNCH_SID"] = sid_str
+        os.environ["SUBWAY_MANIFEST_THREAD"] = str(thread_root or sid_str)
         argv = [sys.executable, "-m", "transplant.stream_tee", adapter.id, "--"] + argv
     log_path = _log_path(adapter.id, sid_str)
     ok, detail, info = (launcher or _launch)(argv, cwd, log_path)
@@ -463,6 +521,15 @@ def resume(adapter, ref, text, *, binary, cwd, model="", effort="", launcher=Non
             with _fl._headless_lock:
                 _fl._headless_runs[key] = proc
                 _fl._record_headless_meta(key, proc, log_path, info.get("offset") or 0, text)
+            chat_id = str(thread_root or sid_str)
+            try:
+                _fl.register_hud_inflight(chat_id, proc)
+                if sid_str and sid_str != chat_id:
+                    _fl.register_hud_inflight(sid_str, proc)
+            except Exception:
+                pass
+            # Reap the run and push its session store into the Manifest when it exits.
+            _fl._push_store_on_exit(proc, adapter.id, sid_str, log_path=log_path, chat_id=chat_id)
         except Exception:
             pass
     return ok, detail, info
@@ -478,12 +545,15 @@ def continue_segment(root, seg, text, *, cwd, model="", effort="", finder=None, 
     if not binary:
         return {"ok": False, "delivered": False, "method": seg.get("method"), "provider": adapter.id,
                 "chat_id": seg.get("session_id"), "detail": "%s binary not found" % adapter.id}
+    was_pending = pending_run(seg)
     ok, detail, info = resume(adapter, seg.get("ref") or seg.get("session_id"), text,
-                              binary=binary, cwd=cwd, model=model, effort=effort, launcher=launcher)
+                              binary=binary, cwd=cwd, model=model, effort=effort, launcher=launcher,
+                              thread_root=root)
     if ok:
         note_sent(root, seg.get("session_id"), text, info.get("log", ""), info.get("offset", 0))
     return {"ok": ok, "delivered": ok, "method": seg.get("method"), "provider": adapter.id,
-            "chat_id": seg.get("session_id"), "detail": detail, "pid": info.get("pid"), "log": info.get("log")}
+            "chat_id": seg.get("session_id"), "detail": detail, "pid": info.get("pid"), "log": info.get("log"),
+            "was_pending": was_pending}
 
 
 # ---------------------------------------------------------------- delta / IR
@@ -544,11 +614,26 @@ def _turn(role, text, provider, ts):
             "model": "", "provider": provider or "", "ts": ts}
 
 
+SEED_HEAD = "[SUBWAY: this conversation"
+
+
+def unwrap_seed(text):
+    "A switch preamble sent as a user turn: keep only the user's own message at its end."
+    s = str(text or "")
+    if not s.lstrip().startswith(SEED_HEAD):
+        return s
+    i = s.rfind("\nUser message: ")
+    if i >= 0:
+        return s[i + len("\nUser message: "):].strip()
+    j = s.rfind("\n\n")
+    return s[j + 2:].strip() if j > 0 else ""
+
+
 def delta_text(turns, max_chars=DELTA_MAX_CHARS):
     """Plain text of IR turns, newest kept when over budget."""
     blocks = []
     for t in turns:
-        body = writer.render_assistant_text(t) if t.get("role") == "assistant" else (t.get("text") or "")
+        body = writer.render_assistant_text(t) if t.get("role") == "assistant" else unwrap_seed(t.get("text") or "")
         if body.strip():
             blocks.append("%s: %s" % ("User" if t.get("role") == "user" else "Assistant", body.strip()))
     out = []
@@ -615,7 +700,7 @@ def _probe_ok(adapter, sample, *, binary, cwd, model, runner):
 
 
 def transplant(chat, to_provider, text, *, model="", effort="", project_dir="", turns=DEFAULT_K, full=False,
-               preface="", root=None, finder=None, launcher=None, probe_runner=None, conv=None):
+               preface="", root=None, finder=None, launcher=None, probe_runner=None, conv=None, permission_mode=""):
     """Move a conversation to to_provider as a native session and resume it with text.
 
     Returns {ok, method: "transplant"|"primer", provider, chat_id, ...}. method "primer" with
@@ -635,6 +720,7 @@ def transplant(chat, to_provider, text, *, model="", effort="", project_dir="", 
         return _primer(adapter.id, "source chat has no readable turns")
     k, chars = budget(adapter, model, turns)
     trimmed = ir.trim(source_conv, k=k, budget_chars=0 if full else chars, full=full)
+    trimmed["permission_mode"] = permission_mode or trimmed.get("permission_mode") or ""
     problems = ir.validate(trimmed)
     if problems:
         return _primer(adapter.id, "invalid history: %s" % problems[0])
@@ -658,7 +744,9 @@ def transplant(chat, to_provider, text, *, model="", effort="", project_dir="", 
     ref = probe.session_ref(adapter, result)
     message = (preface.rstrip() + "\n\n" + text) if preface.strip() else text
     run_ok, run_detail, info = resume(adapter, ref, message, binary=binary, cwd=cwd, model=model,
-                                      effort=effort, launcher=launcher)
+                                      effort=effort, launcher=launcher, thread_root=root)
+    if not run_ok and "not found" in str(run_detail or "").lower():
+        return _primer(adapter.id, f"resume failed: {run_detail}")
     n = len(ir.exchanges(trimmed))
     out = {
         "ok": run_ok,
@@ -685,7 +773,24 @@ def _rec_for_write(data, chat_id, provider=""):
     return root, (data["conversations"].get(root) if root else None)
 
 
-def set_cut(chat_id, tid, provider=""):
+def _manifest_head_seq(chat_id, root=None):
+    try:
+        from manifest import state as manifest_state
+        base = state_dir()
+        for tid in (chat_id, root):
+            if not tid:
+                continue
+            st = manifest_state.load_state(str(tid), base_dir=base)
+            if isinstance(st, dict):
+                hs = st.get("head_seq")
+                if isinstance(hs, int) and hs > 0:
+                    return hs
+    except Exception:
+        pass
+    return 0
+
+
+def set_cut(chat_id, tid, provider="", at=None):
     """Hide everything after turn `tid` in this chat (the transcript file is never touched)."""
     with _lock:
         root, rec = conversation_for(chat_id, provider=provider)
@@ -693,8 +798,21 @@ def set_cut(chat_id, tid, provider=""):
             start_conversation(chat_id, provider or "")
         data = _load()
         root, rec = _rec_for_write(data, chat_id, provider=provider)
-        prior = (rec.get("cut") or {}).get("hidden") or []
-        rec["cut"] = {"tid": str(tid), "at": time.time(), "sent": False, "hidden": prior}
+        old_cut = rec.get("cut") or {}
+        prior = old_cut.get("hidden") or []
+        prior_ranges = list(old_cut.get("ranges") or [])
+        cut = {"tid": str(tid), "at": time.time(), "sent": False, "hidden": prior}
+        if prior_ranges:
+            cut["ranges"] = prior_ranges
+        if isinstance(at, dict):
+            if at.get("seq") is not None:
+                try:
+                    cut["seq"] = int(at["seq"])
+                except (TypeError, ValueError):
+                    pass
+            if at.get("ts") is not None:
+                cut["ts"] = at["ts"]
+        rec["cut"] = cut
         _save(data)
         return rec["cut"]
 
@@ -724,9 +842,52 @@ def mark_cut_sent(chat_id, hidden=()):
         data = _load()
         root, rec = _rec_for_write(data, chat_id)
         if rec and rec.get("cut"):
-            rec["cut"]["sent"] = True
-            rec["cut"]["hidden"] = list(dict.fromkeys((rec["cut"].get("hidden") or []) + [str(t) for t in hidden]))
+            cut = rec["cut"]
+            cut["sent"] = True
+            cut["hidden"] = list(dict.fromkeys((cut.get("hidden") or []) + [str(t) for t in hidden]))
+            if cut.get("seq") is not None:
+                try:
+                    from_seq = int(cut["seq"])
+                    to_seq = _manifest_head_seq(chat_id, root=root)
+                    if to_seq < from_seq:
+                        to_seq = from_seq
+                    ranges = list(cut.get("ranges") or [])
+                    ranges.append({"from_seq": from_seq, "to_seq": to_seq})
+                    cut["ranges"] = ranges
+                except (TypeError, ValueError):
+                    pass
             _save(data)
+
+
+def take_cut_notice(chat_id):
+    """The revert notice for the next turn, once: marks the pending cut sent. "" when nothing is pending.
+
+    Hooks and the HUD send can run in different processes, so the read-and-mark is
+    serialized on disk: whichever path arrives first consumes the notice.
+    """
+    try:
+        from store import _state_lock
+        lock = _state_lock("cut_notice")
+    except Exception:
+        lock = _lock
+    with lock:
+        cut = cut_for(chat_id)
+        if not cut or cut.get("sent"):
+            return ""
+        hidden, last = [], ""
+        try:
+            from cli_tools import chats as _chats
+            rows = (_chats.chat_turns(chat_id, turns=100, apply_cut=False) or {}).get("turns") or []
+            tids = [r.get("tid") for r in rows]
+            if cut.get("tid") in tids:
+                at = tids.index(cut["tid"])
+                hidden = tids[at + 1:]
+                last = str(rows[at].get("text") or "")[:160].replace("\n", " ")
+        except Exception:
+            pass
+        mark_cut_sent(chat_id, hidden)
+        return ("[The user reverted this conversation. Disregard every message after this one: "
+                f"\u00ab{last}\u00bb. Code changes made since are not undone.]")
 
 
 def fork_conversation(chat_id, tid, provider):

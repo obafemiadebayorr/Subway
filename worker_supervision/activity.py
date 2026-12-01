@@ -44,11 +44,14 @@ except ImportError:  # Windows: state stays atomic per write, but not serialized
     fcntl = None
 import server as _s
 
+CPU_ACTIVE_S = 2.0  # CPU seconds of real work per check; idle runtimes (Go GC, background fetches) tick a little forever.
+
 
 def get_stall_timeout(meta: Dict[str, Any]) -> float:
     """Configurable provider stall timeout (default 300s for Copilot/Antigravity, 120s otherwise)."""
     cfg = _s._load_json("config.json")
-    default_timeout = 300.0 if meta.get("provider") in ("copilot", "antigravity") else _s.DEFAULT_STALL_TIMEOUT
+    # pi's json mode prints nothing between message_start and message_end, so a long first turn looks idle.
+    default_timeout = 300.0 if meta.get("provider") in ("copilot", "antigravity", "pi") else _s.DEFAULT_STALL_TIMEOUT
     val = (
         meta.get("stall_timeout")
         or os.environ.get("SUBWAY_STALL_TIMEOUT")
@@ -289,9 +292,13 @@ def _update_worker_activity(
     previous: Dict[str, Any], last_active: Dict[str, float], current: Dict[str, Any], now: float,
 ) -> None:
     for sig, value in current.items():
+        if sig == "cpu" and isinstance(previous.get(sig), (int, float)) and isinstance(value, (int, float)):
+            if value - previous[sig] >= CPU_ACTIVE_S:  # The baseline only moves on real work, so slow steady work still adds up.
+                last_active[sig], previous[sig] = now, value
+            continue
         if sig not in previous or previous[sig] != value:
             last_active[sig] = now
-    previous.update(current)
+        previous[sig] = value
 
 
 def _worker_is_stalled(

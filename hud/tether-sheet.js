@@ -1,6 +1,6 @@
 // hud/tether-sheet.js - Per-provider tether pod sheet
 import { api, duration, h, icon, s, toast } from "./lib.js";
-import { steerFromComposer } from "./ai-prompt.js";
+import { steerFromComposer } from "./lib.js";
 
 let sheetEl = null;
 let currentAnchor = null;
@@ -401,7 +401,7 @@ export async function openTetherSheet(opts) {
             },
             click: (ev) => {
               ev.stopPropagation();
-              steerFromComposer({ kind: "chat", id, label: itemTitle || id, sub: providerId }, "threads");
+              steerFromComposer({ kind: "chat", id, label: itemTitle || id, sub: providerId });
               closeTetherSheet();
               requestAnimationFrame(() => {
                 const i = (window.__subwayComposerRoot || document).querySelector('.tt-composer-field .cmp-input');

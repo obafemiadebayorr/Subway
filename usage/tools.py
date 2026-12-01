@@ -162,6 +162,15 @@ def hook_prompt(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if nudge:
         notices.append(nudge)
 
+    if sid:
+        try:
+            from transplant import engine as _eng
+            n = _eng.take_cut_notice(sid)
+            if n:
+                notices.append(n)
+        except Exception:
+            pass
+
     if notices:
         ctx = f"{chr(10).join(notices)}\n\n{pings_text}".strip() if pings_text else "\n\n".join(notices)
         return {

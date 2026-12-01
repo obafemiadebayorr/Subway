@@ -34,11 +34,80 @@ from cli_tools import (
 )
 
 
+def _strip_quoted_and_heredocs(cmd: str) -> str:
+    """Strip heredoc bodies and non-redirect quoted string contents so '>'/separators inside them are ignored."""
+    if not cmd:
+        return ""
+    out: list[str] = []
+    pending_heredocs: list[tuple[str, bool]] = []
+    i, n = 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "\\" and i + 1 < n:
+            # A shell escape only matters before a quote, metacharacter or space; before a letter,
+            # digit or dot it is a Windows path separator (C:\Users\me\.subway) and must stay.
+            if cmd[i + 1] in "\"'\\ \t\n;&|<>()$`*?[]{}#!~":
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            j = i + 1
+            if ch == "'":
+                end = cmd.find("'", j)
+                j = end + 1 if end != -1 else n
+            else:
+                while j < n:
+                    if cmd[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if cmd[j] == '"':
+                        j += 1
+                        break
+                    j += 1
+            prev = "".join(out).rstrip()
+            if prev.endswith(">") and not prev.endswith("<<"):
+                out.append(cmd[i:j])
+            else:
+                out.append(ch + ch)
+            i = j
+            continue
+        if ch == "<" and i + 1 < n and cmd[i + 1] == "<" and not (i + 2 < n and cmd[i + 2] == "<"):
+            m = re.match(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2", cmd[i:])
+            if m:
+                pending_heredocs.append((m.group(3), bool(m.group(1))))
+                out.append(m.group(0))
+                i += m.end()
+                continue
+        if ch == "\n":
+            out.append("\n")
+            i += 1
+            while pending_heredocs and i < n:
+                delim, strip_tabs = pending_heredocs.pop(0)
+                while i < n:
+                    nl = cmd.find("\n", i)
+                    line = cmd[i:] if nl == -1 else cmd[i:nl]
+                    i = n if nl == -1 else nl + 1
+                    check = line.rstrip("\r")
+                    if strip_tabs:
+                        check = check.lstrip("\t")
+                    if check == delim:
+                        break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _writes_subway_state(command: str) -> bool:
     """Best effort: a shell can write a file in too many ways to catch them all, so this stops the plain ones."""
     # Match the state folder as a path (".../.subway", or the old ".../.subway-context"), not names like the "subway.subway-context" extension id.
-    return bool(re.search(r">\s*\S*[/\\]\.subway(?:-context)?\b|\btee\b.*[/\\]\.subway(?:-context)?\b|"
-                          r"\bsed\s+-i.*[/\\]\.subway(?:-context)?\b|\b(mv|cp|rm|del|copy|move|xcopy|robocopy)\b.*[/\\]\.subway(?:-context)?\b", command))
+    cleaned = _strip_quoted_and_heredocs(command or "")
+    # Exclude null devices and fd duplication before checking subway state write patterns
+    cleaned = re.sub(r"(?:[0-9&]?>>?|&>|>\|)\s*(?:/dev/null|nul\b|&\d+)", " ", cleaned, flags=re.IGNORECASE)
+    return bool(re.search(r">\s*['\"]?\S*[/\\]\.subway(?:-context)?\b|\btee\b.*[/\\]\.subway(?:-context)?\b|"
+                          r"\bsed\s+-i.*[/\\]\.subway(?:-context)?\b|\b(mv|cp|rm|del|copy|move|xcopy|robocopy)\b.*[/\\]\.subway(?:-context)?\b", cleaned))
 
 
 DEFAULT_PRINCIPAL_MCP_READ_TOOLS = [
@@ -85,6 +154,40 @@ def _principal_small_edit_lines() -> int:
         return max(0, int(cfg.get("principal_small_edit_lines", 0) or 0))
     except Exception:
         return 0
+
+
+def _principal_turn_edit_lines() -> int:
+    import server
+    cfg = server._load_json("config.json") or {}
+    try:
+        return max(0, int(cfg.get("principal_turn_edit_lines", 0) or 0))
+    except Exception:
+        return 0
+
+
+def _turn_edits_path():
+    import server
+    sdir = getattr(server, "SUBWAY_DIR", None) or subway_home.subway_dir()
+    return os.path.join(sdir, "principal_turn_edits.json")
+
+
+def _turn_edits(session_id, add=0, reset=False):
+    import json as _json
+    p = _turn_edits_path(); data = {}
+    try:
+        if os.path.exists(p): data = _json.load(open(p, encoding="utf-8")) or {}
+    except Exception: data = {}
+    n = 0 if reset else int(data.get(session_id or "", 0)) + int(add)
+    data[session_id or ""] = n
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".tmp"; _json.dump(data, open(tmp, "w", encoding="utf-8")); os.replace(tmp, p)
+    except Exception: pass
+    return n
+
+
+def reset_principal_turn_edits(session_id):
+    _turn_edits(session_id, reset=True)
 
 
 def _read_budget_warn_pct() -> int:
@@ -161,6 +264,132 @@ def _edit_line_count(tool_name: str, tool_input: Dict[str, Any]) -> int:
         counts = [one(e) for e in tool_input["edits"] if isinstance(e, dict)]
         return -1 if (not counts or any(c < 0 for c in counts)) else sum(counts)
     return -1
+
+
+_SHELL_TOOLS = ("Bash", "run_command", "bash", "shell")
+
+
+def _shell_write_targets(cmd: str) -> list:
+    """Files a shell command writes (best effort, POSIX + Windows). '<unknown>' = writes somewhere under cwd."""
+    import shlex
+    out = []
+    cleaned = _strip_quoted_and_heredocs(cmd or "")
+    for seg in re.split(r"&&|\|\||;|\n|\|", cleaned):
+        s = seg.strip()
+        if not s or s.startswith("git "):
+            continue
+        for m in re.finditer(r"(?:(?<![<])(?:[0-9&]?>>?|&>|>\|))\s*(['\"]?)([^\s'\";&|<>]+)\1", s):
+            p = m.group(2).rstrip(")}")
+            if p.startswith("&") or p.lower() in ("/dev/null", "nul", "/dev/stderr", "/dev/stdout"):
+                continue
+            out.append(p)
+        try:
+            toks = shlex.split(s, posix=True)
+        except ValueError:
+            toks = s.split()
+        if not toks:
+            continue
+        head = os.path.basename(toks[0]).lower()
+        args = [t.rstrip(")}") for t in toks[1:] if not t.startswith("-")]
+        if head == "sed" and any(t.startswith("-i") or t == "--in-place" for t in toks[1:]):
+            out += args[1:] if len(args) > 1 else ["<unknown>"]
+        elif head == "perl" and any(t.startswith("-") and "i" in t for t in toks[1:]):
+            out += args[1:] if len(args) > 1 else ["<unknown>"]
+        elif head == "tee":
+            out += [a for a in args if a.lower() not in ("/dev/null", "nul", "/dev/stderr", "/dev/stdout")]
+        elif head in ("cp", "mv", "install", "copy", "move", "copy-item", "move-item") and len(args) >= 2:
+            out.append(args[-1])
+        elif head in ("set-content", "add-content", "out-file"):
+            lowered = [t.lower() for t in toks]
+            for flag in ("-path", "-filepath", "-literalpath"):
+                if flag in lowered and lowered.index(flag) + 1 < len(toks):
+                    out.append(toks[lowered.index(flag) + 1].rstrip(")}")); break
+            else:
+                out += args[:1] or ["<unknown>"]
+        elif head.startswith(("python", "node", "ruby", "perl")):
+            if re.search(r"open\([^)]*['\"][wa]\+?['\"]|write_text|write_bytes|writeFileSync|appendFileSync|File\.write", s + cmd):
+                m = re.search(r"(?:open|write_text|Path|writeFileSync|appendFileSync)\(\s*['\"]([^'\"]+)['\"]", cmd)
+                out.append(m.group(1) if m else "<unknown>")
+    return out
+
+
+def _resolve_shell_target(target: str, cwd: str) -> Optional[str]:
+    """Resolve env vars in a shell write target path.
+
+    Returns:
+      - None: if the target starts with an unresolved env var (assumed outside project).
+      - resolved/effective path: if resolved cleanly or explicitly anchored in project.
+    """
+    if target == "<unknown>":
+        return cwd
+    # 1. Expand known environment variables
+    # os.path.expandvars expands POSIX ($VAR, ${VAR}) and on Windows (%VAR%).
+    # Cross-platform expand for %VAR% in case we are on POSIX:
+    expanded = target
+    for m in re.finditer(r"%([A-Za-z0-9_]+)%", expanded):
+        var_name = m.group(1)
+        val = os.environ.get(var_name)
+        if val is None:
+            # Case-insensitive lookup for Windows variables in os.environ
+            for k, v in os.environ.items():
+                if k.upper() == var_name.upper():
+                    val = v
+                    break
+        if val is not None:
+            expanded = expanded.replace(m.group(0), val)
+    # Also handle $PWD or %CD% explicitly if not in os.environ
+    if "$PWD" in expanded and "PWD" not in os.environ:
+        expanded = expanded.replace("$PWD", cwd)
+    if "${PWD}" in expanded and "PWD" not in os.environ:
+        expanded = expanded.replace("${PWD}", cwd)
+    if "%CD%" in expanded and "CD" not in os.environ:
+        expanded = expanded.replace("%CD%", cwd)
+
+    expanded = os.path.expandvars(expanded)
+
+    # 2. Check if there are still unresolved shell variables
+    unresolved_m = re.search(r"(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}|%[A-Za-z0-9_]+%)", expanded)
+    if unresolved_m:
+        # Check if explicitly anchored inside the project
+        # e.g. starts with ./ or .\ or resolves inside cwd
+        stripped = target.strip()
+        if stripped.startswith("./") or stripped.startswith(".\\"):
+            return os.path.join(cwd, expanded)
+        # If it starts with an unresolved variable, allow it
+        u_span = unresolved_m.span()
+        # If the unresolved var is at the beginning of the expanded path (or after quotes/spaces)
+        prefix = expanded[:u_span[0]].lstrip("'\"")
+        if not prefix or prefix in ("/", "\\"):
+            return None
+        # If the prefix doesn't anchor into cwd, allow it
+        cpath = _canon_path(expanded, cwd)
+        rcwd = os.path.normcase(os.path.normpath(os.path.realpath(cwd)))
+        creal = os.path.normcase(os.path.normpath(os.path.realpath(cpath)))
+        if not (creal == rcwd or creal.startswith(rcwd + os.sep)):
+            return None
+
+    return expanded
+
+
+def _principal_edit_scope(path: str, cwd: str) -> bool:
+    """True when path is a project file the principal may not write (in the repo, not in an allowed scratch root)."""
+    import server
+    import tempfile as _tempfile
+    cpath = _canon_path(path, cwd)
+    sdir = os.path.abspath(os.path.expanduser(getattr(server, "SUBWAY_DIR", "") or ""))
+    roots = [os.path.join(cwd, "scratchpad"), os.path.join(sdir, "worktrees"),
+             os.path.expanduser("~/.claude"), os.path.expanduser("~/.gemini"), "/tmp", _tempfile.gettempdir()]
+    ar = [os.path.normcase(os.path.normpath(os.path.realpath(x))) for x in roots if x]
+    creal = os.path.normcase(os.path.normpath(os.path.realpath(cpath)))
+    rcwd = os.path.normcase(os.path.normpath(os.path.realpath(cwd)))
+    in_allowed = any((creal == x or creal.startswith(x + os.sep))
+                     and not (rcwd == x or rcwd.startswith(x + os.sep)) for x in ar)
+    in_project = creal == rcwd or creal.startswith(rcwd + os.sep)
+    if not in_project:
+        cwd_common = _git_common_dir(rcwd)
+        if cwd_common and _git_common_dir(creal) == cwd_common:
+            in_project = True
+    return in_project and not in_allowed
 
 
 def resolve_read_reset(settings, provider):
@@ -374,6 +603,51 @@ def _git_common_dir(path: str) -> str:
         return ""
 
 
+def _is_own_holder(lease, ids):
+    """True when a lease belongs to one of our own identities (short ids included)."""
+    own_ids = {str(i) for i in ids if i}
+    for candidate in (lease.get("holder_id"), lease.get("holder")):
+        c = str(candidate or "")
+        if not c:
+            continue
+        for own in own_ids:
+            if c == own or c.startswith(own) or own.startswith(c):
+                return True
+    return False
+
+
+_T19_EDIT_TOOLS = (
+    "Edit", "Write", "MultiEdit", "NotebookEdit",
+    "write_file", "edit_file", "replace_file_content",
+    "multi_replace_file_content", "write_to_file",
+)
+
+
+def _load_worker_meta(worker_id: str, sdir: str) -> Dict[str, Any]:
+    if not worker_id or not sdir:
+        return {}
+    path = os.path.join(sdir, "workers", f"{worker_id}.json")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _is_independent_thread(worker_id: str) -> bool:
+    """True when worker meta marks this as an independent (principal-equal) thread. Never raises."""
+    try:
+        import server
+        import subway_home
+        sdir = os.path.abspath(os.path.expanduser(
+            getattr(server, "SUBWAY_DIR", "") or subway_home.subway_dir()))
+        meta = _load_worker_meta(worker_id, sdir)
+        return bool(isinstance(meta, dict) and meta.get("thread_kind") == "independent")
+    except Exception:
+        return False
+
+
 def hook_guard(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Claude Code & Antigravity PreToolUse hook: deny an edit to a file another agent holds a lease on, or stop if chat budget reached."""
     import server
@@ -431,6 +705,10 @@ def hook_guard(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     cwd = os.path.abspath(str(event.get("cwd") or default_ws or os.getcwd()))
 
     principal = os.environ.get("SUBWAY_WORKER") != "1"
+    if not principal:
+        _wid = os.environ.get("SUBWAY_WORKER_ID", "").strip()
+        if _wid and _is_independent_thread(_wid):
+            principal = True
     if principal:
         enabled, max_reads, mcp_read_tools, read_budget = _principal_settings()
         if enabled:
@@ -440,27 +718,27 @@ def hook_guard(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             # completely ungated before (B7b coupling to the guard enable is tested intent).
             if tool_name in ("Edit", "Write", "MultiEdit", "NotebookEdit", "write_file", "edit_file",
                              "edit", "write") and isinstance(_fp, str) and _fp:
-                cpath = _canon_path(_fp, cwd)
-                sdir = os.path.abspath(os.path.expanduser(getattr(server, "SUBWAY_DIR", "") or ""))
-                import tempfile as _tempfile
-                roots = [os.path.join(cwd, "scratchpad"), os.path.join(sdir, "worktrees"),
-                         os.path.expanduser("~/.claude"), os.path.expanduser("~/.gemini"), "/tmp", _tempfile.gettempdir()]
-                ar = [os.path.normcase(os.path.normpath(os.path.realpath(x))) for x in roots if x]
-                creal = os.path.normcase(os.path.normpath(os.path.realpath(cpath)))
-                rcwd = os.path.normcase(os.path.normpath(os.path.realpath(cwd)))
-                in_allowed = any((creal == x or creal.startswith(x + os.sep))
-                                 and not (rcwd == x or rcwd.startswith(x + os.sep)) for x in ar)
-                in_project = creal == rcwd or creal.startswith(rcwd + os.sep)
-                if not in_project:
-                    cwd_common = _git_common_dir(rcwd)
-                    if cwd_common and _git_common_dir(creal) == cwd_common:
-                        in_project = True
-                if in_project and not in_allowed:
+                if _principal_edit_scope(_fp, cwd):
                     small = _principal_small_edit_lines()
                     n = _edit_line_count(tool_name, tool_input) if small else -1
                     if not (0 <= n <= small):
                         extra = f" Small edits up to {small} changed lines are allowed; this one changes {n}." if small and n > small else ""
                         return _deny("Principal hands off: your chat does not edit project files. Spin a worker (spin_worker) with the exact edit." + extra)
+                    cap = _principal_turn_edit_lines()
+                    if cap and n > 0:
+                        total = _turn_edits(sid, add=n)
+                        if total > cap:
+                            _turn_edits(sid, add=-n)
+                            return _deny(f"Principal hands off: this turn has changed {total} lines across small edits (cap {cap}). Spin a worker for the rest.")
+            _shell_cmd = tool_input.get("CommandLine") or tool_input.get("command")
+            if tool_name in _SHELL_TOOLS and isinstance(_shell_cmd, str):
+                for _raw_t in _shell_write_targets(_shell_cmd):
+                    _t = _resolve_shell_target(_raw_t, cwd)
+                    if _t is not None and _principal_edit_scope(_t, cwd):
+                        small = _principal_small_edit_lines()
+                        hint = f" (up to {small} lines)" if small else ""
+                        return _deny("Principal hands off: shell writes into project files count as edits. "
+                                     f"Use Edit for small edits{hint}, or spin a worker with spin_worker.")
             _cmd_val = tool_input.get("CommandLine") or tool_input.get("command")
             _exempt_cmd = (
                 tool_name in ("Bash", "run_command")
@@ -544,7 +822,10 @@ def hook_guard(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         wreal = os.path.normcase(os.path.normpath(os.path.join(sreal, "worktrees")))
         in_worktrees = (cpath == wdir or cpath.startswith(wdir + os.sep)
                         or real_cpath == wreal or real_cpath.startswith(wreal + os.sep))
-        if not in_worktrees and (cpath == sdir or cpath.startswith(sdir + os.sep)
+        mreal = os.path.normcase(os.path.normpath(os.path.join(sreal, "hub_media")))
+        in_media = (real_cpath == mreal or real_cpath.startswith(mreal + os.sep))
+        media_read = in_media and tool_name in ("Read", "view_file", "read_file")
+        if not in_worktrees and not media_read and (cpath == sdir or cpath.startswith(sdir + os.sep)
                 or real_cpath == sreal or real_cpath.startswith(sreal + os.sep)):
             return _deny("Subway's state files are the user's to change.")
         if os.environ.get("SUBWAY_SANDBOX_EXEC") == "os" and os.environ.get("SUBWAY_SANDBOX_WORKTREE"):
@@ -574,6 +855,60 @@ def hook_guard(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
                 if (real_cpath == home_real or real_cpath.startswith(home_real + os.sep)) and not (in_wt or _in_roots(real_cpath, read_roots)):
                     return _deny("[SANDBOX] read outside worktree denied")
+
+    # T19 live guards: least-tools, least-files, test-weakening for workers.
+    wid = os.environ.get("SUBWAY_WORKER_ID", "").strip()
+    if wid and not principal:
+        sdir_base = os.path.abspath(os.path.expanduser(getattr(server, "SUBWAY_DIR", "") or subway_home.subway_dir()))
+        wmeta = _load_worker_meta(wid, sdir_base)
+        # Least-tools
+        if isinstance(wmeta.get("allowed_tools"), list) and wmeta["allowed_tools"] and tool_name not in wmeta["allowed_tools"]:
+            return _deny(f"Least-tools policy: tool '{tool_name}' not in allowed_tools for worker {wid}")
+        if isinstance(wmeta.get("disallowed_tools"), list) and tool_name in wmeta["disallowed_tools"]:
+            return _deny(f"Least-tools policy: tool '{tool_name}' is disallowed for worker {wid}")
+        # Least-files
+        if tool_name in _T19_EDIT_TOOLS and filepath and isinstance(filepath, str):
+            eff_cpath = cpath or os.path.normcase(os.path.normpath(_canon_path(filepath, cwd)))
+            allowed = wmeta.get("allowed_files") or wmeta.get("target_files")
+            if isinstance(allowed, list) and allowed:
+                allowed_set = {os.path.normcase(os.path.normpath(_canon_path(str(f), cwd))) for f in allowed if f}
+                if eff_cpath not in allowed_set:
+                    return _deny(f"Least-files policy: worker {wid} is restricted to {allowed}; attempted edit on {filepath}")
+        # Live test-weakening / falsifier guard
+        if tool_name in _T19_EDIT_TOOLS and filepath and isinstance(filepath, str) and not wmeta.get("allow_test_edits"):
+            eff_cpath = cpath or os.path.normcase(os.path.normpath(_canon_path(filepath, cwd)))
+            try:
+                import test_guard
+                if test_guard._is_test_file(eff_cpath) and os.path.isfile(eff_cpath):
+                    with open(eff_cpath, "r", encoding="utf-8", errors="replace") as fh:
+                        cur_text = fh.read()
+                    old_text = None
+                    new_text = None
+                    if tool_name in ("Edit", "edit_file", "replace_file_content"):
+                        old_s = tool_input.get("old_string")
+                        new_s = tool_input.get("new_string")
+                        if not (isinstance(old_s, str) and isinstance(new_s, str)):
+                            old_s = tool_input.get("Target")
+                            new_s = tool_input.get("Replacement")
+                        if not (isinstance(old_s, str) and isinstance(new_s, str)):
+                            old_s = tool_input.get("TargetContent")
+                            new_s = tool_input.get("ReplacementContent")
+                        if isinstance(old_s, str) and isinstance(new_s, str):
+                            old_text = cur_text
+                            if old_s in cur_text:
+                                new_text = cur_text.replace(old_s, new_s, 1)
+                            else:
+                                old_text, new_text = old_s, new_s
+                    elif tool_name in ("Write", "write_file", "write_to_file"):
+                        content = tool_input.get("content") or tool_input.get("Content") or tool_input.get("CodeContent")
+                        if isinstance(content, str):
+                            old_text, new_text = cur_text, content
+                    if old_text is not None and new_text is not None:
+                        reasons = test_guard.weakened_edit(old_text, new_text, eff_cpath)
+                        if reasons:
+                            return _deny("Test falsifier guard: worker may not weaken or stub existing tests: " + "; ".join(reasons))
+            except Exception:
+                pass
 
     # 62b chat branches: a chat with its own branch edits only its worktree; with chat_branch_auto on, a second
     # chat editing a tree another chat is editing must take a branch first.
@@ -696,6 +1031,15 @@ def hook_guard(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     if not filepath or not isinstance(filepath, str):
         return _allow()
+    _LEASE_READ_TOOLS = (
+        "Read", "read_file", "view_file", "view_file_outline", "view_code_item",
+        "Grep", "Glob", "grep_search", "find_by_name", "list_dir",
+        "read", "grep", "glob", "ls", "find",
+    )
+    if tool_name in _LEASE_READ_TOOLS or (
+        tool_name.startswith("mcp__") and any(k in tool_name.lower() for k in ("read", "outline", "slice", "locate", "search", "list"))
+    ):
+        return _allow()
     if cpath is None:
         cpath = os.path.normcase(os.path.normpath(_canon_path(filepath, cwd)))
     locks_data = load_locks()["locks"]
@@ -712,10 +1056,12 @@ def hook_guard(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     prefix = f"{cpath}::"
     sym_leases = {k: v for k, v in locks_data.items() if os.path.normcase(os.path.normpath(k.split("::", 1)[0])) + "::" == prefix and "::" in k}
-    if not lease and sym_leases:
+    _SYMBOL_EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "write_to_file")
+    if not lease and sym_leases and tool_name in _SYMBOL_EDIT_TOOLS:
+        own_ids = [sid, os.environ.get("SUBWAY_WORKER_ID", "")]
         other_sym_leases = [
             v for v in sym_leases.values()
-            if v.get("holder_id") != sid and v.get("holder") != sid
+            if not _is_own_holder(v, own_ids)
         ]
         if other_sym_leases:
             old_string = tool_input.get("old_string") or tool_input.get("Target") if isinstance(tool_input, dict) else None
@@ -735,8 +1081,10 @@ def hook_guard(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                                      f"Cannot modify this function.")
 
     if not lease and not sym_leases and tool_name in ("Edit", "Write", "MultiEdit", "NotebookEdit", "write_file", "edit_file"):
-        t_claim_file(filepath=filepath, holder=sid, duration_seconds=300,
-                     purpose="auto-claimed on first edit", project_dir=cwd)
+        from cli_tools.locks import _is_within_project
+        if _is_within_project(cpath or filepath, cwd):
+            t_claim_file(filepath=filepath, holder=sid, duration_seconds=300,
+                         purpose="auto-claimed on first edit", project_dir=cwd)
     return _allow()
 
 

@@ -36,7 +36,7 @@ APPS = [
 ]
 
 _BY_ID = {a["id"]: a for a in APPS}
-_UNSUPPORTED_REASON = "Needs macOS (Reminders and Calendar use EventKit)"
+_UNSUPPORTED_REASON = "Needs macOS (app connections use AppleScript)"
 
 
 def _load_state() -> Dict[str, Any]:
@@ -111,7 +111,7 @@ def discover_apps(platform: Optional[str] = None) -> List[Dict[str, Any]]:
                     pass
             if not name:
                 name = app_path.stem
-            name = str(name).strip()
+            name = _strip_direction_marks(str(name))
             if not name:
                 continue
             app_id = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
@@ -122,14 +122,16 @@ def discover_apps(platform: Optional[str] = None) -> List[Dict[str, Any]]:
             if app_id in _BY_ID:
                 items.append(_app_view(_BY_ID[app_id], state.get(app_id)))
             else:
+                entry = state.get(app_id)
+                connected_at = entry.get("connected_at") if isinstance(entry, dict) else None
                 items.append({
                     "id": app_id,
                     "name": name,
                     "icon": "",
                     "platform": "darwin",
-                    "status": "available",
+                    "status": "connected" if connected_at else "not_connected",
                     "reason": "",
-                    "connected_at": None,
+                    "connected_at": connected_at,
                 })
 
         seen_ids = {x["id"] for x in items}
@@ -297,8 +299,44 @@ def list_apps() -> list:
     return apps
 
 
-def connect(app_id: str) -> Dict[str, Any]:
+def _strip_direction_marks(value: str) -> str:
+    for code in (0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+                 0x2066, 0x2067, 0x2068, 0x2069, 0xFEFF):
+        value = value.replace(chr(code), "")
+    return value.strip()
+
+
+def _resolve_app(app_id: str) -> Optional[dict]:
     app = _BY_ID.get(app_id)
+    if app:
+        return app
+    needle = str(app_id or "").strip().lower()
+    if not needle:
+        return None
+    try:
+        apps = discover_apps()
+    except Exception:
+        return None
+    for candidate in apps:
+        if not isinstance(candidate, dict):
+            continue
+        cid = str(candidate.get("id") or "").lower()
+        name = _strip_direction_marks(str(candidate.get("name") or ""))
+        if needle == cid or needle == name.lower():
+            esc_name = name.replace(chr(92), chr(92) * 2).replace(chr(34), chr(92) + chr(34))
+            return {
+                "id": candidate.get("id"),
+                "name": name,
+                "icon": candidate.get("icon") or "",
+                "platform": "macos",
+                "roadmap": "",
+                "probe": 'tell application "' + esc_name + '" to get name',
+            }
+    return None
+
+
+def connect(app_id: str) -> Dict[str, Any]:
+    app = _resolve_app(app_id)
     if not app:
         return {"ok": False, "error": f"unknown app: {app_id}"}
     if sys.platform != "darwin":
@@ -345,7 +383,7 @@ def connect(app_id: str) -> Dict[str, Any]:
 
 
 def disconnect(app_id: str) -> Dict[str, Any]:
-    app = _BY_ID.get(app_id)
+    app = _resolve_app(app_id)
     if not app:
         return {"ok": False, "error": f"unknown app: {app_id}"}
     state = _load_state()
@@ -358,7 +396,7 @@ def disconnect(app_id: str) -> Dict[str, Any]:
 
 def app_state(app_id: str) -> tuple[bool, str]:
     """Return (available, reason) for a macOS app connector."""
-    app = _BY_ID.get(app_id)
+    app = _resolve_app(app_id)
     if not app:
         return False, f"unknown app: {app_id}"
     if sys.platform != "darwin":
@@ -478,17 +516,20 @@ def check_calendar_event_starts(cond: Dict[str, Any], now: Optional[float] = Non
     return False, "No upcoming calendar events matching filter", {}
 
 
-def run_action(app_id: str, action: str = "run", script: str = "", title: str = "", date: str = "", notes: str = "", list_name: str = "") -> Dict[str, Any]:
+def run_action(app_id: str, action: str = "run", script: str = "", title: str = "", date: str = "", notes: str = "", list_name: str = "", foreground: bool = False, uri: str = "", restart: bool = False) -> Dict[str, Any]:
     """Run a headless action against a discovered app (Subway app_action MCP tool).
 
     Governed by config.json -> apps_headless_mode (off | connected_only | on).
     Shell execution from inside an AppleScript snippet is always blocked.
+    When foreground is True, skip background mode and activate the app afterwards.
     """
     try:
         cfg = server._load_json("config.json")
         mode = cfg.get("apps_headless_mode", "connected_only") if isinstance(cfg, dict) else "connected_only"
+        background = cfg.get("apps_background", True) if isinstance(cfg, dict) else True
     except Exception:
         mode = "connected_only"
+        background = True
     if mode == "off":
         return {"ok": False, "error": "headless app actions disabled (apps_headless_mode=off)"}
 
@@ -505,8 +546,10 @@ def run_action(app_id: str, action: str = "run", script: str = "", title: str = 
         cid = str(candidate.get("id") or "").lower()
         cname = str(candidate.get("name") or "").lower()
         if needle and needle in (cid, cname):
-            app = candidate
-            break
+            if app is None or candidate.get("status") == "connected":
+                app = candidate
+            if app.get("status") == "connected":
+                break
     if app is None:
         return {"ok": False, "error": f"app not found: {app_id}"}
 
@@ -516,12 +559,19 @@ def run_action(app_id: str, action: str = "run", script: str = "", title: str = 
     if script and re.search(r"\bdo\s+shell\s+script\b", script, re.I):
         return {"ok": False, "error": "shell execution inside app_action script is not allowed"}
 
+    if app.get("id") == "spotify" and action in (
+        "play_uri", "queue", "pause", "resume", "next", "previous",
+        "now_playing", "queue_list",
+    ):
+        from hud_server import spotify_cdp
+        return spotify_cdp.perform(action, uri=(uri or script), restart=restart, foreground=foreground)
+
     def _esc(value: Any) -> str:
         return str(value or "").replace("\\", "\\\\").replace('"', '\\"')
 
-    def _run(argv: List[str]) -> Dict[str, Any]:
+    def _run(argv: List[str], timeout: int = 30) -> Dict[str, Any]:
         try:
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
         except Exception as exc:
             return {"ok": False, "error": f"failed to run app action: {exc}"}
         ok = proc.returncode == 0
@@ -535,21 +585,112 @@ def run_action(app_id: str, action: str = "run", script: str = "", title: str = 
             result["error"] = result["stderr"]
         return result
 
+    _frontmost_script = (
+        'tell application "System Events" to get bundle identifier of '
+        'first application process whose frontmost is true'
+    )
+
+    def _frontmost_bundle() -> str:
+        """Return the frontmost app's bundle id, or "" when it cannot be read."""
+        try:
+            proc = subprocess.run(
+                ["osascript", "-e", _frontmost_script],
+                capture_output=True, text=True, timeout=5,
+            )
+        except Exception:
+            return ""
+        if proc.returncode != 0:
+            return ""
+        return (proc.stdout or "").strip()
+
+    def _run_foreground(argv: List[str]) -> Dict[str, Any]:
+        """Run an action normally, then bring the app to the front on purpose."""
+        result = _run(argv)
+        activate = 'tell application "' + _esc(app["name"]) + '" to activate'
+        try:
+            subprocess.run(
+                ["osascript", "-e", activate],
+                capture_output=True, text=True, timeout=5,
+            )
+        except Exception:
+            pass
+        return result
+
+    def _run_bg(argv: List[str]) -> Dict[str, Any]:
+        """Run an action without moving the user's screen (darwin, background mode)."""
+        if sys.platform != "darwin" or not background or action == "open":
+            return _run(argv)
+        original = _frontmost_bundle()
+        launched = False
+        try:
+            proc = subprocess.run(
+                ["pgrep", "-x", app["name"]],
+                capture_output=True, text=True, timeout=5,
+            )
+            if proc.returncode != 0:
+                subprocess.run(
+                    ["open", "-g", "-j", "-a", app["name"]],
+                    capture_output=True, text=True, timeout=5,
+                )
+                launched = True
+        except Exception:
+            pass
+        result = _run(argv, 60 if launched else 30)
+        if original:
+            try:
+                current = _frontmost_bundle()
+            except Exception:
+                current = original
+            if current != original:
+                restore = 'tell application id "' + original.replace('"', '\\"') + '" to activate'
+                try:
+                    subprocess.run(
+                        ["osascript", "-e", restore],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                except Exception:
+                    pass
+        return result
+
+    dispatch = _run_foreground if foreground else _run_bg
+
     if sys.platform == "darwin":
         if action == "open" and not script:
-            return _run(["open", "-a", app["name"]])
+            if foreground:
+                return _run(["open", "-a", app["name"]])
+            return _run(["open", "-g", "-j", "-a", app["name"]])
         if app.get("id") == "calendar" and action in ("create_event", "add_event") and title and not script:
-            start_expr = ('date "' + _esc(date) + '"') if date else "current date"
-            ap = "\n".join([
-                'set evTitle to "' + _esc(title) + '"',
-                'set evNotes to "' + _esc(notes) + '"',
-                "set startDate to " + start_expr,
-                "set endDate to startDate + 1 * hours",
-                'tell application "Calendar"',
-                "  make new event with properties {summary:evTitle, description:evNotes, start date:startDate, end date:endDate}",
-                "end tell",
-            ])
-            return _run(["osascript", "-e", ap])
+            date_parts = ["set startDate to current date"]
+            if date:
+                from datetime import datetime
+                try:
+                    dt = datetime.fromisoformat(date.strip())
+                except ValueError:
+                    return {"ok": False, "error": "date must be ISO format, e.g. 2026-11-23T09:00"}
+                date_parts = [
+                    "set startDate to current date",
+                    "set day of startDate to 1",
+                    "set year of startDate to " + str(dt.year),
+                    "set month of startDate to " + str(dt.month),
+                    "set day of startDate to " + str(dt.day),
+                    "set hours of startDate to " + str(dt.hour),
+                    "set minutes of startDate to " + str(dt.minute),
+                    "set seconds of startDate to 0",
+                ]
+            target_expr = ('calendar "' + _esc(list_name) + '"') if list_name else "first calendar whose writable is true"
+            ap = "\n".join(
+                date_parts
+                + [
+                    'set evTitle to "' + _esc(title) + '"',
+                    'set evNotes to "' + _esc(notes) + '"',
+                    "set endDate to startDate + 1 * hours",
+                    'tell application "Calendar"',
+                    "  set targetCal to " + target_expr,
+                    "  make new event at end of events of targetCal with properties {summary:evTitle, description:evNotes, start date:startDate, end date:endDate}",
+                    "end tell",
+                ]
+            )
+            return dispatch(["osascript", "-e", ap])
         if app.get("id") == "reminders" and action in ("create_reminder", "add_reminder") and title and not script:
             target = ('list "' + _esc(list_name) + '"') if list_name else "default list"
             ap = "\n".join([
@@ -559,9 +700,9 @@ def run_action(app_id: str, action: str = "run", script: str = "", title: str = 
                 "  make new reminder at " + target + " with properties {name:rmTitle, body:rmNotes}",
                 "end tell",
             ])
-            return _run(["osascript", "-e", ap])
+            return dispatch(["osascript", "-e", ap])
         if script:
-            return _run(["osascript", "-e", script])
+            return dispatch(["osascript", "-e", script])
         return {"ok": False, "error": "provide action='open'|'create_event'|'create_reminder' or an AppleScript snippet"}
 
     if action == "open":

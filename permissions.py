@@ -56,15 +56,8 @@ import server as _s
 def get_permission_mode(thread_id: str = "") -> str:
     """The effective mode for a thread (a chat id or worker id): its own override if set, else the
     universal default. Oversight unless the user chose otherwise."""
-    thread_id = str(thread_id or "").strip()
-    if thread_id:
-        override = _s._load_json("thread_settings.json").get(thread_id)
-        if isinstance(override, dict):
-            mode = override.get("permission_mode")
-            if mode in _s.PERMISSION_MODES:
-                return mode
-    mode = _s._load_json("config.json").get("permission_mode")
-    return mode if mode in _s.PERMISSION_MODES else "ask"
+    import settings_layers  # chat > project > device
+    return settings_layers.get_setting("permission_mode", str(thread_id or "").strip(), default="ask")
 
 
 def set_permission_mode(mode: str, thread_id: str = "") -> str:
@@ -109,15 +102,8 @@ def get_terminal_mode(thread_id: str = "") -> str:
     """How run_terminal treats requests from a thread: its own terminal override if set, else
     the universal terminal mode. Independent of the worker permission mode: terminal commands
     keep asking unless the user chose a terminal mode on purpose."""
-    thread_id = str(thread_id or "").strip()
-    if thread_id:
-        override = _s._load_json("thread_settings.json").get(thread_id)
-        if isinstance(override, dict):
-            mode = override.get("terminal_mode")
-            if mode in _s.PERMISSION_MODES:
-                return mode
-    mode = _s._load_json("config.json").get("terminal_mode")
-    return mode if mode in _s.PERMISSION_MODES else "ask"
+    import settings_layers  # chat > project > device
+    return settings_layers.get_setting("terminal_mode", str(thread_id or "").strip(), default="ask")
 
 
 def set_terminal_mode(mode: str, thread_id: str = "") -> str:
@@ -213,19 +199,62 @@ def _perm_file(request_id: str) -> str:
     return os.path.join(_s._perm_dir(), f"{request_id}.json")
 
 
+_SETTLED_INDEX = ".settled.json"
+_settled_mem: Dict[str, Any] = {"dir": "", "names": set()}
+_settled_lock = threading.Lock()
+
+
+def _settled_names(pdir: str) -> set:
+    """Names of request files already answered or expired. A request is only ever written as
+    "pending" when it is created under a fresh random id, so once settled it never needs reading
+    again; the index survives restarts so a cold /api/status does not parse every old request."""
+    with _settled_lock:
+        if _settled_mem["dir"] != pdir:
+            names: set = set()
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                with open(os.path.join(pdir, _SETTLED_INDEX), "r", encoding="utf-8") as f:
+                    names = set(json.load(f).get("names") or [])
+            _settled_mem.update(dir=pdir, names=names)
+        return set(_settled_mem["names"])
+
+
+def _remember_settled(pdir: str, new: set, present: set) -> None:
+    with _settled_lock:
+        names = (set(_settled_mem["names"]) | new) & present  # drop names whose files were cleaned up
+        _settled_mem.update(dir=pdir, names=names)
+    fp = os.path.join(pdir, _SETTLED_INDEX)
+    with contextlib.suppress(OSError):
+        tmp = f"{fp}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"names": sorted(names)}, f)
+        os.replace(tmp, fp)
+
+
 def _pending_permissions(worker_id: str = "", station: str = "", now: Optional[float] = None) -> List[Dict[str, Any]]:
     out = []
     now_val = time.time() if now is None else now
-    for fp in glob.glob(os.path.join(_s._perm_dir(), "perm_*.json")):
+    pdir = _s._perm_dir()
+    settled = _settled_names(pdir)
+    present: set = set()
+    newly: set = set()
+    for fp in glob.glob(os.path.join(pdir, "perm_*.json")):
+        name = os.path.basename(fp)
+        present.add(name)
+        if name in settled:
+            continue
         with contextlib.suppress(OSError, ValueError):
             with open(fp, "r", encoding="utf-8") as f:
                 r = json.load(f)
-            if r.get("status") == "pending" and (not worker_id or r.get("worker_id") == worker_id) \
+            expires_at = r.get("expires_at")
+            expired = expires_at is not None and now_val >= expires_at
+            if r.get("status") != "pending" or expired:
+                newly.add(name)
+                continue
+            if (not worker_id or r.get("worker_id") == worker_id) \
                     and (not station or r.get("launched_by") == station):
-                expires_at = r.get("expires_at")
-                if expires_at is not None and now_val >= expires_at:
-                    continue
                 out.append(r)
+    if newly or (settled - present):
+        _remember_settled(pdir, newly, present)
     return sorted(out, key=lambda r: r.get("created_at", 0))
 
 
@@ -503,6 +532,34 @@ def _packet_reread_denial(meta: Dict[str, Any], tool: str, detail: Any, kind: st
     return None
 
 
+def _emit_permission_manifest(rec: Dict[str, Any], action: str, mode: str = "ask", who_id: str = "") -> None:
+    try:
+        thread_id = str(rec.get("thread_root") or rec.get("launched_by") or rec.get("worker_id") or "main")
+        who = {"kind": "station", "id": str(who_id), "verified": True} if who_id else None
+        block = {
+            "type": "permission",
+            "entity_id": str(rec.get("id") or ""),
+            "action": str(action),
+            "target_id": str(rec.get("worker_id") or rec.get("launched_by") or ""),
+            "tool": str(rec.get("tool") or ""),
+            "command": str(rec.get("detail") or "")[:300],
+            "decision": rec.get("decision") or None,
+            "who": who,
+            "mode": str(mode or "ask"),
+        }
+        import manifest.envelope
+        import manifest.store
+
+        ev = manifest.envelope.make_envelope(
+            thread=thread_id,
+            provider="subway",
+            block=block,
+        )
+        manifest.store.append_event(thread_id, ev, base_dir=getattr(_s, "SUBWAY_DIR", None))
+    except Exception:
+        pass
+
+
 def request_permission(meta: Dict[str, Any], tool: str, detail: str, rules: Optional[List[str]] = None,
                        raw_input: Any = None, expires_at: Optional[float] = None) -> str:
     """Queue a question for the user, and tell the window that launched this worker."""
@@ -512,7 +569,8 @@ def request_permission(meta: Dict[str, Any], tool: str, detail: str, rules: Opti
               or _s._large_file_read_denial(meta, tool, raw_input or detail))
     rec = {"id": rid, "worker_id": meta["id"], "role": meta.get("role"), "provider": meta.get("provider"),
            "tool": tool, "detail": detail, "rules": rules or [], "status": "pending",
-           "launched_by": meta.get("launched_by"), "created_at": time.time(), "expires_at": expires_at}
+           "launched_by": meta.get("launched_by"), "created_at": time.time(), "expires_at": expires_at,
+           "thread_root": meta.get("thread_root") or "", "mode": meta.get("permission_mode") or "ask"}
     _s._write_json_atomic(_s._perm_file(rid), rec)
     _s._thread_record(meta.get("thread_root") or _s._thread_root_for_caller(meta["id"]), "permission_asked", meta["id"],
                    data={"request_id": rid, "tool": tool, "detail": "[redacted]"})
@@ -530,23 +588,18 @@ def request_permission(meta: Dict[str, Any], tool: str, detail: str, rules: Opti
 
     wid = str(meta.get("id") or "")
     parent_id = str(meta.get("parent_id") or "")
-    thread_mode = ""
-    if wid:
-        t_override = _s._load_json("thread_settings.json").get(wid)
-        if isinstance(t_override, dict) and t_override.get("permission_mode") in _s.PERMISSION_MODES:
-            thread_mode = t_override["permission_mode"]
-    cfg_mode = _s._load_json("config.json").get("permission_mode")
-    if thread_mode:
-        eff_mode = thread_mode
-    elif cfg_mode in _s.PERMISSION_MODES:
-        eff_mode = cfg_mode
-    else:
-        eff_mode = meta.get("permission_mode") or "ask"
+    import settings_layers  # chat > project > device, the same resolver every reader uses
+    eff_mode = settings_layers.get_setting("permission_mode", wid, str(meta.get("project_dir") or ""),
+                                           default=meta.get("permission_mode") or "ask")
 
     if parent_id:
         parent_mode = get_permission_mode(parent_id)
         if _s._PERMISSION_RANK.get(eff_mode, 0) > _s._PERMISSION_RANK.get(parent_mode, 0):
             eff_mode = parent_mode
+
+    rec["mode"] = eff_mode
+    _s._write_json_atomic(_s._perm_file(rid), rec)
+    _emit_permission_manifest(rec, "request", mode=eff_mode)
 
     if tool != "run_terminal" and eff_mode == "auto_approve" and not publish_delete:
         # The user chose to auto-approve everything: keep the record, but never ask or alert them.
@@ -589,6 +642,7 @@ def _answer_permission(rid: str, decision: str, answered_by: str, denial_reason:
         if denial_reason:
             rec["denial_reason"] = denial_reason
         _s._write_json_atomic(_s._perm_file(rid), rec)
+    _emit_permission_manifest(rec, "answer", mode=rec.get("mode", "ask"), who_id=answered_by)
     _perm_node = str(rec.get("worker_id") or rec.get("launched_by") or "")
     _s._thread_record(_s._thread_root_for_caller(_perm_node), "permission_answered", _perm_node, data={
         "request_id": rid, "decision": decision, "answered_by": answered_by})

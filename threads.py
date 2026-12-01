@@ -28,10 +28,11 @@ KINDS = {
     "escalated", "permission_asked", "permission_answered", "note", "terminal_run",
     "forked", "resumed", "rewound",
     "reviewed", "briefed", "handed_off", "waited_on", "merged",
+    "split", "parked", "shadow", "principal_transfer",
 }
 RECORD_KINDS = KINDS
 EDGE_KINDS = {"spawned", "followed", "rerouted", "note", "terminal_run", "forked", "resumed", "rewound",
-              "reviewed", "briefed", "handed_off", "waited_on", "merged"}
+              "reviewed", "briefed", "handed_off", "waited_on", "merged", "split", "shadow"}
 
 STRING_CAP = 500
 LIST_CAP = 50
@@ -191,6 +192,16 @@ def record_edge(*args: Any, **kwargs: Any) -> Dict[str, Any]:
         "at": ts,
         "data": detail or {},
     }
+
+
+def merged_edge(parent_thread: str, upstream_wids: list[str]) -> None:
+    """Record one ``merged`` edge from the fan-in thread to each upstream worker.
+
+    Used when a fan-in barrier consumes several upstream results so the thread
+    graph shows every contributing worker without launching a follow-up for each.
+    """
+    for wid in upstream_wids:
+        record_edge(parent_thread, wid, kind="merged")
 
 
 def _read_lines(path: str) -> List[Dict[str, Any]]:

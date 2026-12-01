@@ -1,5 +1,70 @@
 # Changelog
 
+## 1.4.0 - 2026-12-01
+
+### Added
+- **Thread settings with inheritance**: The thread settings sheet shows each setting's effective value and where it comes from (thread, project, or device), and lets you set default provider, model, split at compaction, worker budget, auto-handoff, and work mode.
+- **Thread work modes**: Threads and workers can run in plan, explore, or build mode; a thread's choice falls back to the project or device setting.
+- **Split at compaction and continuation chats**: When a chat reaches its compaction point, Subway can split into a continuation chat, keep context moving, and close split threads once they are done.
+- **Fork and rewind from chat messages**: Chats can be forked from a message or rewound to an earlier point, with forks opening beside their source chat and clearer errors when a fork cannot be created.
+- **Native and child thread improvements**: Independent threads start as native chats, child threads appear in a tray beside their parent, and thread actions keep principal transfer, handback, and project context.
+- **Task board details and imports**: Tasks support free-text details, native task lists import read-only from supported providers, and tasks can be fetched individually for plan notes.
+- **Task board sharing**: The task board can be shared as markdown, and linked stations with the right grant can read shared tasks without task details.
+- **HUD gallery and media views**: A Gallery page and per-chat Media tab show media, files, and links across providers, including screenshots pasted into chats.
+- **Artifact and image previews**: Composer, Media, and Gallery items open in a lightbox; artifact cards show preview/code tabs and can open supported files in the machine's default app.
+- **HUD Skills page**: Skills are browsable by agent or category, show usage, include a Try action, and are exposed through the skill picker.
+- **HUD landing and diff views**: The HUD adds landing and diff views for reviewing changes, including side-by-side or inline patch rendering where available.
+- **Project scope in settings**: A project/device scope control lets layered settings be saved for the current project or the device, with project-scoped rows clearly labeled.
+- **Composer multi-target send**: One message can send lines to multiple chats with per-line delivery status, and `@new` targets can start chats on a chosen provider.
+- **Composer follow-up context**: Follow-up messages to an existing chat or thread carry the composer's selected skills, MCP picks, and code packets.
+- **Busy chat queue**: Messages sent while a chat is still replying are queued and delivered when the reply ends instead of being refused.
+- **Composer recall and undo**: Up/Down arrows recall sent messages, and undo/redo steps through word, paste, or selection groups in the composer.
+- **Slash command discovery**: The composer discovers provider slash commands, caches them, and shows HUD links for terminal-only screens when needed.
+- **File and chat pickers**: The composer can list project files with `#` and load chats on demand with `@`.
+- **Chat blocks**: every turn renders as typed blocks instead of plain text. Tool-call cards per tool (Bash, Edit with a red/green diff, Read, Grep, web, MCP, subagents) with their results; thinking; plans and task lists; question cards with selectable answers; permission prompts; code blocks with copy; attachments, media and artifacts with preview/code tabs; side-by-side or inline diffs.
+- **Subway activity blocks**: handoffs between providers, principal changes, worker launches and reports, delegation and routing decisions, thread spawn and lifecycle, splits at compaction, iterations, lanes and landings, file locks, mail and schedule items, wake events, queue items, guard stops, budget marks, borrowed skills and Code Mode runs each get their own card in the chat.
+- **Live steps for Cursor, Devin, and Codex**: Headless runs stream thinking, text, and tool calls into the HUD as they happen.
+- **Provider live tool and question cards**: Tool calls render as cards across providers, including uncovered tool names and agent question prompts with selectable answers.
+- **Provider swap in one conversation**: A conversation can switch providers while staying in one HUD tab, with recent context handed to the new provider.
+- **Live token streaming**: Chat replies stream token by token into the HUD instead of appearing only after the turn finishes.
+- **Background continue for OpenCode and Claude**: OpenCode and Claude chats can continue in the background from the HUD without requiring an interactive terminal window.
+- **Stop running provider turns**: The composer send button becomes Stop while a chat is mid-turn, and the HUD can stop a stuck provider run.
+- **Copilot inline completion tools**: Copilot inline completion can run through the language server, with status, sign-in, and replacement-range support.
+- **Model and provider discovery**: The composer shows dynamic provider/model choices, including discovered Cursor, Codex, and Devin models and effort/family pickers where supported.
+- **Worker work modes**: Workers can run in plan, explore, or build mode, using provider-native plan modes where available and plan-only instructions otherwise.
+- **Worker `stores:read` capability**: Workers can opt in to read-only access to provider session stores through sandbox read roots.
+- **Worker supervision and recovery**: Worker supervision adds classification, lessons, self-heal signals, and thread wake handling for worker outcomes.
+- **Delegation shapes and worker topology**: Workers support richer delegation shapes, including concurrent runs, DAG/topology execution, batches, swarms, and ordered unit chains.
+- **Station links and peer collaboration**: Linked stations can share chats, coordination, files, media, and remote worker status where grants allow.
+- **Screen sharing grants**: Screen sharing supports off, snapshot, and live grants with per-session approval, viewing indicators, and audit entries.
+- **Terminals and phone pairing**: The HUD exposes shared terminal controls and device pairing flows, including tunnel-based pairing.
+- **Mobile HUD endpoints**: Mobile and remote clients gain parity-oriented endpoints for pairing, screen, terminals, peers, tasks, and manifest/event flows.
+- **OS parity across macOS, Windows, and Linux**: Skill discovery, diagnostics, local model paths, terminal blocklists, Spotify integration, and extension install/update paths cover macOS, Windows, and Linux where supported.
+- **Editor extension HUD integration**: The editor extension opens Subway in a webview panel and sidebar view, keeps the HUD alive when hidden, adds reload/open-in-browser commands, and supports editor URI handling.
+
+### Changed
+- **Layered settings resolution**: Permission, terminal, and work mode settings resolve through device, project, and chat layers, with project scope visible in settings.
+- **Chat and thread settings APIs**: Thread and project settings endpoints expose effective values, sources, and overrides for layered configuration.
+- **HUD performance and responsiveness**: Chat context reads, session counting, benchmark matching, and pending permission lookup were optimized to reduce HUD load and scan cost.
+- **HUD event and stream behavior**: Manifest/event streams, SSE reconnects, and webview-safe fetch streaming make HUD updates more reliable across sleep, reconnects, and editor webviews.
+- **Composer and chat rendering**: Chat blocks, tool cards, artifacts, citations, attachments, reasoning, and unknown block types were restyled into clearer cards.
+- **Editor extension behavior**: The HUD opens maximized with side panels hidden by default, and editor windows share link keys while avoiding unnecessary app launches on reload.
+- **Provider command routing**: Provider slash commands can route to HUD screens, and terminal-only provider screens are surfaced as HUD links.
+
+### Fixed
+- **False provider handoffs**: Sending to the provider a conversation is already on no longer creates a fake handoff or resets the principal.
+- **Queued message routing**: Queued headless messages follow the conversation's current segment/provider instead of a stale session.
+- **Devin permission handling**: Headless Devin runs use the correct smart permission mode for ask flows, and worker permission defaults are not duplicated.
+- **Scheduler mail replies**: Replying to scheduler mail acknowledges the message instead of failing when no backing chat exists.
+- **Composer webview input**: Copy, cut, paste, undo, redo, arrow recall, and image paste work reliably inside editor webviews.
+- **HUD stability and freshness**: The HUD recovers after sleep, avoids stale chat freezes from bad manifest lines, and no longer shows duplicate sent messages in normal flows.
+- **Thread and worker state honesty**: Thread registry errors, duplicate live runs, stale running states, and missing worker/chat attribution are reported more accurately.
+- **No-edit guard accuracy**: Read detection across providers and Code Mode argument mapping reduces false "no edits" stops and gives clearer stop reasons.
+- **npm package contents**: The npm package includes required top-level modules, manifest files, fork stores, and extensions needed at runtime.
+
+### Removed
+- **Legacy thread design docs**: Obsolete thread design planning documents were removed; their open items are tracked on the task board.
+
 ## 1.3.9 - 2026-11-20
 
 ### Fixed (regression audit: 20 findings, all high-severity closed)

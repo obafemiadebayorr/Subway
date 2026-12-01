@@ -62,6 +62,8 @@ def to_exchanges(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "ts": t.get("ts"),
                 "kind": role,
             }
+            if t.get("images"):
+                cur["images"] = list(t["images"])
             cur["files"].update(_s.extract_files_from_text(t["text"]))
             ex.append(cur)
         else:
@@ -172,6 +174,246 @@ def render_decisions(exchanges: List[Tuple[int, Dict[str, Any]]], max_chars: int
         out.extend(f"- `{f}`" for f in sorted(all_files)[:30])
 
     return "\n\n".join(out), last_i
+
+
+def extract_highlights(
+    exchanges: List[Tuple[int, Dict[str, Any]]],
+    track_entries: Optional[List[Dict[str, Any]]] = None,
+    max_highlights: int = 8,
+) -> Dict[str, Any]:
+    """Deterministically group a decision-mode transcript into topic clusters.
+
+    ``exchanges`` is normally ``list(enumerate(to_exchanges(turns)))``; a plain
+    list of exchange dicts is accepted too.  Clusters are formed by file-touch
+    overlap (FILE_PATH_RE via ``exchange["files"]``), keyword overlap and
+    explicit topic shifts in user prompts.  A cluster whose tail shows a
+    completion marker and no open question/failing tool is collapsed into one
+    summary line; every other cluster becomes a structured open highlight.
+
+    Zero tokens, no polling, no external calls.  Corrupt/missing inputs degrade
+    to an empty result rather than raising.
+    """
+    items = list(exchanges or [])
+    if items and isinstance(items[0], dict):
+        items = list(enumerate(items))
+    entries = list(track_entries or [])
+
+    _stop = {
+        "the", "and", "for", "with", "that", "this", "from", "have", "will",
+        "you", "your", "our", "are", "was", "were", "has", "had", "but",
+        "not", "can", "could", "should", "would", "into", "about", "them",
+        "then", "than", "also", "just", "make", "makes", "need", "needs",
+        "want", "wants", "like", "some", "more", "most", "other", "only",
+        "very", "much", "well", "been", "being", "does", "did", "doing",
+        "its", "it's", "let's", "lets", "here", "there", "what", "when",
+        "where", "which", "while", "after", "before", "because", "please",
+    }
+    _topic_shift_re = re.compile(
+        r"\b(?:new task|next task|task\s+\d+|different topic|switching to)\b",
+        re.IGNORECASE,
+    )
+    _completion_re = re.compile(
+        r"\b(?:committed|all tests pass|tests? pass|done|merged|fixed|"
+        r"completed|finished|resolved)\b",
+        re.IGNORECASE,
+    )
+    _failure_re = re.compile(
+        r"\b(?:FAILED|traceback|exit code\s*[1-9]\d*|exception|permission denied)\b",
+        re.IGNORECASE,
+    )
+    _done_when_re = re.compile(
+        r"\b(?:done when|acceptance criteria?|verify|must pass|tests? pass|"
+        r"test suite passes)\b",
+        re.IGNORECASE,
+    )
+
+    def _sentences(text: Any) -> List[str]:
+        return [p.strip(" \t-*#>") for p in re.split(r"(?<=[.!?\n])\s+", str(text or ""))]
+
+    def _keywords(text: Any) -> Set[str]:
+        return {
+            w for w in re.findall(r"[a-z][a-z0-9_]{3,}", str(text or "").lower())
+            if w not in _stop
+        }
+
+    def _files_of(e: Dict[str, Any]) -> Set[str]:
+        files = set(e.get("files") or set())
+        if not files:
+            blob = " ".join(
+                [str(e.get("user") or "")]
+                + [str(x) for x in (e.get("assistant") or [])]
+                + [str(x) for x in (e.get("tools") or [])]
+            )
+            files = set(_s.FILE_PATH_RE.findall(blob))
+        return files
+
+    def _goal_of(ces: List[Tuple[int, Dict[str, Any]]]) -> str:
+        for _i, e in ces:
+            if e.get("kind") == "summary":
+                continue
+            u = str(e.get("user") or "").strip()
+            if u:
+                return _s.one_line(u, 300)
+        return ""
+
+    def _decisions_of(ces, files):
+        out: List[str] = []
+        for _i, e in ces:
+            texts = list(e.get("thoughts") or []) + list(e.get("assistant") or [])
+            for t in texts:
+                for s in _sentences(t):
+                    if 15 < len(s) < 400 and _s.DECISION_RE.search(s):
+                        line = _s.one_line(s, 250)
+                        if line and line not in out:
+                            out.append(line)
+        if files:
+            for te in entries:
+                blob = " ".join(
+                    str(te.get(k) or "") for k in ("message", "text", "decision", "content")
+                )
+                if not any(f in blob for f in files):
+                    continue
+                for s in _sentences(blob):
+                    if 15 < len(s) < 400 and _s.DECISION_RE.search(s):
+                        line = _s.one_line(s, 250)
+                        if line and line not in out:
+                            out.append(line)
+        if not out:  # synthesize so the highlight always carries a decision
+            for _i, e in ces:
+                for t in list(e.get("assistant") or []) + list(e.get("thoughts") or []):
+                    if str(t).strip():
+                        out.append(_s.one_line(str(t), 250))
+                        break
+                if out:
+                    break
+        return out[:8]
+
+    def _questions_of(ces):
+        out: List[str] = []
+        for _i, e in ces:
+            texts = []
+            if e.get("user"):
+                texts.append(str(e["user"]))
+            texts.extend(str(a) for a in (e.get("assistant") or []))
+            for t in texts:
+                for s in _sentences(t):
+                    q = s.strip()
+                    if q.endswith("?") and 8 < len(q) < 300 and q not in out:
+                        out.append(q)
+        return out[:8]
+
+    def _done_when_of(ces, files):
+        for _i, e in reversed(ces):
+            texts = [str(a) for a in (e.get("assistant") or [])]
+            if e.get("user"):
+                texts.append(str(e["user"]))
+            for t in texts:
+                for s in _sentences(t):
+                    if _done_when_re.search(s):
+                        return _s.one_line(s, 300)
+        if files:
+            return "Verify changes in " + ", ".join(sorted(files)[:3]) + " and report back to parent thread."
+        return "Verify the work in this highlight and report back to parent thread."
+
+    # --- partition into deterministic topic clusters -----------------------
+    clusters: List[Dict[str, Any]] = []
+    for idx, raw in items:
+        e = raw if isinstance(raw, dict) else {}
+        files = _files_of(e)
+        kws = _keywords(e.get("user") or "")
+        forced = bool(_topic_shift_re.search(str(e.get("user") or "")))
+        if forced:
+            target = {"exchanges": [], "files": set(), "keywords": set()}
+            clusters.append(target)
+        else:
+            target = None
+            if files:
+                for c in reversed(clusters):
+                    if c["files"] & files:
+                        target = c
+                        break
+            if target is None and not files and kws:
+                for c in reversed(clusters):
+                    if c["keywords"] & kws:
+                        target = c
+                        break
+            if target is None:
+                if files or not clusters:
+                    target = {"exchanges": [], "files": set(), "keywords": set()}
+                    clusters.append(target)
+                else:  # file-less, keyword-less turns join the general cluster
+                    target = clusters[-1]
+        target["exchanges"].append((idx, e))
+        target["files"].update(files)
+        target["keywords"].update(kws)
+
+    finished_summary: List[str] = []
+    highlights: List[Dict[str, Any]] = []
+    for c in clusters:
+        ces = c["exchanges"]
+        if not ces:
+            continue
+        files = sorted(c["files"])[:20]
+        goal = _goal_of(ces)
+        tail = ces[-1][1]
+        tail_text = "\n".join(
+            [str(a) for a in (tail.get("assistant") or [])]
+            + ([str(tail["user"])] if tail.get("user") else [])
+        )
+        tool_blob = " ".join(str(t) for t in (tail.get("tools") or []))
+        completed = (
+            not _failure_re.search(tail_text)
+            and not _failure_re.search(tool_blob)
+            and "?" not in tail_text
+            and bool(_completion_re.search(tail_text))
+        )
+        if not completed and files:  # a matching track entry may confirm completion
+            for te in entries:
+                blob = " ".join(
+                    str(te.get(k) or "") for k in ("message", "text", "decision", "content")
+                )
+                if any(f in blob for f in files) and _completion_re.search(blob) and "?" not in blob:
+                    completed = True
+                    break
+        if completed:
+            if goal:
+                suffix = " — completed in " + ", ".join(sorted(files)[:3]) + "." if files else " — completed."
+                finished_summary.append(_s.one_line(goal + suffix, 199))
+            continue
+
+        n = len(highlights) + 1
+        title = _s.one_line(goal, 80) or f"Highlight {n}"
+        slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:48] or f"hl-{n}"
+        slice_chars = sum(
+            len(str(e.get("user") or "")) + sum(len(str(a)) for a in (e.get("assistant") or []))
+            for _i, e in ces
+        )
+        highlights.append({
+            "id": f"hl_{n}",
+            "slug": slug,
+            "title": title,
+            "status": "open",
+            "disposition": None,
+            "target_id": None,
+            "provider": "auto",
+            "model": "",
+            "goal": goal or title,
+            "decisions": _decisions_of(ces, files),
+            "files": files,
+            "open_questions": _questions_of(ces),
+            "done_when": _done_when_of(ces, files),
+            "estimated_slice_tokens": slice_chars // 4,
+            "exchange_range": [ces[0][0], ces[-1][0]],
+            "result_summary": None,
+            "completed_at": None,
+        })
+
+    highlights = highlights[:max(0, max_highlights)]
+    return {
+        "split_needed": len(highlights) >= 2,
+        "highlights": highlights,
+        "finished_summary": finished_summary,
+    }
 
 
 def render_chat(meta: Dict[str, Any], turns: List[Dict[str, Any]], mode: str, n: int,

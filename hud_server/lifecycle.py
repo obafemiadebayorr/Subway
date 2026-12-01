@@ -191,13 +191,14 @@ def _cli_path(ed: Dict[str, Any]) -> Optional[str]:
     return None
 
 def _has_extension(cli: str) -> bool:
-    """True only for the current id: the old `subway.subway-context` can't open subway.subway:// links."""
+    """True only for the current id (ext_ids.EXT_ID): older ids can't open its links."""
+    from ext_ids import EXT_ID
     try:
         res = subprocess.run([cli, "--list-extensions"], capture_output=True, text=True, timeout=5)
         if res.returncode != 0:
             return False
         ids = {ln.strip().lower().split("@", 1)[0] for ln in (res.stdout or "").splitlines()}
-        return "subway.subway" in ids
+        return EXT_ID in ids
     except Exception:
         return False
 
@@ -260,40 +261,66 @@ def _find_editor_cli():
                 return cli, ed["scheme"]
     return None, None
 
-def _open_hud(port: int) -> None:
-    """Open the dashboard as soon as it's up. Set SUBWAY_HUD_NO_OPEN=1 to skip this."""
+def editor_uri_key() -> str:
+    """Read the one-time editor URI key written by the VS Code extension."""
+    try:
+        with open(os.path.join(_s.SUBWAY_DIR, "editor_uri_key"), "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def append_editor_uri_key(uri: str) -> str:
+    """Append the editor URI key to a mutating subway:// URI when available."""
+    key = editor_uri_key()
+    if not key:
+        return uri
+    sep = "&" if "?" in uri else "?"
+    return f"{uri}{sep}key={urllib.parse.quote(key, safe='')}"
+
+
+def _open_hud(port: int, show: bool = True) -> None:
+    """Open the dashboard as soon as it's up. Set SUBWAY_HUD_NO_OPEN=1 to skip this.
+
+    The editor extension sets it when it starts the server: the extension shows the HUD in its
+    own tab, and opening it here launched or raised other apps on every editor reload.
+    """
     with contextlib.suppress(Exception):
         _s._write_json_atomic(os.path.join(_s.SUBWAY_DIR, "hud.json"), {"port": port, "url": _s._hud_url(port), "pid": os.getpid()})
-    if os.environ.get("SUBWAY_HUD_NO_OPEN") != "1":
-        opened = False
-        cli, scheme = _s._find_editor_cli()
-        if cli and scheme:
-            uri = f"{scheme}://subway.subway/open?port={port}"
-            try:
-                res = subprocess.run([cli, "--open-url", uri], capture_output=True, timeout=5)
-                if res.returncode == 0:
-                    opened = True
-            except Exception:
-                opened = False
-        if not opened:
-            # "app" asks the desktop app to show it in its own in-app browser. DeepAI Code's
-            # deepai-code:// scheme is OAuth-only, so this is a best-effort hand-off of the URL;
-            # if the app ignores it, the browser below still gives the user the dashboard.
-            cfg = {}
+    if not show or os.environ.get("SUBWAY_HUD_NO_OPEN") == "1":
+        return
+    with contextlib.suppress(Exception):
+        if str((_s._load_json("config.json") or {}).get("hud_open_in") or "").strip().lower() == "off":
+            return  # "Don't open": the user opens it from the editor or a link
+    opened = False
+    cli, scheme = _s._find_editor_cli()
+    if cli and scheme:
+        from ext_ids import EXT_ID
+        uri = f"{scheme}://{EXT_ID}/open?port={port}"
+        try:
+            res = subprocess.run([cli, "--open-url", uri], capture_output=True, timeout=5)
+            if res.returncode == 0:
+                opened = True
+        except Exception:
+            opened = False
+    if not opened and _s._host_editor() is None:
+        # "app" asks the desktop app to show it in its own in-app browser. Never from inside an
+        # editor: that launched DeepAI Code whenever an editor started the server.
+        cfg = {}
+        with contextlib.suppress(Exception):
+            cfg = _s._load_json("config.json") or {}
+        if str(cfg.get("hud_open_in") or "").lower() == "app" and sys.platform == "darwin":
             with contextlib.suppress(Exception):
-                cfg = _s._load_json("config.json") or {}
-            if str(cfg.get("hud_open_in") or "").lower() == "app" and sys.platform == "darwin":
-                with contextlib.suppress(Exception):
-                    opened = subprocess.run(["open", "-a", "DeepAI Code", _s._hud_url(port)],
-                                            capture_output=True, timeout=5).returncode == 0
-        if not opened:
-            import webbrowser
+                opened = subprocess.run(["open", "-a", "DeepAI Code", _s._hud_url(port)],
+                                        capture_output=True, timeout=5).returncode == 0
+    if not opened:
+        import webbrowser
+        with contextlib.suppress(Exception):
+            webbrowser.open(_s._hud_url(port))
+        if _s.EDITOR_HINT.get("text"):
+            _s.log(_s.EDITOR_HINT["text"])
             with contextlib.suppress(Exception):
-                webbrowser.open(_s._hud_url(port))
-            if _s.EDITOR_HINT.get("text"):
-                _s.log(_s.EDITOR_HINT["text"])
-                with contextlib.suppress(Exception):
-                    _s.notify_desktop_event("editor_extension_missing|editor", "Subway", _s.EDITOR_HINT["text"][:180])
+                _s.notify_desktop_event("editor_extension_missing|editor", "Subway", _s.EDITOR_HINT["text"][:180])
 
 def _detach_kwargs() -> Dict[str, Any]:
     """Popen kwargs that detach the child: process-group/detached flags on Windows, new session on POSIX."""
@@ -453,10 +480,27 @@ def t_restart_hud(port: int = 0) -> str:
     deadline = time.time() + 5
     while time.time() < deadline:
         if _s._hud_probe(port):
-            _s._open_hud(port)
+            _s._open_hud(port, show=False)  # it was already open: a restart reloads in place, never launches apps
             return f"Live HUD restarted cleanly at {_s._hud_url(port)}."
         time.sleep(0.2)
     return f"Error: the HUD didn't come up on port {port}."
+
+def _start_manifest_sources() -> None:
+    """Refresh provider source discovery in the background at HUD start.
+
+    There is no file watcher: chats reach the Manifest first-hand (provider hooks,
+    the OpenCode plugin and worker pump adapters), and opening a chat runs a
+    catch-up ingest of its source for anything written while nothing was pushing.
+    """
+    try:
+        from manifest import sources as _manifest_sources
+        _rdb = getattr(_manifest_sources, "refresh_discovery_background", None) \
+            or getattr(_manifest_sources, "refresh_sources_background", None)
+        if callable(_rdb):
+            _rdb()
+    except Exception:
+        pass
+
 
 def start_hud_server(port: int = _s.HUD_PORT, daemon: bool = True) -> Optional[http.server.HTTPServer]:
     """Serve the HUD on loopback only. There is deliberately no option to bind wider."""
@@ -468,6 +512,11 @@ def start_hud_server(port: int = _s.HUD_PORT, daemon: bool = True) -> Optional[h
         _s.log(f"HUD could not bind {_s.HUD_HOST}:{port}: {e}")
         return None
     _s._hud_server_instance = httpd
+    with contextlib.suppress(Exception):  # the HUD's stderr is /dev/null: keep manifest warnings in a small rotating log
+        import logging, logging.handlers as _lh
+        _lh_h = _lh.RotatingFileHandler(os.path.join(_s.SUBWAY_DIR, "hud.log"), maxBytes=1_000_000, backupCount=2)
+        _lh_h.setLevel(logging.WARNING); _lh_h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
+        logging.getLogger("manifest").addHandler(_lh_h); logging.getLogger("subway.manifest").addHandler(_lh_h)
     threading.Thread(target=httpd.serve_forever, daemon=daemon).start()
     if not _s._sampler_running:
         _s._sampler_running = True
@@ -514,6 +563,14 @@ def start_hud_server(port: int = _s.HUD_PORT, daemon: bool = True) -> Optional[h
             media_watch.start(_s.log)
     except Exception as e:
         _s.log(f"Media watch not started: {e}")
+    # No file watcher: first-hand pushes plus the first-open catch-up read in handlers.py.
+    _start_manifest_sources()
+    try:
+        import schedules as _schedules
+        if not os.environ.get("SUBWAY_WORKER"):
+            _schedules.get_scheduler().start()
+    except Exception as e:
+        _s.log(f"Schedule scheduler not started: {e}")
     _s.log(f"Subway Live HUD running at {_s._hud_url(port)}")
     return httpd
 
@@ -533,10 +590,10 @@ def _maybe_open_hud_on_use() -> None:
     def _opener() -> None:
         try:
             port = _s._hud_port()
+            # Only when no HUD runs. Re-showing a running one fired on every agent start (each
+            # editor reload), launching or raising editors and apps.
             if _s._hud_probe(port) is None:
                 _s.t_start_hud(port)
-            else:
-                _s._open_hud(port)
         except Exception:
             pass
 

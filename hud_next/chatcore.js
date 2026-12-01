@@ -10,6 +10,7 @@ const CHAT_CACHE_STALE_MS = 10000;
 const CHAT_DEFAULT_TURNS = 20;
 // Initial retry delay for SSE stream reconnection on readyState 2 (ms)
 const SSE_RETRY_DELAY_MS = 1500;
+const MANIFEST_MAX_EVENTS = 800; /* per-thread event cap; evict lowest seqs unless pinned by loadOlderManifest */
 // Backoff factor for SSE stream reconnection
 const SSE_BACKOFF_FACTOR = 1.5;
 // Maximum backoff delay for SSE stream reconnection (ms)
@@ -81,6 +82,9 @@ class SubwayChatStore {
     }
     this._queueItems = new Map(); // chatId -> items
     this._queueSubscribers = new Map(); // chatId -> Set of callbacks
+    this._manifestStates = new Map(); // threadId -> manifest state
+    this._manifestStreams = new Map(); // threadId -> { es, retryDelay, retryTimer, closed, clearTimer }
+    this._manifestSubscribers = new Map(); // threadId -> Set of callbacks
 
     // Queue API namespace
     this.queue = {
@@ -167,7 +171,6 @@ class SubwayChatStore {
     return state;
   }
 
-  // Apply a /api/chat_read or /api/chat_stream payload. The stream sends a short tail,
   // so with merge=true the older rows already loaded are kept in front of it.
   _apply(state, d, merge = false) {
     d = d || {};
@@ -201,6 +204,111 @@ class SubwayChatStore {
     state.d = { ...d, turns, total: state.total, cut: state.cut, reverted: state.reverted, checkpoints };
     state.error = null;
     state._readAt = Date.now();
+  }
+
+  // Keep at most MANIFEST_MAX_EVENTS per thread; evict the lowest seqs unless pinned
+  // by loadOlderManifest. Set hasOlder=true when anything is dropped.
+  _evictManifest(ms) {
+    if (!ms || ms.eventsBySeq.size <= MANIFEST_MAX_EVENTS) return;
+    const pinned = ms.pinned || new Set();
+    const seqs = Array.from(ms.eventsBySeq.keys()).sort((a, b) => a - b);
+    for (const seq of seqs) {
+      if (ms.eventsBySeq.size <= MANIFEST_MAX_EVENTS) break;
+      if (pinned.has(seq)) continue;
+      ms.eventsBySeq.delete(seq);
+      ms.hasOlder = true;
+    }
+    this._recomputeSeqBounds(ms);
+  }
+  _recomputeSeqBounds(ms) {
+    let minSeq = null, maxSeq = null;
+    for (const seq of ms.eventsBySeq.keys()) {
+      if (minSeq === null || seq < minSeq) minSeq = seq;
+      if (maxSeq === null || seq > maxSeq) maxSeq = seq;
+    }
+    ms.minSeq = minSeq;
+    ms.maxSeq = maxSeq;
+  }
+
+  // Derive the chat view state (turns, total, live text) from the manifest window only.
+  _applyManifestSoon(threadId) {
+    const q = this._applyQ || (this._applyQ = new Set());
+    if (q.has(threadId)) return;
+    q.add(threadId);
+    setTimeout(() => { q.delete(threadId); this._applyManifest(this.get(threadId)); this._notifyChat(threadId); }, 50);
+  }
+  isSeqCut(seq, cut) {
+    if (!cut || seq === undefined || seq === null) return false;
+    const n = Number(seq);
+    if (!Number.isFinite(n)) return false;
+    if (!cut.sent && cut.seq !== undefined && cut.seq !== null) {
+      const cs = Number(cut.seq);
+      if (Number.isFinite(cs) && n > cs) return true;
+    }
+    if (Array.isArray(cut.ranges)) {
+      for (const r of cut.ranges) {
+        if (!r) continue;
+        const from = Number(r.from_seq);
+        const to = Number(r.to_seq);
+        if (Number.isFinite(from) && Number.isFinite(to) && n > from && n <= to) return true;
+      }
+    }
+    return false;
+  }
+  _applyManifest(state) {
+    const ms = this.getManifestState(state.id);
+    const cut = ms.cut || null;
+    const evs = Array.from(ms.eventsBySeq.values()).filter(ev => !(ev && ev.hidden)).sort((a, b) => (a.seq || 0) - (b.seq || 0));
+    const turns = [];
+    let reverted = 0;
+    for (const ev of evs) {
+      const b = ev && ev.block;
+      if (!b || b.type !== "text") continue;
+      if (this.isSeqCut(ev && ev.seq, cut)) {
+        reverted += 1;
+        continue;
+      }
+      turns.push({ role: ev.role === "user" ? "user" : "assistant", text: String(b.text || ""), ts: ev.ts || 0, provider: ev.provider || "", seq: ev.seq });
+    }
+    let live = "";
+    for (const pv of ms.partialsById.values()) live = String(pv.text || pv.delta || live);
+    state.turns = turns;
+    state.total = ms.hasOlder ? turns.length + 1 : turns.length;
+    state.cut = cut;
+    state.reverted = reverted;
+    state.live = { text: live, running: Boolean(live), user: "", activity: [] };
+    state.starting = Boolean(ms.starting && !turns.length);
+    state.d = { turns, total: state.total, live: state.live, starting: state.starting, checkpoints: [], cut, reverted };
+    state.error = null;
+    state._readAt = Date.now();
+  }
+
+  // Page one window of older events before the oldest one held.
+  async loadOlderManifest(threadId, limit = 40) {
+    const ms = this.getManifestState(threadId);
+    if (ms.minSeq == null) return { ok: false, error: "empty" };
+    try {
+      const res = await globalThis.fetch(`/api/manifest?thread=${encodeURIComponent(threadId)}&before_seq=${ms.minSeq}&limit=${limit}`);
+      if (!res || !res.ok) return { ok: false, error: `HTTP ${res ? res.status : "no_response"}` };
+      const data = await res.json();
+      if (!ms.pinned) ms.pinned = new Set();
+      for (const ev of data.events || []) {
+        if (ev && ev.seq != null) {
+          const seq = Number(ev.seq);
+          ms.eventsBySeq.set(seq, ev);
+          ms.pinned.add(seq);  // user-paged older events are not evicted
+        }
+      }
+      const seqs = Array.from(ms.eventsBySeq.keys());
+      ms.minSeq = seqs.length ? Math.min(...seqs) : null;
+      ms.hasOlder = Boolean(data.has_more) && ms.minSeq > 1;
+      this._evictManifest(ms);
+      this._applyManifest(this.get(threadId));
+      this._notifyChat(threadId);
+      return { ok: true, state: ms };
+    } catch (err) {
+      return { ok: false, error: err && err.message ? err.message : String(err) };
+    }
   }
 
   // Paint a chat at once from a saved copy; it stays stale so open() still fetches.
@@ -264,31 +372,18 @@ class SubwayChatStore {
       this._notifyChat(id);
     }
 
-    // Attach ONE EventSource to /api/chat_stream (reuse if already open)
-    if (this._visible) {
-      this._attachStream(id, state.source);
-    }
-
-    // When missing or stale, fetch read and context IN PARALLEL
+    // Live updates come from the manifest stream; the window and the context load in parallel.
+    if (this._visible) this._attachStream(id, state.source);
     if (isStale) {
-      const readPromise = request(`/api/chat_read?id=${encodeURIComponent(id)}&source=${encodeURIComponent(state.source || "")}&turns=${turns}`);
+      const limit = Math.max(60, turns * 3);
       const ctxPromise = request(`/api/chat_context?id=${encodeURIComponent(id)}`);
-
-      const [readRes, ctxRes] = await Promise.all([readPromise, ctxPromise]);
-
-      if (readRes.ok) {
-        this._apply(state, readRes.data);
-        state.starting = Boolean(readRes.data && readRes.data.starting);
-        if (state.starting) state.error = null;
-      } else {
-        state.error = readRes.error;
-      }
-
+      const [mres, ctxRes] = await Promise.all([this.openManifestWindow(id, { limit }), ctxPromise]);
+      if (mres && mres.ok) this._applyManifest(state);
+      else if (!state.d) state.error = (mres && mres.error) || "manifest unavailable";
       if (ctxRes.ok) {
         state.context = ctxRes.data;
         state._ctxAt = Date.now();
       }
-
       this._updatePendingSteps(id);
       this._notifyChat(id);
     }
@@ -302,7 +397,7 @@ class SubwayChatStore {
   }
 
   setVisible(bool) {
-    if (bool && !this._visible) this._refreshQueues();
+    if (bool && !this._visible) { this._refreshQueues(); this.reviveManifestStreams(); }
     const visible = Boolean(bool);
     if (this._visible === visible) return;
     this._visible = visible;
@@ -319,80 +414,10 @@ class SubwayChatStore {
   }
 
   _attachStream(id, source, initialDelay = SSE_RETRY_DELAY_MS) {
-    if (this._streams.has(id)) {
-      return; // Reuse if already open
-    }
-    const ES = globalThis.EventSource;
-    if (typeof ES !== "function") return;
-
-    const url = `/api/chat_stream?id=${encodeURIComponent(id)}&source=${encodeURIComponent(source || "all")}`;
-    const es = new ES(url);
-    const streamInfo = {
-      es,
-      source,
-      retryDelay: initialDelay,
-      retryTimer: null,
-    };
-    this._streams.set(id, streamInfo);
-
-    es.addEventListener("chat", (ev) => {
-      let d;
-      try {
-        d = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data;
-      } catch (_) {
-        return;
-      }
-      const state = this.get(id);
-      this._apply(state, d, true);
-      this._updatePendingSteps(id);
-      this._notifyChat(id);
-    });
-
-    es.addEventListener("delta", (ev) => {
-      let d;
-      try {
-        d = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data;
-      } catch (_) {
-        return;
-      }
-      const state = this.get(id);
-      streamInfo.pendingDelta = {
-        text: d && d.text !== undefined ? d.text : (streamInfo.pendingDelta ? streamInfo.pendingDelta.text : undefined),
-        running: d && d.running !== undefined ? Boolean(d.running) : (streamInfo.pendingDelta ? streamInfo.pendingDelta.running : undefined),
-        deltaText: d ? d.text : "",
-      };
-      if (streamInfo.rafPending) return;
-      streamInfo.rafPending = true;
-      const flush = () => {
-        streamInfo.rafPending = false;
-        const pd = streamInfo.pendingDelta;
-        streamInfo.pendingDelta = null;
-        if (!pd) return;
-        if (pd.text !== undefined) state.live.text = pd.text;
-        if (pd.running !== undefined) state.live.running = Boolean(pd.running);
-        this._updatePendingSteps(id, { isDelta: true, deltaText: pd.deltaText || "" });
-        this._notifyChat(id);
-      };
-      if (typeof requestAnimationFrame === "function") requestAnimationFrame(flush);
-      else flush();
-    });
-
-    es.addEventListener("error", () => {
-      if (es.readyState === 2) {
-        this._detachStream(id);
-        if (this._openChats.has(id) && this._visible) {
-          const delay = streamInfo.retryDelay;
-          streamInfo.retryDelay = Math.min(delay * SSE_BACKOFF_FACTOR, SSE_BACKOFF_MAX_MS);
-          streamInfo.retryTimer = setTimeout(async () => {
-            if (!this._openChats.has(id) || !this._visible) return;
-            await this._refetchChat(id);
-            if (this._openChats.has(id) && this._visible) {
-              this._attachStream(id, this._openChats.get(id), streamInfo.retryDelay);
-            }
-          }, delay);
-        }
-      }
-    });
+    // The chat view reads only the manifest: one live manifest stream per open chat.
+    if (this._manifestStreams.has(id)) return;
+    this.connectManifestStream(id);
+    return;
   }
 
   _detachStream(id) {
@@ -410,17 +435,11 @@ class SubwayChatStore {
 
   async _refetchChat(id) {
     const state = this.get(id);
-    const res = await request(`/api/chat_read?id=${encodeURIComponent(id)}&source=${encodeURIComponent(state.source || "")}&turns=${state._turns}`);
-    if (res.ok) {
-      this._apply(state, res.data);
-      state.starting = Boolean(res.data && res.data.starting);
-      if (state.starting) state.error = null;
-      this._updatePendingSteps(id);
-      this._notifyChat(id);
-    } else if (!state.d) {
-      state.error = res.error;
-      this._notifyChat(id);
-    }
+    const res = await this.openManifestWindow(id, { limit: Math.max(60, state._turns * 3) });
+    if (res && res.ok) this._applyManifest(state);
+    else if (!state.d) state.error = (res && res.error) || "manifest unavailable";
+    this._updatePendingSteps(id);
+    this._notifyChat(id);
   }
 
   // --- Send and pending delivery steps ---
@@ -437,6 +456,7 @@ class SubwayChatStore {
       error: null,
       baseTotal: state.total || 0,
       baseTurnsCount: (state.turns || []).length,
+      baseSeq: (state.turns || []).reduce((m, t) => Math.max(m, Number(t.seq) || 0), 0),  // the window is capped, so counts stop growing; seq always does
     };
     Object.defineProperty(pendingEntry, "step", {
       get() { return this.steps[this.steps.length - 1] || null; },
@@ -506,7 +526,7 @@ class SubwayChatStore {
       if (p.steps.includes("sent") && !p.steps.includes("replying")) {
         const hasDelta = (extra.isDelta && extra.deltaText && extra.deltaText.trim()) ||
                          (live.text && live.text.trim());
-        const hasNewAssistantTurn = turns.slice(p.baseTurnsCount).some((t) => t.role === "assistant") ||
+        const hasNewAssistantTurn = (p.baseSeq > 0 && turns.some((t) => t.role === "assistant" && Number(t.seq) > p.baseSeq)) || turns.slice(p.baseTurnsCount).some((t) => t.role === "assistant") ||
                                     (turns.some((t) => t.role === "assistant") && (state.total || turns.length) > p.baseTotal);
         if (hasDelta || hasNewAssistantTurn) {
           if (!p.steps.includes("in chat")) {
@@ -519,7 +539,7 @@ class SubwayChatStore {
       // 3. "replied": running false and an assistant turn newer than the send
       if (p.steps.includes("sent") && !p.steps.includes("replied")) {
         const notRunning = !live.running;
-        const hasAssistantReply = turns.slice(p.baseTurnsCount).some((t) => t.role === "assistant") ||
+        const hasAssistantReply = (p.baseSeq > 0 && turns.some((t) => t.role === "assistant" && Number(t.seq) > p.baseSeq)) || turns.slice(p.baseTurnsCount).some((t) => t.role === "assistant") ||
                                   (turns.some((t) => t.role === "assistant") && (state.total || turns.length) > p.baseTotal);
         if (notRunning && hasAssistantReply) {
           if (!p.steps.includes("in chat")) p.steps.push("in chat");
@@ -570,14 +590,18 @@ class SubwayChatStore {
     });
   }
 
-  async cut(id, tid) {
+  async cut(id, tid, at = null) {
     const res = await request("/api/thread_cut", {
       method: "POST",
-      body: JSON.stringify({ id, tid }),
+      body: JSON.stringify({ id, tid, ...(at ? { at } : {}) }),
     });
     if (res.ok) {
       const state = this.get(id);
+      const ms = this.getManifestState(id);
+      ms.cut = (res.data && res.data.cut) || null;
+      this._applyManifest(state);
       state._readAt = 0;
+      this._notifyChat(id);
     }
     return res;
   }
@@ -589,15 +613,23 @@ class SubwayChatStore {
     });
     if (res.ok) {
       const state = this.get(id);
+      const ms = this.getManifestState(id);
+      ms.cut = null;
+      this._applyManifest(state);
       state._readAt = 0;
+      this._notifyChat(id);
     }
     return res;
   }
 
-  async fork(id, tid, provider = "", text = "") {
+  async forkTargets() {
+    return request("/api/fork_targets", { method: "GET" });
+  }
+
+  async fork(id, tid, provider = "", text = "", at = null) {
     const res = await request("/api/thread_fork", {
       method: "POST",
-      body: JSON.stringify({ id, tid, provider, text }),
+      body: JSON.stringify({ id, tid, provider, text, ...(at ? { at } : {}) }),
     });
     if (res.ok) {
       this.listChats({ force: true }).catch(() => {});
@@ -615,6 +647,18 @@ class SubwayChatStore {
       state._ctxAt = 0;
     }
     return res;
+  }
+
+  async splitPlan(id, propose = false) {
+    const q = `chat_id=${encodeURIComponent(id)}${propose ? "&action=plan" : ""}`;
+    return request(`/api/compaction_split?${q}`);
+  }
+
+  async split(id, action, ids = []) {
+    return request("/api/compaction_split", {
+      method: "POST",
+      body: JSON.stringify({ chat_id: id, action, ids }),
+    });
   }
 
   async upload(file) {
@@ -831,6 +875,263 @@ class SubwayChatStore {
       }
     };
   }
+
+  // --- Manifest Window (Task 5.2) ---
+
+  _defaultManifestState() {
+    return {
+      eventsBySeq: new Map(),
+      partialsById: new Map(),
+      entitiesById: new Map(),
+      pinned: new Set(), /* seqs loaded by loadOlderManifest: never evicted */
+      minSeq: null,
+      maxSeq: null,
+      headSeq: null,
+      hasOlder: false,
+      hasNewer: false,
+      cut: null,
+    };
+  }
+
+  getManifestState(threadId) {
+    if (!this._manifestStates.has(threadId)) {
+      this._manifestStates.set(threadId, this._defaultManifestState());
+    }
+    return this._manifestStates.get(threadId);
+  }
+
+  async openManifestWindow(threadId, opts = {}) {
+    const limit = opts.limit || 60;
+    const fetcher = opts.fetcher || globalThis.fetch;
+    const url = `/api/manifest?thread=${encodeURIComponent(threadId)}&limit=${encodeURIComponent(limit)}`;
+    try {
+      const res = await fetcher(url);
+      if (!res || !res.ok) {
+        const status = res ? res.status : "no_response";
+        return { ok: false, error: `HTTP ${status}` };
+      }
+      const data = await res.json();
+      const events = Array.isArray(data.events) ? data.events : [];
+      const headSeqRaw = data.head_seq !== undefined ? data.head_seq : data.headSeq;
+      const hasOlderRaw = data.has_older !== undefined ? data.has_older : (data.has_more !== undefined ? data.has_more : data.hasOlder);
+      const hasNewerRaw = data.has_newer !== undefined ? data.has_newer : data.hasNewer;
+
+      const state = this.getManifestState(threadId);
+      state.starting = Boolean(data.starting);  // launched, transcript not written yet
+      if (data.cut !== undefined) state.cut = data.cut || null;
+      const nextEvents = new Map();
+      let minSeq = null;
+      let maxSeq = null;
+      for (const ev of events) {
+        if (!ev || ev.seq === undefined || ev.seq === null) continue;
+        const seq = Number(ev.seq);
+        if (!Number.isFinite(seq)) continue;
+        nextEvents.set(seq, ev);
+        if (minSeq === null || seq < minSeq) minSeq = seq;
+        if (maxSeq === null || seq > maxSeq) maxSeq = seq;
+      }
+      state.eventsBySeq = nextEvents;
+      state.minSeq = minSeq;
+      state.maxSeq = maxSeq;
+      this._evictManifest(state);
+      state.headSeq = headSeqRaw === null || headSeqRaw === undefined ? null : Number(headSeqRaw);
+      if (state.headSeq !== null && !Number.isFinite(state.headSeq)) state.headSeq = null;
+      state.hasOlder = Boolean(hasOlderRaw);
+      state.hasNewer = Boolean(hasNewerRaw);
+      return { ok: true, state };
+    } catch (err) {
+      return { ok: false, error: err && err.message ? err.message : String(err) };
+    }
+  }
+
+  subscribeManifest(threadId, listener) {
+    if (typeof listener !== "function") return () => {};
+    if (!this._manifestSubscribers.has(threadId)) {
+      this._manifestSubscribers.set(threadId, new Set());
+    }
+    const subs = this._manifestSubscribers.get(threadId);
+    subs.add(listener);
+    return () => {
+      const current = this._manifestSubscribers.get(threadId);
+      if (current) {
+        current.delete(listener);
+        if (current.size === 0) this._manifestSubscribers.delete(threadId);
+      }
+    };
+  }
+
+  _notifyManifest(threadId, payload) {
+    const subs = this._manifestSubscribers.get(threadId);
+    if (!subs || subs.size === 0) return;
+    for (const fn of Array.from(subs)) {
+      try {
+        fn(payload);
+      } catch (_) {
+        // Isolate listener errors
+      }
+    }
+  }
+
+  connectManifestStream(threadId, opts = {}) {
+    this.closeManifestStream(threadId);
+    const EventSourceCtor = opts.EventSource || globalThis.EventSource;
+    if (typeof EventSourceCtor !== "function") {
+      return { ok: false, error: "EventSource is not available" };
+    }
+    const setTimer = opts.setTimer || globalThis.setTimeout.bind(globalThis);
+    const clearTimer = opts.clearTimer || globalThis.clearTimeout.bind(globalThis);
+
+    const entry = {
+      es: null,
+      retryDelay: SSE_RETRY_DELAY_MS,
+      retryTimer: null,
+      closed: false,
+      clearTimer,
+    };
+    this._manifestStreams.set(threadId, entry);
+
+    const openStream = () => {
+      if (entry.closed) return;
+      const state = this.getManifestState(threadId);
+      state.partialsById.clear();  // stale live partials don't survive a stream reconnect; replay rebuilds finals
+      // No events held yet: live only. after_seq=0 replayed the whole history (200k+ frames) and froze the tab.
+      const url = `/api/manifest/stream?thread=${encodeURIComponent(threadId)}` + (state.maxSeq == null ? "" : `&after_seq=${encodeURIComponent(state.maxSeq)}`);
+      const es = new EventSourceCtor(url);
+      entry.es = es;
+
+      es.onopen = () => {
+        if (entry.closed || entry.es !== es) return;
+        entry.retryDelay = SSE_RETRY_DELAY_MS;
+      };
+
+      const onFrame = (event) => {
+        if (entry.closed || entry.es !== es) return;
+        let ev;
+        try {
+          ev = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
+        } catch (_) {
+          return;
+        }
+        if (!ev || typeof ev !== "object") return;
+        entry.retryDelay = SSE_RETRY_DELAY_MS;
+
+        const curState = this.getManifestState(threadId);
+
+        // A committed final supersedes an earlier streamed partial.  The server
+        // sends {"event":"replace-partial","id":final_id,"replace_id":delta_id};
+        // drop the partial so the same text is not shown twice.
+        if (ev.event === "replace-partial") {
+          const oldId = ev.replace_id != null ? ev.replace_id : ev.i;
+          if (oldId != null) curState.partialsById.delete(String(oldId));
+          this._applyManifest(this.get(threadId));
+          this._notifyManifest(threadId, { kind: "delta", event: ev, state: curState });
+          return;
+        }
+
+        const isPartial =
+          event.type === "patch-by-id" ||
+          ev.partial === true ||
+          ev.type === "delta" ||
+          ev.seq == null;
+        if (isPartial) {
+          if (ev.id != null) {
+            curState.partialsById.set(ev.id, ev);
+          }
+          this._applyManifest(this.get(threadId));
+          this._notifyManifest(threadId, { kind: "delta", event: ev, state: curState });
+          return;
+        }
+
+        const seq = Number(ev.seq);
+        if (!Number.isFinite(seq)) return;
+        // Reconnect replay can redeliver events already shown: eventsBySeq is keyed by seq (dedup),
+        // and stale live partials are cleared on any final or on stream reconnect.
+        if (ev.id != null) {
+          curState.partialsById.delete(ev.id);
+        }
+        curState.partialsById.clear();  // a final clears any partial whose own final never arrives
+        curState.eventsBySeq.set(seq, ev);  // set() dedups replayed seqs
+        if (curState.minSeq === null || seq < curState.minSeq) curState.minSeq = seq;
+        if (curState.maxSeq === null || seq > curState.maxSeq) curState.maxSeq = seq;
+        if (curState.headSeq === null || seq > curState.headSeq) curState.headSeq = seq;
+        if (ev.block && ev.block.entity_id) {
+          curState.entitiesById.set(ev.block.entity_id, ev);
+        }
+        this._evictManifest(curState);
+        this._applyManifestSoon(threadId);  // a burst re-derives turns once, not once per frame
+        this._notifyManifest(threadId, { kind: "event", event: ev, state: curState });
+      };
+
+      es.onmessage = onFrame;
+      if (typeof es.addEventListener === "function") {
+        es.addEventListener("entry", onFrame);
+        es.addEventListener("patch-by-id", onFrame);
+        es.addEventListener("final", onFrame);
+      }
+
+      es.onerror = () => {
+        if (entry.closed || entry.es !== es) return;
+        try {
+          es.close();
+        } catch (_) {
+          // ignore close errors
+        }
+        entry.es = null;
+        if (entry.retryTimer !== null) return;
+        const delay = entry.retryDelay;
+        entry.retryDelay = Math.min(
+          Math.round(entry.retryDelay * SSE_BACKOFF_FACTOR),
+          SSE_BACKOFF_MAX_MS
+        );
+        entry.retryTimer = setTimer(() => {
+          entry.retryTimer = null;
+          if (!entry.closed) openStream();
+        }, delay);
+      };
+    };
+
+    entry.open = openStream;
+    openStream();
+    return { ok: true, state: this.getManifestState(threadId) };
+  }
+
+  /* Coming back to the page (tab shown, bfcache restore, frozen tab resumed, network back):
+     a backgrounded tab's stream can be dropped without an error, so every open manifest
+     stream reconnects at once from its last seq and catches up. Event-driven, no timer. */
+  reviveManifestStreams() {
+    for (const entry of this._manifestStreams.values()) {
+      if (entry.closed || typeof entry.open !== "function") continue;
+      if (entry.retryTimer !== null) {
+        entry.clearTimer(entry.retryTimer);
+        entry.retryTimer = null;
+      }
+      if (entry.es) {
+        try { entry.es.close(); } catch (_) { /* ignore */ }
+        entry.es = null;
+      }
+      entry.retryDelay = SSE_RETRY_DELAY_MS;
+      entry.open();
+    }
+  }
+
+  closeManifestStream(threadId) {
+    const entry = this._manifestStreams.get(threadId);
+    if (!entry) return;
+    entry.closed = true;
+    if (entry.retryTimer !== null) {
+      entry.clearTimer(entry.retryTimer);
+      entry.retryTimer = null;
+    }
+    if (entry.es) {
+      try {
+        entry.es.close();
+      } catch (_) {
+        // ignore close errors
+      }
+      entry.es = null;
+    }
+    this._manifestStreams.delete(threadId);
+  }
 }
 
 const SubwayChat = new SubwayChatStore();
@@ -838,6 +1139,6 @@ const SubwayChat = new SubwayChatStore();
 if (typeof window !== "undefined") {
   window.SubwayChat = SubwayChat;
 }
-if (typeof module !== "undefined" && module.exports) {
-  module.exports = SubwayChat;
+if (typeof module === "object" && module.exports) {
+  module.exports = { SubwayChatStore, SubwayChat };
 }

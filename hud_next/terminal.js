@@ -280,7 +280,7 @@ const CSS = `
 .tm-list{display:grid;gap:10px}
 .tm-card{background:var(--surface);border-radius:var(--radius);box-shadow:0 0 0 1px var(--hair),0 1px 2px color-mix(in srgb,var(--ink) 3%,transparent);min-width:0;overflow:hidden}
 .tm-main{all:unset;box-sizing:border-box;cursor:pointer;display:grid;grid-template-columns:auto minmax(0,1fr) auto;grid-template-areas:"dot title chev" ". last last";gap:4px 10px;align-items:center;width:100%;padding:14px 14px 10px}
-.tm-dot{grid-area:dot;width:9px;height:9px;border-radius:50%;background:var(--hair)}
+.tm-dot{grid-area:dot;width:var(--dot);height:var(--dot);border-radius:50%;background:var(--hair)}
 .tm-dot.on{background:#3E9C6B;box-shadow:0 0 0 3px rgba(62,156,107,.15)}
 .tm-title{grid-area:title;display:flex;flex-direction:column;min-width:0}
 .tm-title b{font-weight:600;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

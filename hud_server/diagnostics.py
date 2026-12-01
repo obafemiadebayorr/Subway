@@ -12,10 +12,16 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from hud_server.thermals import read_sensors as _read_thermals
+except ImportError:
+    _read_thermals = None
 
 WORKERS_DIR = os.path.join(subway_home.subway_dir(), "workers")
 _TTL = 1.0
@@ -112,44 +118,192 @@ def _collect_disk(collectors: List[Dict[str, Any]]) -> Dict[str, Optional[float]
     return {"read_bps": round(read_bps, 2) if read_bps is not None else None, "write_bps": round(write_bps, 2) if write_bps is not None else None}
 
 
+def _read_sysfs_file(path: str) -> Optional[str]:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
 def _collect_batt(collectors: List[Dict[str, Any]]) -> Dict[str, Any]:
-    ok, out, err = _run(["pmset", "-g", "batt"], 1.5)
-    if not ok:
-        collectors.append({"name": "pmset-batt", "ok": False, "error": err or "pmset failed"})
+    if sys.platform == "darwin":
+        ok, out, err = _run(["pmset", "-g", "batt"], 1.5)
+        if not ok:
+            collectors.append({"name": "pmset-batt", "ok": False, "error": err or "pmset failed"})
+            return {"power_source": None}
+        src = "AC" if "AC Power" in out else "Battery" if "Battery Power" in out else None
+        collectors.append({"name": "pmset-batt", "ok": True, "error": None})
+        return {"power_source": src}
+
+    if sys.platform == "win32":
+        ok, out, err = _run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_Battery | Select EstimatedChargeRemaining,BatteryStatus | ConvertTo-Json",
+            ],
+            2.0,
+        )
+        if not ok:
+            collectors.append({"name": "win32-batt", "ok": False, "error": err or "powershell failed"})
+            return {"power_source": None}
+        text = out.strip()
+        if not text:
+            collectors.append({"name": "win32-batt", "ok": True, "error": None})
+            return {"power_source": "AC"}
+        try:
+            import json
+            data = json.loads(text)
+        except Exception as e:
+            collectors.append({"name": "win32-batt", "ok": False, "error": f"invalid json: {e}"})
+            return {"power_source": None}
+        items = data if isinstance(data, list) else [data] if isinstance(data, dict) else []
+        if not items:
+            collectors.append({"name": "win32-batt", "ok": True, "error": None})
+            return {"power_source": "AC"}
+        ac = any(item.get("BatteryStatus") == 2 for item in items if isinstance(item, dict))
+        collectors.append({"name": "win32-batt", "ok": True, "error": None})
+        return {"power_source": "AC" if ac else "Battery"}
+
+    base = "/sys/class/power_supply"
+    try:
+        entries = os.listdir(base)
+    except OSError as e:
+        collectors.append({"name": "sysfs-batt", "ok": False, "error": str(e)})
         return {"power_source": None}
-    src = "AC" if "AC Power" in out else "Battery" if "Battery Power" in out else None
-    collectors.append({"name": "pmset-batt", "ok": True, "error": None})
+
+    mains_online = False
+    has_battery = False
+    battery_discharging = False
+    for name in entries:
+        p = os.path.join(base, name)
+        ptype = _read_sysfs_file(os.path.join(p, "type"))
+        if ptype == "Mains":
+            if _read_sysfs_file(os.path.join(p, "online")) == "1":
+                mains_online = True
+        elif ptype == "Battery":
+            has_battery = True
+            _ = _read_sysfs_file(os.path.join(p, "capacity"))
+            status = _read_sysfs_file(os.path.join(p, "status"))
+            if status == "Discharging":
+                battery_discharging = True
+
+    if mains_online or not has_battery or not battery_discharging:
+        src = "AC"
+    else:
+        src = "Battery"
+    collectors.append({"name": "sysfs-batt", "ok": True, "error": None})
     return {"power_source": src}
 
 
 def _collect_therm(collectors: List[Dict[str, Any]]) -> Dict[str, Any]:
-    ok, out, err = _run(["pmset", "-g", "therm"], 1.5)
-    if not ok:
-        collectors.append({"name": "pmset-therm", "ok": False, "error": err or "pmset failed"})
-        return {"thermal": None, "thermal_raw": None}
-    thermal_raw = "\n".join(l.strip() for l in out.splitlines() if l.strip())
-    thermal = "nominal" if "No thermal warning" in thermal_raw else (thermal_raw or None)
-    collectors.append({"name": "pmset-therm", "ok": True, "error": None})
-    return {"thermal": thermal, "thermal_raw": thermal_raw}
+    if sys.platform == "darwin":
+        ok, out, err = _run(["pmset", "-g", "therm"], 1.5)
+        if not ok:
+            collectors.append({"name": "pmset-therm", "ok": False, "error": err or "pmset failed"})
+            thermal = None
+            thermal_raw = None
+        else:
+            thermal_raw = "\n".join(l.strip() for l in out.splitlines() if l.strip())
+            thermal = "nominal" if "No thermal warning" in thermal_raw else (thermal_raw or None)
+            collectors.append({"name": "pmset-therm", "ok": True, "error": None})
+    elif sys.platform == "win32":
+        collectors.append({"name": "win32-therm", "ok": False, "error": "not available on Windows"})
+        thermal = None
+        thermal_raw = None
+    else:
+        base = "/sys/class/thermal"
+        temps: List[int] = []
+        try:
+            for name in os.listdir(base):
+                if not name.startswith("thermal_zone"):
+                    continue
+                raw = _read_sysfs_file(os.path.join(base, name, "temp"))
+                if raw is not None:
+                    try:
+                        temps.append(int(raw))
+                    except ValueError:
+                        pass
+        except OSError:
+            temps = []
+
+        if not temps:
+            collectors.append({"name": "sysfs-therm", "ok": False, "error": "no thermal zones found"})
+            thermal = None
+            thermal_raw = None
+        else:
+            max_mc = max(temps)
+            max_c = max_mc / 1000.0
+            thermal_raw = f"max_temp_c={max_c:.1f}"
+            if max_c >= 95.0:
+                thermal = "critical"
+            elif max_c >= 80.0:
+                thermal = "moderate"
+            else:
+                thermal = "nominal"
+            collectors.append({"name": "sysfs-therm", "ok": True, "error": None})
+
+    thermals_data = None
+    if _read_thermals is not None:
+        try:
+            thermals_data = _read_thermals()
+        except Exception as e:
+            collectors.append({"name": "thermals", "ok": False, "error": str(e)})
+    if thermals_data is not None:
+        collectors.append({"name": "thermals", "ok": True, "error": None})
+
+    return {"thermal": thermal, "thermal_raw": thermal_raw, "thermals": thermals_data}
 
 
 def _collect_lowpower(collectors: List[Dict[str, Any]]) -> Dict[str, Any]:
-    ok, out, err = _run(["pmset", "-g"], 1.5)
-    if not ok:
-        collectors.append({"name": "pmset-lowpower", "ok": False, "error": err or "pmset failed"})
+    if sys.platform == "darwin":
+        ok, out, err = _run(["pmset", "-g"], 1.5)
+        if not ok:
+            collectors.append({"name": "pmset-lowpower", "ok": False, "error": err or "pmset failed"})
+            return {"low_power": None}
+        m = re.search(r"lowpowermode\s+(\d+)", out)
+        collectors.append({"name": "pmset-lowpower", "ok": True, "error": None})
+        return {"low_power": bool(int(m.group(1))) if m else None}
+
+    if sys.platform == "win32":
+        ok, out, err = _run(["powercfg", "/getactivescheme"], 2.0)
+        if not ok:
+            collectors.append({"name": "powercfg-lowpower", "ok": False, "error": err or "powercfg failed"})
+            return {"low_power": None}
+        lower = out.lower()
+        collectors.append({"name": "powercfg-lowpower", "ok": True, "error": None})
+        if "power saver" in lower or "battery saver" in lower:
+            return {"low_power": True}
         return {"low_power": None}
-    m = re.search(r"lowpowermode\s+(\d+)", out)
-    collectors.append({"name": "pmset-lowpower", "ok": True, "error": None})
-    return {"low_power": bool(int(m.group(1))) if m else None}
+
+    profile = _read_sysfs_file("/sys/firmware/acpi/platform_profile")
+    if profile is not None:
+        collectors.append({"name": "acpi-lowpower", "ok": True, "error": None})
+        return {"low_power": profile.lower() == "low-power"}
+
+    ok, out, err = _run(["powerprofilesctl", "get"], 2.0)
+    if ok:
+        collectors.append({"name": "powerprofilesctl-lowpower", "ok": True, "error": None})
+        return {"low_power": out.strip().lower() == "power-saver"}
+
+    collectors.append({"name": "linux-lowpower", "ok": False, "error": err or "low power profile unavailable"})
+    return {"low_power": None}
 
 
 def _collect_load(collectors: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if sys.platform == "win32":
+        collectors.append({"name": "loadavg", "ok": False, "error": "not supported on Windows"})
+        return {"load_avg": None}
     try:
         a, b, c = os.getloadavg()
         collectors.append({"name": "loadavg", "ok": True, "error": None})
         return {"load_avg": f"{{ {a:.2f} {b:.2f} {c:.2f} }}"}
-    except (AttributeError, OSError):
-        pass
+    except (AttributeError, OSError) as e:
+        if sys.platform != "darwin":
+            collectors.append({"name": "loadavg", "ok": False, "error": str(e)})
+            return {"load_avg": None}
     ok, out, err = _run(["sysctl", "-n", "vm.loadavg"], 1.0)
     if not ok:
         collectors.append({"name": "loadavg", "ok": False, "error": err or "sysctl failed"})
@@ -357,9 +511,11 @@ def _compute_fresh() -> Dict[str, Any]:
             "idle": None,
             "thermal": therm.get("thermal"),
             "thermal_raw": therm.get("thermal_raw"),
+            "thermals": therm.get("thermals"),
             "load_avg": load.get("load_avg"),
             "uptime": up.get("uptime"),
         },
+        "thermals": therm.get("thermals"),
         "collection": {"ms": int((time.time() - t0) * 1000), "collectors": collectors},
     }
 

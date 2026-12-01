@@ -6,11 +6,14 @@
 <meta name="subway-token" content="">
 <title>Subway HUD prototype</title>
 <link rel="icon" type="image/svg+xml" href="logo/S1s.svg">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#F3F4EE">
+<link rel="apple-touch-icon" href="logo/S1s.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,400;6..72,500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <script src="theme-boot.js"></script>
 <style>
-:root{--ground:#F3F4EE;--surface:#FFFFFF;--ink:#0F2F3A;--muted:#5E7275;--hair:#E1E5DB;--accent:#2C86B0;--sky-deep:#296A7F;--sky:#2692A6;--sky-shade:#74A5A9;--cloud:#F7F9F3;--sky-ink:#1F6E86;--sky-chip:linear-gradient(135deg,#D9ECEF 0%,#F4F8F3 100%);--sky-chip-hi:linear-gradient(135deg,#CBE4E9 0%,#EEF5F0 100%);--ochre:#D4A64A;
+:root{--dot:4px;--ground:#F3F4EE;--surface:#FFFFFF;--ink:#0F2F3A;--muted:#5E7275;--hair:#E1E5DB;--accent:#2C86B0;--sky-deep:#296A7F;--sky:#2692A6;--sky-shade:#74A5A9;--cloud:#F7F9F3;--sky-ink:#1F6E86;--sky-chip:linear-gradient(135deg,#D9ECEF 0%,#F4F8F3 100%);--sky-chip-hi:linear-gradient(135deg,#CBE4E9 0%,#EEF5F0 100%);--ochre:#D4A64A;
   --radius:12px;--h:42px;--nav:#FFFFFF;--nav-text:#6B7178;--nav-on:#0F2F3A;}
 :root[data-theme="dark"]{--ground:#0B0E11;--surface:#14181C;--ink:#F5F8FA;--muted:#A9B3BA;--hair:#2A3036;--accent:#4FB3E0;--sky-deep:#0E2A35;--sky:#123844;--sky-shade:#2A4A52;--cloud:#1C2328;--sky-ink:#7CC4D8;--sky-chip:linear-gradient(135deg,#16262C 0%,#1A2226 100%);--sky-chip-hi:linear-gradient(135deg,#1C323A 0%,#20292E 100%);--ochre:#E0B25A;--nav:#050607;--nav-text:#8A949B;--nav-on:#FFFFFF;color-scheme:dark}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--ground:#0B0E11;--surface:#14181C;--ink:#F5F8FA;--muted:#A9B3BA;--hair:#2A3036;--accent:#4FB3E0;--sky-deep:#0E2A35;--sky:#123844;--sky-shade:#2A4A52;--cloud:#1C2328;--sky-ink:#7CC4D8;--sky-chip:linear-gradient(135deg,#16262C 0%,#1A2226 100%);--sky-chip-hi:linear-gradient(135deg,#1C323A 0%,#20292E 100%);--ochre:#E0B25A;--nav:#050607;--nav-text:#8A949B;--nav-on:#FFFFFF;color-scheme:dark}}
@@ -39,7 +42,7 @@ body.on-wide main{max-width:none;padding-top:4px}
 .ln-role-ship{background:var(--sky-chip);color:var(--sky-ink);border-color:transparent}
 .ln-role-main{color:var(--ink)}
 .ln-dirty-pill{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:600;padding:3px 8px;border-radius:99px;background:var(--surface);box-shadow:0 0 0 1px var(--hair);color:#9C6500}
-.ln-dirty-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ochre);flex-shrink:0}
+.ln-dirty-dot{display:inline-block;width:var(--dot);height:var(--dot);border-radius:50%;background:var(--ochre);flex-shrink:0}
 .ln-preflight{margin-top:4px;padding:12px;border-radius:10px;background:var(--ground);border:1px solid var(--hair);display:flex;flex-direction:column;gap:8px}
 .ln-pf-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13.5px}
 .ln-pf-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
@@ -384,9 +387,11 @@ kbd{font-family:"JetBrains Mono",monospace;font-size:10.5px;padding:1px 5px;bord
 @media (max-width:639px){.st-row{flex-wrap:wrap}.st-row>.st-step,.st-row>.st-sel,.st-row>.st-text{margin-left:auto}}
 html.low-power *, html.low-power *::before, html.low-power *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; }
 /* embed: a page shown inside the Home composer panel (iframe ?embed=1) drops the app chrome */
-.embed header,.embed .dock,.embed .pf,.embed .clk,.embed .gl-btn,.embed .gl-layer,.embed .cmp,.embed .hp,.embed .tst{display:none!important}
+.embed body>header,.embed .dock,.embed .pf,.embed .clk,.embed .gl-btn,.embed .gl-layer,.embed .cmp,.embed .hp,.embed .tst{display:none!important}
 </style>
+<link rel="stylesheet" href="rail.css">
 <script src="embed.js"></script>
+<script src="sw-register.js"></script>
 </head>
 <body>
 <svg class="grain" width="100%" height="100%"><filter id="g"><feTurbulence type="fractalNoise" baseFrequency=".9" numOctaves="3" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter><rect width="100%" height="100%" filter="url(#g)"/></svg>
@@ -400,10 +405,21 @@ subway</div></header>
 <script src="nav.js"></script>
 <script src="shipcard.js"></script>
 <script src="profile.js"></script>
+<script src="cmdk.js"></script>
 <script src="chatcore.js"></script>
+<script src="lightbox.js"></script>
 <script src="composer.js"></script>
 <script src="help.js"></script>
 <script src="home.js"></script>
+<script src="blocks.js"></script>
+<script src="blocks_text.js"></script>
+<script src="blocks_tools.js"></script>
+<script src="blocks_diff.js"></script>
+<script src="blocks_cards.js"></script>
+<script src="blocks_workers.js"></script>
+<script src="blocks_subway.js"></script>
+<script src="chatview.js"></script>
+<script src="reactions.js"></script>
 <script src="homepanel.js"></script>
 <script src="motion.js"></script>
 <script src="map.js"></script>
@@ -416,6 +432,8 @@ subway</div></header>
 <script type="module" src="devices.js"></script>
 <script type="module" src="workers.js"></script>
   <script type="module" src="threads.js"></script>
+<script type="module" src="tasks.js"></script>
+<script type="module" src="gallery.js"></script>
 <script type="module" src="lanes.js"></script>
 <script type="module" src="landing.js"></script>
 <script type="module" src="collab.js"></script>

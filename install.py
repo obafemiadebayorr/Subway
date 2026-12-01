@@ -23,6 +23,7 @@ import pi_lane
 import claude_hooks
 import json
 import os
+import platform
 import re
 import select
 import shlex
@@ -374,19 +375,6 @@ def detect_environments() -> Dict[str, Dict[str, Any]]:
     return envs
 
 
-def _opencode_major() -> int:
-    """Major version of the installed OpenCode, 0 when unknown. OpenCode 2 changed the plugin format."""
-    for exe in ("opencode", "opencode2"):
-        try:
-            out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=5).stdout
-        except (OSError, subprocess.SubprocessError):
-            continue
-        m = re.search(r"(\d+)\.\d+", out or "")
-        if m:
-            return int(m.group(1))
-    return 0
-
-
 def install_governor_adapters(repo_dir: Optional[str] = None) -> bool:
     """Install governor adapters for OpenCode (plugin) and Antigravity (hooks.json).
 
@@ -467,7 +455,227 @@ def install_governor_adapters(repo_dir: Optional[str] = None) -> bool:
         hooks_data["subway-governor"] = governor_entry
         _atomic_write_json(hooks_path, hooks_data)
 
+    install_manifest_hooks(repo_dir)
     return True
+
+
+MANIFEST_AGY_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionStart")
+
+
+# Cursor (~/.cursor/hooks.json) and Codex (~/.codex/hooks.json) hook events that end a step.
+MANIFEST_CURSOR_EVENTS = ("afterAgentResponse", "afterAgentThought", "afterShellExecution",
+                          "afterFileEdit", "afterMCPExecution", "stop", "beforeSubmitPrompt")
+# Copilot CLI (~/.copilot/hooks.json): its prompt hook cannot inject context, so
+# Subway uses the same event to send the revert notice as a follow-up message.
+MANIFEST_COPILOT_EVENTS = ("userPromptSubmitted",)
+# Devin (CLI and Desktop share it): "hooks" key in the user config, Claude Code format.
+MANIFEST_DEVIN_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "PostCompaction", "SessionStart")
+MANIFEST_CODEX_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SubagentStop",
+                         "PreCompact", "PostCompact", "SessionStart")
+
+
+def _manifest_push_command(repo_dir: str, provider: str = "") -> str:
+    """Run manifest.hook_push from any cwd with the interpreter that runs Subway.
+
+    *provider* names the reader store to push from, for agents whose hook payload
+    does not identify them (Cursor, Codex)."""
+    argv = "sys.argv = ['hook_push', '--provider', %r]; " % provider if provider else ""
+    code = ("import sys, runpy; sys.path.insert(0, %r); " % repo_dir + argv +
+            "runpy.run_module('manifest.hook_push', run_name='__main__')")
+    py = sys.executable or ("python" if os.name == "nt" else "python3")
+    if os.name == "nt":
+        return subprocess.list2cmdline([py, "-c", code])
+    return f"{shlex.quote(py)} -c {shlex.quote(code)}"
+
+
+def install_manifest_hooks(repo_dir: Optional[str] = None) -> Dict[str, bool]:
+    """First-hand live Manifest push for chats Subway does not start (OpenCode 2 plugin, Antigravity hooks)."""
+    repo_dir = repo_dir or os.path.dirname(os.path.abspath(__file__))
+    done = {"opencode": False, "antigravity": False}
+    opencode_dir = _opencode_config_dir()
+    src = os.path.join(repo_dir, "adapters", "opencode-manifest.js")
+    if os.path.exists(opencode_dir) and os.path.exists(src) and _opencode_major() >= 2:
+        try:
+            plugin_dir = os.path.join(opencode_dir, "plugin")
+            os.makedirs(plugin_dir, exist_ok=True)
+            with open(src, encoding="utf-8") as fh:
+                text = fh.read().replace("const ROOT_PLACEHOLDER = '__SUBWAY_ROOT__';",
+                                         "const ROOT_PLACEHOLDER = " + json.dumps(repo_dir) + ";")
+            dst = os.path.join(plugin_dir, "opencode-manifest.js")
+            tmp = dst + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(tmp, dst)
+            done["opencode"] = True
+        except Exception as e:
+            print(f"  Warning: failed to install opencode manifest plugin: {e}")
+    gemini_config_dir = os.path.expanduser("~/.gemini/config")
+    if os.path.exists(gemini_config_dir):
+        hooks_path = os.path.join(gemini_config_dir, "hooks.json")
+        try:
+            hooks_data = _load_json(hooks_path)
+        except Exception:
+            hooks_data = {}
+        if not isinstance(hooks_data, dict):
+            hooks_data = {}
+        cmd = _manifest_push_command(repo_dir)
+        hooks_data["subway-manifest"] = {
+            ev: [{"matcher": ".*", "hooks": [{"type": "command", "command": cmd, "timeout": 10}]}]
+            for ev in MANIFEST_AGY_EVENTS
+        }
+        try:
+            _atomic_write_json(hooks_path, hooks_data)
+            done["antigravity"] = True
+        except Exception as e:
+            print(f"  Warning: failed to write Antigravity manifest hooks: {e}")
+    done["cursor"] = _install_cursor_manifest_hooks(repo_dir)
+    done["codex"] = _install_codex_manifest_hooks(repo_dir)
+    done["devin"] = _install_devin_manifest_hooks(repo_dir)
+    return done
+
+
+def _devin_config_path() -> str:
+    if os.name == "nt":
+        return os.path.join(os.environ.get("APPDATA", ""), "devin", "config.json")
+    return os.path.expanduser("~/.config/devin/config.json")
+
+
+def _install_devin_manifest_hooks(repo_dir: str) -> bool:
+    """Devin hooks: {"hooks": {event: [{"matcher": "", "hooks": [{"type": "command", ...}]}]}} in its user config."""
+    path = _devin_config_path()
+    if not os.path.isdir(os.path.dirname(path)):
+        return False
+    try:
+        data = _load_json(path)
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        data = {}
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    cmd = _manifest_push_command(repo_dir, "devin")
+    for ev in MANIFEST_DEVIN_EVENTS:
+        groups = []
+        for g in hooks.get(ev) or []:
+            if isinstance(g, dict) and isinstance(g.get("hooks"), list):
+                kept = [h for h in g["hooks"] if not _is_manifest_push(h)]
+                if not kept:
+                    continue
+                g = {**g, "hooks": kept}
+            groups.append(g)
+        groups.append({"matcher": "", "hooks": [{"type": "command", "command": cmd, "timeout": 10}]})
+        hooks[ev] = groups
+    data["hooks"] = hooks
+    try:
+        _atomic_write_json(path, data)
+        return True
+    except Exception as e:
+        print(f"  Warning: failed to write Devin manifest hooks: {e}")
+        return False
+
+
+def _is_manifest_push(entry: Any) -> bool:
+    return isinstance(entry, dict) and "manifest.hook_push" in str(entry.get("command") or "")
+
+
+def _install_cursor_manifest_hooks(repo_dir: str) -> bool:
+    """Cursor agent hooks: {"version": 1, "hooks": {event: [{"command": ...}]}}."""
+    base = os.path.expanduser("~/.cursor")
+    if not os.path.isdir(base):
+        return False
+    path = os.path.join(base, "hooks.json")
+    try:
+        data = _load_json(path)
+    except Exception:
+        return False  # never overwrite a hooks file we cannot parse
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("version", 1)
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    cmd = _manifest_push_command(repo_dir, "cursor")
+    for ev in MANIFEST_CURSOR_EVENTS:
+        rows = [r for r in (hooks.get(ev) or []) if not _is_manifest_push(r)]
+        rows.append({"command": cmd})
+        hooks[ev] = rows
+    data["hooks"] = hooks
+    try:
+        _atomic_write_json(path, data)
+        return True
+    except Exception as e:
+        print(f"  Warning: failed to write Cursor manifest hooks: {e}")
+        return False
+
+
+def _install_copilot_manifest_hooks(repo_dir: str) -> bool:
+    """Copilot CLI hooks (~/.copilot/hooks.json): Claude-style command groups.
+
+    The prompt event is included so a pending revert notice is taken and sent as
+    a follow-up message; the hook itself never blocks or alters the prompt.
+    """
+    base = os.path.expanduser("~/.copilot")
+    if not os.path.isdir(base):
+        return False
+    path = os.path.join(base, "hooks.json")
+    try:
+        data = _load_json(path)
+    except Exception:
+        return False  # never overwrite a hooks file we cannot parse
+    if not isinstance(data, dict):
+        data = {}
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    cmd = _manifest_push_command(repo_dir, "copilot")
+    for ev in MANIFEST_COPILOT_EVENTS:
+        groups = []
+        for g in hooks.get(ev) or []:
+            if isinstance(g, dict) and isinstance(g.get("hooks"), list):
+                kept = [h for h in g["hooks"] if not _is_manifest_push(h)]
+                if not kept:
+                    continue
+                g = {**g, "hooks": kept}
+            groups.append(g)
+        groups.append({"matcher": "", "hooks": [{"type": "command", "command": cmd, "timeout": 10}]})
+        hooks[ev] = groups
+    data["hooks"] = hooks
+    try:
+        _atomic_write_json(path, data)
+        return True
+    except Exception as e:
+        print(f"  Warning: failed to write Copilot CLI manifest hooks: {e}")
+        return False
+
+
+def _install_codex_manifest_hooks(repo_dir: str) -> bool:
+    """Codex hooks ($CODEX_HOME/hooks.json): event -> [{"hooks": [{"type": "command", ...}]}].
+    Codex asks the user to trust new hooks once (/hooks) before they run."""
+    base = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    if not os.path.isdir(base):
+        return False
+    path = os.path.join(base, "hooks.json")
+    try:
+        data = _load_json(path)
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        data = {}
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    cmd = _manifest_push_command(repo_dir, "codex")
+    for ev in MANIFEST_CODEX_EVENTS:
+        groups = []
+        for g in hooks.get(ev) or []:
+            if isinstance(g, dict) and isinstance(g.get("hooks"), list):
+                kept = [h for h in g["hooks"] if not _is_manifest_push(h)]
+                if not kept:
+                    continue
+                g = {**g, "hooks": kept}
+            groups.append(g)
+        groups.append({"hooks": [{"type": "command", "command": cmd, "timeout": 10, "async": True}]})
+        hooks[ev] = groups
+    data["hooks"] = hooks
+    try:
+        _atomic_write_json(path, data)
+        return True
+    except Exception as e:
+        print(f"  Warning: failed to write Codex manifest hooks: {e}")
+        return False
 
 
 def _migrate_claude_tool_names(home: str = "") -> None:
@@ -672,6 +880,32 @@ def install_antigravity(server_py: str, py_bin: str) -> Tuple[bool, str]:
     return True, f"Connected in {config_path}, @ skills synced & guard hook registered"
 
 
+def _opencode_major() -> int:
+    """Major version of the installed opencode CLI (opencode --version -> 'opencode v2.3.0' or '2.3.0'); 0 when unknown."""
+    import re
+    import shutil
+    import subprocess
+
+    exe = shutil.which("opencode") or shutil.which("opencode.cmd")
+    if not exe:
+        return 0
+    try:
+        proc = subprocess.run(
+            [exe, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            stdin=subprocess.DEVNULL,
+        )
+    except Exception:
+        return 0
+    if proc.returncode != 0:
+        return 0
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    match = re.search(r"(\d+)\.\d+", output)
+    return int(match.group(1)) if match else 0
+
+
 def install_opencode(server_py: str, py_bin: str) -> Tuple[bool, str]:
     oc_dir = _opencode_config_dir()
     jsonc_path = os.path.join(oc_dir, "opencode.jsonc")
@@ -687,13 +921,18 @@ def install_opencode(server_py: str, py_bin: str) -> Tuple[bool, str]:
         return False, reason
 
     base_cmd = server_command(server_py, py_bin)
+    entry = {"type": "local", "command": base_cmd}
     mcp_obj = data.setdefault("mcp", {})
-    servers = mcp_obj.setdefault("servers", {})
-    servers.pop("subway-context", None)
-    servers["subway"] = {
-        "type": "local",
-        "command": base_cmd
-    }
+    major = _opencode_major()
+    if major == 1 and not isinstance(mcp_obj.get("servers"), dict):
+        mcp_obj.pop("subway-context", None)
+        mcp_obj["subway"] = entry          # v1 shape
+    else:
+        servers = mcp_obj.setdefault("servers", {})   # v2 (and unknown: current default)
+        servers.pop("subway-context", None)
+        servers["subway"] = entry
+        if major >= 2:
+            mcp_obj.pop("subway", None)    # a stale v1-shape entry would be read as a server named "subway" with v2 keys
     _atomic_write_json(config_path, data)
 
     # Sync initial agent stubs
@@ -729,6 +968,10 @@ def install_copilot_cli(server_py: str, py_bin: str) -> Tuple[bool, str]:
         "tools": ["*"],
     }
     _atomic_write_json(config_path, data)
+    try:
+        _install_copilot_manifest_hooks(os.path.dirname(os.path.abspath(__file__)))
+    except Exception:
+        pass
     return True, config_path
 
 
@@ -980,6 +1223,8 @@ def install_all() -> int:
         "opencode": install_opencode,
         "pi": install_pi,
         "copilot-cli": install_copilot_cli,
+        "cursor": install_cursor,
+        "devin": install_devin,
     }
     all_ok = True
     for k in detected_keys:
@@ -1534,26 +1779,132 @@ def ensure_notifier(interactive: bool, auto_yes: bool) -> str:
     return "failed"
 
 
+EDITORS = [
+    # (name, cli names, macOS app bundles, Windows/Linux install folder names)
+    ("code", ("code",), ("Visual Studio Code.app",), ("Microsoft VS Code", "code")),
+    ("cursor", ("cursor",), ("Cursor.app",), ("cursor", "Cursor")),
+    ("devin", ("devin",), ("Devin.app",), ("Devin",)),
+    ("windsurf", ("windsurf",), ("Windsurf.app",), ("Windsurf", "windsurf")),
+    ("antigravity-ide", ("antigravity-ide", "agy-ide", "antigravity"), ("Antigravity IDE.app", "Antigravity.app"),
+     ("Antigravity IDE", "Antigravity", "antigravity-ide")),
+]
+
+
+def _editor_cli(clis, apps, dirs, home=None, system=None):
+    """An editor's command: inside its install folder first (a same-named command on PATH can be another
+    program, e.g. an agent CLI), then PATH, on macOS, Windows or Linux."""
+    system = system or platform.system()
+    home = home or os.path.expanduser("~")
+    roots = []
+    if system == "Darwin":
+        for a in apps:
+            for base in ("/Applications", os.path.join(home, "Applications")):
+                roots.append(os.path.join(base, a, "Contents", "Resources", "app", "bin"))
+    elif system == "Windows":
+        for d in dirs:
+            for env in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+                b = os.environ.get(env)
+                if b:
+                    roots.append(os.path.join(b, "Programs", d, "bin") if env == "LOCALAPPDATA" else os.path.join(b, d, "bin"))
+    else:
+        for d in dirs:
+            roots += [os.path.join("/usr/share", d, "bin"), os.path.join("/opt", d, "bin"),
+                      os.path.join(home, ".local", "share", d, "bin")]
+    exts = (".cmd", ".exe", "") if system == "Windows" else ("",)
+    for r in roots:
+        for c in tuple(clis) + ("code",):
+            for e in exts:
+                p = os.path.join(r, c + e)
+                if os.path.isfile(p):
+                    return p
+    for c in clis:
+        p = shutil.which(c)
+        if p:
+            return p
+    if "agy-ide" in clis:
+        legacy = os.path.join(home, ".antigravity-ide", "antigravity-ide", "bin", "agy-ide")
+        if os.path.isfile(legacy):
+            return legacy
+    return None
+
+
+def _vtuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:3])
+
+
+def _ext_version(pkg_dir):
+    try:
+        with open(os.path.join(pkg_dir, "vscode", "package.json"), encoding="utf-8") as f:
+            return str(json.load(f).get("version") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def _installed_ext(cli_path):
+    """(version of EXT_ID or "", legacy ids listed). version None when listing failed."""
+    from ext_ids import EXT_ID, LEGACY_EXT_IDS
+    try:
+        proc = subprocess.run([cli_path, "--list-extensions", "--show-versions"], capture_output=True, text=True,
+                              timeout=20, shell=(os.name == "nt" and cli_path.lower().endswith(".cmd")))
+    except (OSError, subprocess.SubprocessError):
+        return None, []
+    if proc.returncode != 0:
+        return None, []
+    ver, old = "", []
+    for line in (proc.stdout or "").splitlines():
+        ident, _, v = line.strip().lower().partition("@")
+        if ident == EXT_ID:
+            ver = v or "0"
+        elif ident in LEGACY_EXT_IDS:
+            old.append(ident)
+    return ver, old
+
+
+def _bump_patch(pkg_json):
+    with open(pkg_json, encoding="utf-8") as f:
+        text = f.read()
+    m = re.search(r'"version"\s*:\s*"(\d+)\.(\d+)\.(\d+)"', text)
+    if not m:
+        return
+    new = f'"version": "{m.group(1)}.{m.group(2)}.{int(m.group(3)) + 1}"'
+    with open(pkg_json, "w", encoding="utf-8") as f:
+        f.write(text[:m.start()] + new + text[m.end():])
+
+
+def build_vsix_if_stale(pkg_dir):
+    """Rebuild vscode/subway.vsix when extension.js or package.json is newer; a git checkout also bumps the patch version."""
+    vdir = os.path.join(pkg_dir, "vscode")
+    vsix = os.path.join(vdir, "subway.vsix")
+    src = os.path.join(vdir, "extension.js")
+    pkg_json = os.path.join(vdir, "package.json")
+    newest = max((os.path.getmtime(p) for p in (src, pkg_json) if os.path.exists(p)), default=0)
+    if os.path.exists(vsix) and os.path.getmtime(vsix) >= newest:
+        return vsix
+    npx = shutil.which("npx")
+    if not npx:
+        print("  ! npx not found: can't rebuild the editor extension package.")
+        return vsix if os.path.exists(vsix) else None
+    if os.path.isdir(os.path.join(pkg_dir, ".git")) and os.path.exists(vsix) and os.path.exists(src) \
+            and os.path.getmtime(src) > os.path.getmtime(vsix):
+        _bump_patch(pkg_json)
+    try:
+        subprocess.run([npx, "-y", "@vscode/vsce@3", "package", "--allow-missing-repository", "--skip-license",
+                        "-o", "subway.vsix"], cwd=vdir, capture_output=True, timeout=300, shell=(os.name == "nt"))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return vsix if os.path.exists(vsix) else None
+
+
 def ensure_editor_extension(interactive: bool, auto_yes: bool) -> List[str]:
     """Offer or install Subway HUD editor extension in detected editors."""
     pkg_dir = os.path.dirname(os.path.abspath(__file__))
     vsix_path = os.path.join(pkg_dir, "vscode", "subway.vsix")
 
-    agy_ide = os.path.expanduser("~/.antigravity-ide/antigravity-ide/bin/agy-ide")
-    devin_cli = shutil.which("devin") or (
-        "/Applications/Devin.app/Contents/Resources/app/bin/code"
-        if os.path.exists("/Applications/Devin.app/Contents/Resources/app/bin/code") else None
-    )
-    candidates = [
-        ("code", shutil.which("code")),
-        ("cursor", shutil.which("cursor") or (
-            "/Applications/Cursor.app/Contents/Resources/app/bin/cursor"
-            if os.path.exists("/Applications/Cursor.app/Contents/Resources/app/bin/cursor") else None
-        )),
-        ("devin", devin_cli),
-        ("windsurf", shutil.which("windsurf")),
-        ("agy-ide", agy_ide if os.path.exists(agy_ide) else shutil.which("agy-ide")),
-    ]
+    built = build_vsix_if_stale(pkg_dir)
+    if built:
+        vsix_path = built
+    want = _ext_version(pkg_dir)
+    candidates = [(name, _editor_cli(clis, apps, dirs)) for name, clis, apps, dirs in EDITORS]
 
     results = []
     why = "Subway HUD extension integrates the dashboard into your editor."
@@ -1562,18 +1913,12 @@ def ensure_editor_extension(interactive: bool, auto_yes: bool) -> List[str]:
         if not cli_path:
             continue
 
-        try:
-            proc = subprocess.run([cli_path, "--list-extensions"], capture_output=True, text=True, timeout=5)
-            listed = (proc.stdout or "").lower().split() if proc.returncode == 0 else []
-        except Exception:
-            listed = []
-        has_ext = "subway.subway" in listed
-        old_ext = "subway.subway-context" in listed  # the extension's id before the rename
-
-        if has_ext:
-            print(f"  ✓ Editor extension: {name} already has subway.subway installed.")
+        cur, old_ext = _installed_ext(cli_path)
+        if cur and want and _vtuple(cur) >= _vtuple(want):
+            print(f"  ✓ Editor extension: {name} has Subway {cur} (up to date).")
             results.append("installed")
             continue
+        updating = bool(cur) or bool(old_ext)  # an older id counts: replace it without asking
 
         if not os.path.exists(vsix_path):
             print(f"\n  ! Editor extension for {name}: {vsix_path} not found.")
@@ -1582,13 +1927,13 @@ def ensure_editor_extension(interactive: bool, auto_yes: bool) -> List[str]:
             results.append("missing-vsix")
             continue
 
-        if not interactive and not auto_yes:
+        if not updating and not interactive and not auto_yes:
             print(f"\n  Optional: {why}")
             print(f"  To install in {name}: {cli_path} --install-extension {vsix_path}")
             results.append("hint")
             continue
 
-        if interactive and not auto_yes:
+        if not updating and interactive and not auto_yes:
             print(f"\n  {why}")
             answer = input(f"  Install Subway extension in {name} now? [Y/n]: ").strip().lower()
             if answer not in ("", "y", "yes"):
@@ -1596,14 +1941,16 @@ def ensure_editor_extension(interactive: bool, auto_yes: bool) -> List[str]:
                 results.append("declined")
                 continue
 
-        if old_ext:
+        for legacy in old_ext or []:
             try:
-                subprocess.run([cli_path, "--uninstall-extension", "subway.subway-context"], capture_output=True, timeout=60)
+                subprocess.run([cli_path, "--uninstall-extension", legacy], capture_output=True, timeout=60,
+                               shell=(os.name == "nt" and cli_path.lower().endswith(".cmd")))
             except (OSError, subprocess.SubprocessError):
                 pass
         print(f"  Installing Subway extension in {name} ({cli_path} --install-extension {vsix_path})...")
         try:
-            done = subprocess.run([cli_path, "--install-extension", vsix_path], timeout=60).returncode == 0
+            done = subprocess.run([cli_path, "--install-extension", vsix_path, "--force"], timeout=60,
+                                  shell=(os.name == "nt" and cli_path.lower().endswith(".cmd"))).returncode == 0
         except (OSError, subprocess.SubprocessError):
             done = False
 
@@ -1693,6 +2040,9 @@ def main() -> None:
         "antigravity": install_antigravity,
         "opencode": install_opencode,
         "pi": install_pi,
+        "copilot-cli": install_copilot_cli,
+        "cursor": install_cursor,
+        "devin": install_devin,
     }
 
     connected_count = 0

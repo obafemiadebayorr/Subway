@@ -46,6 +46,35 @@ import server as _s
 
 _LITERAL_EDIT_RE = re.compile(r"(?m)^\s*(EDIT \d|old:)")
 
+# A brief (or one of its code-packet headers) names files like `path/to/file.py:12`
+# or `path/to/file.py:symbol`. Capture the repo-relative path, drop the suffix.
+_BRIEF_PATH_RE = re.compile(
+    r"(?<![\w./-])([\w./-]+\.(?:py|js|tsx|ts|md|json|sh|css|html))\b(?::[\w./+-]+)?",
+    re.IGNORECASE,
+)
+
+
+def brief_paths(meta: dict) -> Set[str]:
+    """Repo-relative paths named by the worker's prompt, code packets included."""
+    text = str(meta.get("prompt") or "")
+    out: Set[str] = set()
+    for m in _BRIEF_PATH_RE.finditer(text):
+        path = re.sub(r"^\./", "", m.group(1).replace("\\", "/"))
+        if path:
+            out.add(path)
+    return out
+
+
+def _is_principal_class_thread(meta: dict) -> bool:
+    if meta.get("principal_class") is True:
+        return True
+    thread_kind = str(meta.get("thread_kind") or "")
+    if thread_kind == "independent":
+        return True
+    if thread_kind == "fork" and not (meta.get("thread_parent") or meta.get("parent") or meta.get("parent_thread_id")):
+        return True
+    return False
+
 
 def no_edit_limit(meta: dict, cfg: dict) -> int:
     """Tool calls a writing worker may make before its first edit (0 = no stop).
@@ -54,9 +83,12 @@ def no_edit_limit(meta: dict, cfg: dict) -> int:
     (EDIT n / old: blocks). Code packets alone don't count: they are mandatory and
     often only context, so they would stop workers that still have to work out the edit.
     """
+    if _is_principal_class_thread(meta):
+        return 0
     if "files:write" not in (meta.get("capabilities") or []):
         return 0
-    limit = int(cfg.get("no_edit_tool_calls", 12) or 0)
+    from worker_supervision.pumps import DEFAULT_NO_EDIT_TOOL_CALLS  # one default for both guards
+    limit = int(cfg.get("no_edit_tool_calls", DEFAULT_NO_EDIT_TOOL_CALLS) or 0)
     if limit and _LITERAL_EDIT_RE.search(str(meta.get("prompt") or "")):
         limit = min(limit, int(cfg.get("no_edit_tool_calls_literal", 10) or 10))
     return limit
@@ -87,6 +119,8 @@ def supervise_worker(worker_id: str) -> int:
     limit = int(meta.get("timeout_seconds") or 0)
     deadline = time.time() + limit if limit else None
     is_pi = meta.get("provider") == "pi"
+    is_cursor = meta.get("provider") == "cursor"
+    is_apple = meta.get("provider") == "apple"
     is_agy = meta.get("provider") == "antigravity"
     is_claude = meta.get("provider") == "claude"
     is_copilot = meta.get("provider") == "copilot"
@@ -252,6 +286,8 @@ def supervise_worker(worker_id: str) -> int:
                     env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"permissions": [{"action": "*", "resource": "*", "effect": "ask"}]})
                 env["SUBWAY_WORKER"] = "1"
                 env["SUBWAY_WORKER_ID"] = meta["id"]
+                if _is_principal_class_thread(meta):
+                    env["SUBWAY_THREAD_KIND"] = str(meta.get("thread_kind") or "independent")
                 env["SUBWAY_STATION_ID"] = meta["id"]
                 if meta.get("secret"):
                     env["SUBWAY_WORKER_SECRET"] = meta["secret"]
@@ -300,10 +336,12 @@ def supervise_worker(worker_id: str) -> int:
                         env["SUBWAY_SANDBOX_NET"] = str(policy.net_policy)
                         env["SUBWAY_SANDBOX_WORKTREE"] = real_workdir
                         env["SUBWAY_SANDBOX_STRICT_READS"] = "1" if policy.strict_reads else "0"
-                        if getattr(policy, "read_roots", ()):
-                            env["SUBWAY_SANDBOX_READ_ROOTS"] = os.pathsep.join(
-                                os.path.realpath(os.path.expanduser(r)) for r in policy.read_roots if r
-                            )
+                        _roots = [r for r in getattr(policy, "read_roots", ()) if r]
+                        if str(meta.get("provider") or "") == "antigravity":  # agy reads its own MCP schemas + spilled outputs
+                            from chat_readers.antigravity import _agy_cli_dir
+                            _roots += [os.path.join(_agy_cli_dir(), "mcp"), os.path.join(_agy_cli_dir(), "brain")]
+                        if _roots:
+                            env["SUBWAY_SANDBOX_READ_ROOTS"] = os.pathsep.join(os.path.realpath(os.path.expanduser(r)) for r in _roots)
                         sh_path = os.path.join(os.path.dirname(os.path.abspath(_s.__file__)), "bin", "subway-sandbox-sh")
                         if os.path.exists(sh_path):
                             env["SHELL"] = sh_path
@@ -311,7 +349,7 @@ def supervise_worker(worker_id: str) -> int:
                             env["SUBWAY_SANDBOX_PROXY_PORT"] = str(_sb_proxy.port)
                             env["SUBWAY_SANDBOX_HTTP_PROXY"] = f"http://127.0.0.1:{_sb_proxy.port}"
                 try:
-                    proc = subprocess.Popen(cmd, cwd=workdir, stdin=subprocess.PIPE if is_acp else subprocess.DEVNULL, env=env,
+                    proc = subprocess.Popen(cmd, cwd=workdir, stdin=subprocess.PIPE if (is_acp or is_apple) else subprocess.DEVNULL, env=env,
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 except OSError:
                     _cleanup_sandbox()
@@ -322,6 +360,14 @@ def supervise_worker(worker_id: str) -> int:
                         continue
                     raise
                 current["proc"] = proc
+                if is_apple and proc.stdin:
+                    try:
+                        proc.stdin.write(str(meta.get("prompt") or "").encode("utf-8", "replace"))
+                        proc.stdin.flush()
+                    except Exception:
+                        pass
+                    with contextlib.suppress(Exception):
+                        proc.stdin.close()
                 pump = None
                 stall_timeout = _s._worker_stall_timeout(meta, proc)
                 stall_event = threading.Event()
@@ -419,7 +465,7 @@ def supervise_worker(worker_id: str) -> int:
                 )
                 stderr_thread.start()
 
-                if is_agy or is_claude or is_acp or is_copilot or is_pi:
+                if is_agy or is_claude or is_acp or is_copilot or is_pi or is_cursor or is_apple:
                     run["spent"] = max(run.get("spent", 0), sum(meta.get("usage", {}).get(k, 0) for k in ("input", "output")))
                     run["cap"], run["on_cap"] = turn_cap or int(budget.get("max_tokens") or 0), budget_stop
                     run["max_tool_calls"] = int(budget.get("max_tool_calls") or 0)
@@ -427,6 +473,7 @@ def supervise_worker(worker_id: str) -> int:
                     caps_now = meta.get("capabilities") or []
                     cfg = _s._load_json("config.json") or {}
                     run["no_edit_limit"] = no_edit_limit(meta, cfg)
+                    run["brief_paths"] = brief_paths(meta)
                     run["stale_edit_limit"] = int(cfg.get("calls_since_edit", 25) or 0) if "files:write" in caps_now else 0
                     run["meta"] = meta
                     run["worker_id"] = worker_id
@@ -436,7 +483,18 @@ def supervise_worker(worker_id: str) -> int:
                             name=f"worker-output-{worker_id}", daemon=True,
                         )
                     else:
-                        target_pump = _s._pump_pi if is_pi else (_s._pump_agy if is_agy else (_s._pump_copilot if is_copilot else _s._pump_claude))
+                        if is_pi:
+                            target_pump = _s._pump_pi
+                        elif is_cursor:
+                            target_pump = _s._pump_cursor
+                        elif is_apple:
+                            target_pump = _s._pump_apple
+                        elif is_agy:
+                            target_pump = _s._pump_agy
+                        elif is_copilot:
+                            target_pump = _s._pump_copilot
+                        else:
+                            target_pump = _s._pump_claude
                         pump_args = (proc, out, run, quota_handler, meta) if is_agy else (proc, out, run, quota_handler)
                         pump = threading.Thread(
                             target=target_pump, args=pump_args,
@@ -507,6 +565,10 @@ def supervise_worker(worker_id: str) -> int:
                         _s._add_usage(meta, run.pop("usage"))
                         save_kwargs.update({"usage": meta["usage"], "conversation": run.get("conversation")})
                         save_progress(**save_kwargs)
+                        if run.get("conversation") and meta.get("thread_id"):
+                            with contextlib.suppress(Exception):
+                                import spawn_thread
+                                spawn_thread.set_conversation(meta["thread_id"], str(run["conversation"]))
                     elif save_kwargs:
                         save_progress(**save_kwargs)
                     usage = meta.setdefault("usage", {"input": 0, "output": 0, "cache_read": 0})
@@ -702,6 +764,13 @@ def supervise_worker(worker_id: str) -> int:
                             cmd[idx + 1] = sanitized_prompt
                     continue
 
+                if is_apple and code == 2:
+                    result = {"status": "failed", "exit_code": code, "reason": "Apple Intelligence model not ready"}
+                    break
+                if is_apple and code != 0:
+                    reason = run.get("failure_reason") or f"apple_llm exited with code {code}"
+                    result = {"status": "failed", "exit_code": code, "reason": reason}
+                    break
                 if code != 0:
                     fresh_meta = _s._load_worker(worker_id) or meta
                     stop_r = fresh_meta.get("stop_reason") or ""
@@ -740,6 +809,10 @@ def supervise_worker(worker_id: str) -> int:
                             cmd = _s._agy_resume(cmd, run["conversation"], ask_report, [])
                             continue
                         result = {"status": "failed", "exit_code": 0, "reason": "The agent finished without producing a result."}
+                elif is_pi and run.get("time_limit_hit"):
+                    # pi printed its own limit notice and exited 0: not a finished task. The worktree branch is kept (partial).
+                    result = {"status": "failed", "exit_code": code,
+                              "reason": f"pi stopped at its time limit: {run['time_limit_hit']}. Partial work is kept on the worktree branch."}
                 else:
                     result = {"status": "completed", "exit_code": 0}
                 break
@@ -820,7 +893,13 @@ def supervise_worker(worker_id: str) -> int:
         # a file merely mentioned (or touched before launch) is not evidence of a main-tree write.
         real_changed = [rel_p for rel_p, cur_m in main_changed
                         if cur_m is not None and cur_m > worker_started_at]
-        if real_changed:
+        if real_changed:  # a file now clean vs HEAD was committed by someone else (the principal), not stray-written
+            with contextlib.suppress(Exception):
+                _st = subprocess.run(["git", "-C", proj_dir, "status", "--porcelain", "-z", "--", *real_changed], capture_output=True, text=True, timeout=10)
+                if _st.returncode == 0:  # not a git repo: keep the mtime evidence as is
+                    real_changed = [p for p in real_changed if p in {e[3:] for e in _st.stdout.split("\0") if e}]
+        # Tool calls seen but none were edits/shell writes -> a mention (a reviewer naming the file) is not a write.
+        if real_changed and not (int(run.get("tool_calls") or 0) > 0 and int(run.get("edits") or 0) == 0):
             inspect_text = raw_out or ""
             if not inspect_text and fresh.get("log_file") and os.path.exists(fresh["log_file"]):
                 with contextlib.suppress(Exception):
@@ -845,6 +924,26 @@ def supervise_worker(worker_id: str) -> int:
         _tc = int(run.get("tool_calls") or 0)
         _ed = int(run.get("edits") or 0)
         _st = {"tool_calls": _tc, "edits": _ed}
+        _ad = run.get("adoption") or {}
+        if any(_ad.values()):
+            _st["subway_direct"] = int(_ad.get("direct") or 0); _st["subway_run_script"] = int(_ad.get("run_script") or 0); _st["tool_search_calls"] = int(_ad.get("tool_search") or 0)
+        _pf = fresh.get("patch_path") or os.path.join(_s.WORKERS_DIR, f"{worker_id}.patch")
+        _ps = None
+        if os.path.exists(_pf):
+            import work_kind
+            with open(_pf, encoding="utf-8", errors="replace") as _fh:
+                _ps = work_kind.patch_stats(_fh.read())
+            _st["lines_added"] = _ps["lines_added"]; _st["lines_removed"] = _ps["lines_removed"]; _st["files_changed"] = len(_ps["files"])
+        elif fresh.get("branch_name") and fresh.get("base") and fresh.get("project_dir"):
+            import subprocess as _sp, work_kind
+            _patch_text = _sp.run(
+                ["git", "-C", fresh["project_dir"], "diff", fresh["base"], fresh["branch_name"]],
+                capture_output=True, text=True, timeout=30,
+            ).stdout
+            _ps = work_kind.patch_stats(_patch_text)
+            _st["lines_added"] = _ps["lines_added"]; _st["lines_removed"] = _ps["lines_removed"]; _st["files_changed"] = len(_ps["files"])
+        import work_kind as _wk
+        fresh["work_type"] = _wk.classify(str(fresh.get("role") or ""), str(fresh.get("role_kind") or ""), (_ps or {}).get("files") or [])
         _usage = run.get("usage") if isinstance(run.get("usage"), dict) else {}
         _think = _usage.get("thinking_tokens")
         if _think is None:
@@ -859,7 +958,8 @@ def supervise_worker(worker_id: str) -> int:
             _st["wall_seconds"] = int(max(0, time.time() - worker_started_at))
         except Exception:
             pass
-        fresh["stats"] = _st
+        _saved = (_s._load_worker(worker_id) or {}).get("stats") or {}  # the merge may have recorded lines already
+        fresh["stats"] = {**{k: v for k, v in _saved.items() if k in ("lines_added", "lines_removed", "files_changed")}, **_st}
         fresh["tool_calls"] = _tc
         _s._save_worker(fresh)
     if (result.get("status") == "completed" and not fresh.get("isolate")
@@ -870,8 +970,25 @@ def supervise_worker(worker_id: str) -> int:
         result["response"] = str(run.get("response") or run.get("last_text") or "")
     if result.get("status") == "completed":
         _s._clear_model_stall_cooldown(str(fresh.get("model_used") or fresh.get("model") or ""))
+        with contextlib.suppress(Exception):
+            import local_models as _lm
+            _lm._clear_model_bad(str(fresh.get("model_used") or fresh.get("model") or ""))
     _s._write_json_atomic(_s._exit_file(worker_id), result)
     _s._thread_finished(worker_id, meta, result)
+    with contextlib.suppress(Exception):  # Task board: the worker's task moves to done/stalled/blocked.
+        import thread_tasks
+        _builds = "files:write" in (fresh.get("capabilities") or [])
+        thread_tasks.worker_ended(worker_id, str(result.get("status") or ""), str(result.get("reason") or ""),
+                                  files_changed=((0 if no_changes else 1) if _builds else None))
+    with contextlib.suppress(Exception):
+        _conv = meta.get("conversation") or fresh.get("conversation")
+        if _conv:
+            _tid = meta.get("thread_id") or fresh.get("thread_id")
+            if _tid:
+                with contextlib.suppress(Exception):
+                    import spawn_thread
+                    spawn_thread.set_conversation(str(_tid), str(_conv))
+            import task_import; task_import.sync_chat(_s.resolve(str(_conv)))
     _s._wake_worker_milestone(worker_id, meta, result)
     _s._update_worker_status(_s._load_worker(worker_id) or meta)
     with contextlib.suppress(Exception):

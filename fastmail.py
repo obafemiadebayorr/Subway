@@ -136,6 +136,54 @@ def append_event(kind: str, msg: Dict[str, Any]) -> None:
             _s.log(f"failed to append fastmail event for {msg.get('id')}: {e}")
 
 
+def _emit_mail_manifest(msg: Dict[str, Any], state_override: str = "") -> None:
+    """Best-effort emit of a ``mail`` envelope for a fastmail state change.
+
+    Emitting is best-effort: a broken/absent manifest store must never break
+    message creation or state transitions. Writes stay under the same
+    SUBWAY_DIR as the fastmail store so tests with a temp dir never touch the
+    real home directory.
+    """
+    try:
+        import manifest.envelope
+        import manifest.store
+
+        thread_id = str(
+            msg.get("thread_id") or msg.get("to_chat") or msg.get("to") or "main"
+        )
+        block = {
+            "type": "mail",
+            "entity_id": str(msg.get("id") or ""),
+            "direction": str(msg.get("direction") or "outbound"),
+            "from_chat": str(msg.get("from_chat") or msg.get("from") or ""),
+            "to_chat": str(msg.get("to_chat") or msg.get("to") or ""),
+            "state": str(state_override or msg.get("state") or "sent"),
+            "reply_to": msg.get("reply_to") or None,
+            "fast": bool(msg.get("fast", msg.get("mode") == "fast")),
+            "text": str(msg.get("text") or "")[:500],
+        }
+        actor = {
+            "kind": "station",
+            "id": str(msg.get("from_chat") or msg.get("from") or "subway"),
+            "verified": True,
+        }
+        ev = manifest.envelope.make_envelope(
+            thread=thread_id,
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block=block,
+            actor=actor,
+        )
+        manifest.store.append_event(
+            thread_id,
+            ev,
+            base_dir=_s.SUBWAY_DIR if hasattr(_s, "SUBWAY_DIR") else None,
+        )
+    except Exception:
+        pass
+
+
 def set_state(msg_id: str, state: str, detail: str = "") -> bool:
     if state not in VALID_STATES:
         return False
@@ -156,6 +204,7 @@ def set_state(msg_id: str, state: str, detail: str = "") -> bool:
             msg["delivery"] = delivery
         _atomic_write_json(os.path.join(_messages_dir(), f"{msg_id}.json"), msg)
     append_event(state, msg)
+    _emit_mail_manifest(msg)
     try:
         import fastmail_broadcast
         fastmail_broadcast.notify_activity()
@@ -207,6 +256,7 @@ def create_message(target: Dict[str, Any], text: str, from_chat: str = "",
     }
     save_message(msg)
     append_event("created", msg)
+    _emit_mail_manifest(msg)
     return msg
 
 MAIL_DEFAULTS: Dict[str, Any] = {

@@ -1,13 +1,12 @@
 """Forks, rewind and resume engine for Subway (W13).
 
 Handles:
-- Part (a): detect_forked_chat: linking forked sessions to parent in threads.py with 'forked' edge,
-  recording 'forked' thread event, and carrying over mode, budget, and file locks/claims.
-- Part (b): trace_live_branch: tracing parentUuid backwards from latest leaf to return ONLY the live branch,
-  inserting [REWOUND at ...] marker where branch diverged, recording 'rewound' thread event.
-- Part (c): workers_after_rewind: identifying workers started after rewind point.
-- Part (e): PROVIDER_RESUME_SUPPORT table and session resume logic for retry/rejection.
-- Routes / tools for POST /api/composer/rewind and POST /api/composer/fork with restorable git checkpoints.
+- workers_after_rewind: identifying workers started after rewind point.
+- create_git_checkpoint: restorable git checkpoints before rewinding.
+- carry_over_parent_state: carrying over mode, budget, and file claims from parent.
+- rewind_thread / fork_thread / fork_conversation: rewind and fork orchestration.
+- native_fork_args / native_fork_cmd / apply_fork: provider CLI fork flags.
+- PROVIDER_RESUME_SUPPORT table and session resume logic for retry/rejection.
 """
 from __future__ import annotations
 
@@ -29,19 +28,37 @@ PROVIDER_RESUME_SUPPORT: Dict[str, Dict[str, Any]] = {
         "supported": True,
         "mechanism": "cli_flag",
         "flag": "--resume",
-        "description": "Claude Code supports resuming a session via `claude --resume <session_id>`",
+        "fork_flag": "--fork-session",
+        "description": "Claude Code supports native fork via `claude --resume <session_id> --fork-session`",
     },
     "antigravity": {
         "supported": False,
-        "mechanism": "none",
+        "mechanism": "primer",
         "flag": None,
-        "description": "Antigravity CLI currently does not support headless session resume flags (measured: respin used)",
+        "fork_at": "forks_store",
+        "description": "Antigravity's CLI has no fork flag, so a whole-chat launch uses a primer; a fork at a turn "
+                       "is native (forks_store/antigravity.py copies the conversation up to that turn)",
     },
     "opencode": {
         "supported": True,
-        "mechanism": "session_load",
+        "mechanism": "cli_flag",
         "flag": "--session",
-        "description": "OpenCode supports session resume via ACP session/load or --session <session_id>",
+        "fork_flag": "--fork",
+        "description": "OpenCode supports native fork via `opencode run --session <session_id> --fork`",
+    },
+    "pi": {
+        "supported": True,
+        "mechanism": "cli_flag",
+        "flag": "--fork",
+        "fork_flag": "--fork",
+        "description": "Pi supports native fork via `pi --fork <path|id>`",
+    },
+    "codex": {
+        "supported": True,
+        "mechanism": "cli_flag",
+        "flag": "fork",
+        "fork_flag": "fork",
+        "description": "Codex supports native fork via `codex fork <session_id>`",
     },
 }
 
@@ -143,163 +160,6 @@ def create_git_checkpoint(base_dir: Optional[str] = None, note: str = "") -> Dic
         json.dump(meta, f, indent=2)
 
     return meta
-
-
-def trace_live_branch(
-    turns: List[Dict[str, Any]],
-    record_event: bool = True,
-    thread_id: str = "",
-) -> Tuple[List[Dict[str, Any]], bool]:
-    """Trace chain backwards from the latest leaf turn via parentUuid.
-    
-    Returns ONLY the live branch (skipping abandoned rewound branches).
-    Inserts a [REWOUND at ...] marker where the branch diverged.
-    If record_event is True and thread_id is provided, records 'rewound' thread event in threadlog.
-    """
-    if not turns:
-        return [], False
-
-    # Check if turns have uuid and parentUuid
-    has_uuids = any("uuid" in t for t in turns if isinstance(t, dict))
-    if not has_uuids:
-        return turns, False
-
-    # Build lookup map: uuid -> turn
-    by_uuid: Dict[str, Dict[str, Any]] = {}
-    leaf_candidate = None
-    all_uuids = set()
-    parent_uuids = set()
-
-    for t in turns:
-        if not isinstance(t, dict):
-            continue
-        u = t.get("uuid")
-        if u:
-            by_uuid[u] = t
-            all_uuids.add(u)
-            p = t.get("parentUuid")
-            if p:
-                parent_uuids.add(p)
-            leaf_candidate = t  # last one encountered with uuid
-
-    if not leaf_candidate:
-        return turns, False
-
-    # Trace backwards from the latest leaf turn
-    live_chain: List[Dict[str, Any]] = []
-    curr: Optional[Dict[str, Any]] = leaf_candidate
-    visited = set()
-
-    while curr:
-        u = curr.get("uuid")
-        if u in visited:
-            break
-        if u:
-            visited.add(u)
-        live_chain.append(curr)
-        p = curr.get("parentUuid")
-        if not p or p not in by_uuid:
-            break
-        curr = by_uuid.get(p)
-
-    live_chain.reverse()
-
-    # Did we rewind / abandon any turn that was in turns?
-    abandoned = [t for t in turns if isinstance(t, dict) and t.get("uuid") and t.get("uuid") not in visited]
-    was_rewound = len(abandoned) > 0
-
-    if was_rewound:
-        # Divergence point is the first common ancestor or the turn after fork
-        divergence_time = time.time()
-        # Find first turn in abandoned that branched off
-        first_abandoned = abandoned[0]
-        abandoned_time = first_abandoned.get("timestamp") or divergence_time
-        time_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(abandoned_time) if isinstance(abandoned_time, (int, float)) else time.time()))
-
-        # Insert marker
-        marker_turn = {
-            "type": "system",
-            "role": "system",
-            "content": f"[REWOUND at {time_str}]",
-            "rewound": True,
-            "timestamp": abandoned_time,
-        }
-        # Insert marker at the beginning of the diverged live chain, or right before leaf branch
-        live_chain.insert(0, marker_turn)
-
-        if record_event and thread_id:
-            try:
-                threadlog.record_event(
-                    base_dir=str(_s.SUBWAY_DIR),
-                    thread_id=thread_id,
-                    kind="rewound",
-                    detail={"divergence_time": abandoned_time, "abandoned_count": len(abandoned)},
-                )
-            except Exception:
-                pass
-
-    return live_chain, was_rewound
-
-
-def detect_forked_chat(
-    session_id: str,
-    transcript_lines: List[Any],
-    parent_id: str = "",
-    carry_over: bool = True,
-) -> Optional[Dict[str, Any]]:
-    """Detect if a chat session is forked from another.
-    
-    When a new session id's transcript copies a parent session's prefix
-    (or parent_id / forked_from is detected):
-    - Link sub-workers to parent in threads.py with a "forked" edge:
-      record_edge(parent_id, session_id, "forked", ...)
-    - Record a "forked" thread event in threadlog
-    - Offer / optionally carry over parent's mode (permission_mode, terminal_mode),
-      budget_tokens, and active file claims (locks.py).
-    """
-    detected_parent = parent_id
-
-    # If parent_id not explicitly given, inspect transcript for parent_id / forked_from or prefix match
-    if not detected_parent:
-        for line in transcript_lines:
-            if isinstance(line, dict):
-                if line.get("forked_from"):
-                    detected_parent = str(line["forked_from"])
-                    break
-                if line.get("parent_session_id"):
-                    detected_parent = str(line["parent_session_id"])
-                    break
-
-    if not detected_parent:
-        return None
-
-    # Record edge in threads.py
-    edge_record = threads.record_edge(
-        detected_parent,
-        session_id,
-        kind="forked",
-        detail={"forked_at": time.time()},
-        base_dir=str(_s.SUBWAY_DIR),
-    )
-
-    # Record thread event in threadlog
-    threadlog.record_event(
-        base_dir=str(_s.SUBWAY_DIR),
-        thread_id=session_id,
-        kind="forked",
-        detail={"parent_id": detected_parent, "session_id": session_id},
-    )
-
-    carried: Dict[str, Any] = {}
-    if carry_over:
-        carried = carry_over_parent_state(detected_parent, session_id)
-
-    return {
-        "session_id": session_id,
-        "parent_id": detected_parent,
-        "edge": edge_record,
-        "carried_over": carried,
-    }
 
 
 def carry_over_parent_state(parent_id: str, new_session_id: str) -> Dict[str, Any]:
@@ -437,3 +297,203 @@ def fork_thread(
         "forked_at": fork_ts,
         "carried_over": carried,
     }
+
+
+def native_fork_args(provider: str, session_id: str, at_message: str = "") -> Optional[List[str]]:
+    """Return native CLI fork flags for a provider, or None if unsupported/empty session_id.
+
+    at_message (Claude only): the transcript uuid to fork at; the new session holds the
+    conversation up to and including that message (`--resume-session-at`)."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return None
+    prov = (provider or "").strip().lower()
+    if prov == "claude":
+        at = (at_message or "").strip()
+        return ["--resume", sid, "--fork-session"] + (["--resume-session-at", at] if at else [])
+    if prov in ("opencode", "local"):
+        return ["--session", sid, "--fork"]
+    if prov == "pi":
+        return ["--fork", sid]
+    return None
+
+
+def native_fork_cmd(provider: str, session_id: str, prompt: str = "") -> list[str] | None:
+    """Return argv for a provider's native fork command, or None if unsupported/empty session_id."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return None
+    prov = (provider or "").strip().lower()
+    p = (prompt or "")
+    args = native_fork_args(prov, sid)
+    if prov == "claude" and args is not None:
+        cmd = ["claude"] + args
+        if p:
+            cmd += ["-p", p]
+        return cmd
+    if prov == "opencode" and args is not None:
+        cmd = ["opencode", "run"] + args
+        if p:
+            cmd.append(p)
+        return cmd
+    if prov == "pi" and args is not None:
+        cmd = ["pi"] + args
+        if p:
+            cmd += ["-p", p]
+        return cmd
+    if prov == "codex":
+        cmd = ["codex", "fork", sid]
+        if p:
+            cmd.append(p)
+        return cmd
+    return None
+
+
+import re
+from typing import Optional, Dict, Any, List
+
+NATIVE_FORK = ("claude", "pi", "opencode")
+
+
+def primer_text(chat_id: str, prompt: str = "") -> str:
+    """Opening context for a fork on a provider without a native fork: the parent's decisions."""
+    try:
+        from cli_tools.chats import t_read_chat
+        decisions = str(t_read_chat(chat_id=chat_id, mode="decisions"))[:12000]
+    except Exception as e:
+        decisions = f"(could not read parent: {e})"
+    return f"You continue from chat {chat_id}. Its decisions so far:\n{decisions}\n\n" + (prompt or "")
+
+
+def apply_fork(provider: str, cmd: list, thread_id: str) -> tuple:
+    """(cmd, method) for a forked launch: native flags where the CLI has them, else 'primer'."""
+    cmd = list(cmd)
+    for flag in ("--resume", "--session", "--conversation"):
+        while flag in cmd:
+            i = cmd.index(flag)
+            del cmd[i:i + 2]
+    args = native_fork_args(provider, thread_id)
+    if args is not None:
+        return cmd + args, "native"
+    return cmd, "primer"
+
+
+def fork_conversation(chat_id: str, provider: str = "", prompt: str = "", base_dir: Optional[str] = None) -> Dict[str, Any]:
+    """Fork a chat and launch the fork: native on Claude, pi and OpenCode, a decisions primer elsewhere."""
+    res = fork_thread(chat_id, base_dir=base_dir)   # keeps edge/event/carry-over
+    cmd = native_fork_cmd(provider, chat_id, prompt)
+    if cmd is not None:
+        res["command"] = cmd  # for display only
+    from workers.spawn import t_spin_worker
+    out = str(t_spin_worker(role=f"Fork of {chat_id[:12]}", prompt=prompt or "Continue from here.",
+                            provider=provider or "auto", thread=chat_id, fork=True))
+    m = re.search(r"worker_[0-9a-f]{6}", out)
+    method = "native" if (provider or "").lower() in NATIVE_FORK else "primer"
+    res.update(worker_id=m.group(0) if m else "", launch=out[:400], method=method)
+    if method == "primer":
+        res["primer"] = primer_text(chat_id, prompt)
+    return res
+
+
+def claude_fork_point(path: str, cut_ts: float, role: str = "assistant", text: str = "") -> str:
+    """The transcript uuid a Claude fork at one HUD row should resume at.
+
+    Rows carry the exchange's start time (the human message's timestamp). A user row forks at
+    that human message; an assistant row forks at the last main-chain record of its exchange,
+    or, for a mid-exchange reply (a hook break), at the record holding that reply's text.
+    Returns "" when the row can't be placed (the caller falls back to a transplant)."""
+    import json as _json
+    try:
+        from transplant.ir import norm_ts
+    except Exception:
+        norm_ts = None
+    recs = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"uuid"' not in line:
+                    continue
+                try:
+                    o = _json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(o, dict) or not o.get("uuid") or o.get("isSidechain"):
+                    continue
+                if o.get("type") not in ("user", "assistant"):
+                    continue
+                recs.append(o)
+    except OSError:
+        return ""
+
+    def ts_of(o):
+        t = o.get("timestamp")
+        try:
+            return float(norm_ts(t)) if norm_ts and t else None
+        except Exception:
+            return None
+
+    def human(o):
+        if o.get("type") != "user" or o.get("isMeta") or o.get("isCompactSummary"):
+            return False
+        c = (o.get("message") or {}).get("content")
+        if isinstance(c, str):
+            return bool(c.strip())
+        return isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "text" for b in c)
+
+    start = None
+    for i, o in enumerate(recs):
+        t = ts_of(o)
+        if human(o) and t is not None and abs(t - float(cut_ts)) < 0.002:
+            start = i
+    if start is None:
+        return ""
+    if role == "user":
+        return str(recs[start]["uuid"])
+    end = len(recs)
+    for j in range(start + 1, len(recs)):
+        if human(recs[j]):
+            end = j
+            break
+    body = recs[start + 1:end]
+    if not body:
+        return ""
+    want = (text or "").strip()[:200]
+    if want:
+        for j in range(len(body) - 1, -1, -1):
+            o = body[j]
+            if o.get("type") != "assistant":
+                continue
+            c = (o.get("message") or {}).get("content")
+            parts = [b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text"] if isinstance(c, list) else [str(c or "")]
+            if any(want and p.strip().startswith(want[:120]) for p in parts):
+                # The final reply forks at the exchange's last record; a mid-exchange one at its own.
+                last_asst = max(k for k, x in enumerate(body) if x.get("type") == "assistant")
+                return str((body[last_asst] if j == last_asst else o)["uuid"])
+    return str(body[-1]["uuid"])
+
+
+_TARGETS_CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
+
+
+def fork_targets(ttl: float = 60.0) -> Dict[str, Dict[str, bool]]:
+    """{provider: {launch, native_at}}: a fork can only start where a headless launcher and its
+    binary exist; native_at says a same-provider fork at a turn copies the provider's own session
+    (anything else becomes a transplant)."""
+    import time as _time
+    now = _time.time()
+    if _TARGETS_CACHE["data"] is not None and now - float(_TARGETS_CACHE["at"]) < ttl:
+        return _TARGETS_CACHE["data"]
+    import provider_lines as fl
+    import forks_store
+    out: Dict[str, Dict[str, bool]] = {}
+    for prov, entry in getattr(fl, "HEADLESS_CONTINUE", {}).items():
+        try:
+            launch = bool(fl._find_headless_bin(entry[0]))
+        except Exception:
+            launch = False
+        out[prov] = {"launch": launch, "native_at": prov == "claude" or forks_store.fork_fn(prov) is not None}
+    for alias, prov in forks_store.ALIASES.items():
+        if prov in out and alias not in out:
+            out[alias] = dict(out[prov])
+    _TARGETS_CACHE.update(at=now, data=out)
+    return out

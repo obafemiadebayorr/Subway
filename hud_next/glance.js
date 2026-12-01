@@ -40,7 +40,7 @@ a.bc:focus-visible,.bc a:focus-visible,.bc button:focus-visible{outline:2px soli
 .wk{display:flex;flex-direction:column;gap:2px}
 .wk-row{display:grid;grid-template-columns:10px minmax(0,1fr) auto;align-items:center;gap:10px;padding:9px 2px;border-top:1px solid var(--hair);font-size:14px}
 .wk-row:first-child{border-top:0}
-.wk-dot{width:8px;height:8px;border-radius:50%;background:var(--sky)}
+.wk-dot{width:var(--dot);height:var(--dot);border-radius:50%;background:var(--sky)}
 .wk-dot.wait{background:#C99A26}.wk-dot.fail{background:#C0392B}.wk-dot.done{background:#B9C2BC}
 .wk-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wk-name em{font-style:normal;color:var(--muted);margin-left:6px;font-size:12px}

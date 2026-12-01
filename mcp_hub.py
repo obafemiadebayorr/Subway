@@ -370,12 +370,29 @@ class StdioServer:
         safe = "".join(c if c.isalnum() or c in ".-_@" else "_" for c in self.key)
         return os.path.join(base, safe + ".log")
 
-    def _spawn(self):
+    def _spawn(self, visible=None):
         env = os.environ.copy()
         env.update(self.spec.get("env") or {})
         stderr = open(self._log_path(), "a", encoding="utf-8")
+        if visible is None:
+            visible = getattr(self, "_visible_override", None)
+        if visible is None:
+            visible = False
+            try:
+                import server
+                cfg = server._load_json("config.json") or {}
+                visible = bool(cfg.get("hub_browser_visible", False))
+            except Exception:
+                visible = False
+        self.visible = bool(visible)
+        args = list(self.spec.get("args") or [])
+        if self.visible:
+            args = [
+                a for a in args
+                if a != "--headless" and not str(a).startswith("--headless=")
+            ]
         self.proc = subprocess.Popen(
-            [self.spec["command"]] + list(self.spec.get("args") or []),
+            [self.spec["command"]] + args,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=stderr,
@@ -681,6 +698,41 @@ class HttpServer:
         self._tools_cache = None
 
 
+def _headless_args(args):
+    return any(str(a) == "--headless" or str(a).startswith("--headless=") for a in (args or []))
+
+
+def _desired_visible(override=None):
+    """Resolve the wanted browser mode: an explicit per-call override beats the setting."""
+    if override is not None:
+        return bool(override)
+    try:
+        import server
+        cfg = server._load_json("config.json") or {}
+        return bool(cfg.get("hub_browser_visible", False))
+    except Exception:
+        return False
+
+
+def _sync_visible(srv, visible=None):
+    """Recycle a running lent stdio server when its browser mode no longer matches.
+
+    A spec keeps its --headless flag; we only strip it from the process argv, so the
+    recorded ``srv.visible`` tells us how the live process was actually spawned.
+    Stopping and letting the next start spawn a fresh process makes a setting toggle
+    (or a per-call ``visible`` override) take effect without restarting Subway.
+    """
+    if not isinstance(srv, StdioServer):
+        return
+    if not _headless_args(srv.spec.get("args")):
+        return
+    desired = _desired_visible(visible)
+    with _get_lock(srv.key):
+        srv._visible_override = desired
+        if srv.alive() and bool(getattr(srv, "visible", False)) != desired:
+            srv.stop()
+
+
 def _get_server(key_or_name, project_dir=""):
     spec = _ensure_spec(key_or_name, project_dir=project_dir)
     if not spec.get("supported"):
@@ -696,8 +748,9 @@ def _get_server(key_or_name, project_dir=""):
     return srv
 
 
-def get(key_or_name, project_dir=""):
+def get(key_or_name, project_dir="", visible=None):
     srv = _get_server(key_or_name, project_dir=project_dir)
+    _sync_visible(srv, visible)
     lock = _get_lock(srv.key)
     with lock:
         if not srv.alive():
@@ -730,8 +783,9 @@ def tools(key_or_name, project_dir=""):
     return _with_restart(srv, lambda: srv.tools())
 
 
-def call(key_or_name, tool, arguments=None, timeout=120, project_dir=""):
+def call(key_or_name, tool, arguments=None, timeout=120, project_dir="", visible=None):
     srv = _get_server(key_or_name, project_dir=project_dir)
+    _sync_visible(srv, visible)
     return _with_restart(srv, lambda: srv.call(tool, arguments, timeout=timeout))
 
 
@@ -900,9 +954,9 @@ def hub_tools(server, project_dir=""):
     return tools(server, project_dir=project_dir)
 
 
-def hub_call(server, tool, arguments=None, timeout=120, project_dir=""):
+def hub_call(server, tool, arguments=None, timeout=120, project_dir="", visible=None):
     """Call a tool on a hosted stdio MCP server."""
-    return call(server, tool, arguments=arguments, timeout=timeout, project_dir=project_dir)
+    return call(server, tool, arguments=arguments, timeout=timeout, project_dir=project_dir, visible=visible)
 
 
 def _claude_credential_blobs():
@@ -1056,11 +1110,11 @@ def share_mode(spec):
     return SHARE_DEFAULTS.get(name, "per_worker")
 
 
-def native_specs(needs, project_dir="", worker_id="", ttl=3900):
+def native_specs(needs=None, project_dir="", worker_id="", ttl=3900):
     """Specs a worker should launch itself: every granted server except the shared ones.
     Per-worker browsers get an isolated profile so parallel workers never fight over one Chrome."""
     out = []
-    for spec in worker_servers(needs, project_dir, worker_id=worker_id, ttl=ttl):
+    for spec in worker_servers(needs or [], project_dir, worker_id=worker_id, ttl=ttl):
         if share_mode(spec) == "shared":
             continue
         spec = dict(spec)
@@ -1071,3 +1125,20 @@ def native_specs(needs, project_dir="", worker_id="", ttl=3900):
         spec["args"] = args
         out.append(spec)
     return out
+
+
+def thin_tool_index(tools, provider=""):
+    """Thin name+description index for providers that load tools lazily (tool_search/codemode/use_feature); None when the provider wants full schemas."""
+    try:
+        import railyard
+        m = railyard.best_method_for(provider or "", "tool_retrieval").get("method")
+    except Exception:
+        return None
+    if m not in ("tool_search", "codemode", "use_feature"):
+        return None
+    out = []
+    for name, spec in sorted((tools or {}).items()):
+        d = spec[1] if isinstance(spec, (tuple, list)) and len(spec) > 1 else {}
+        out.append({"name": name, "description": str((d or {}).get("description", ""))[:120]})
+    return out
+

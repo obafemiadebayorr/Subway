@@ -117,13 +117,29 @@ def estimate_complexity(prompt: str, role: str = "") -> Dict[str, Any]:
                 effort, mode = "max", "god"
                 recommended_provider = "claude"
 
+    try:
+        from workers.patterns import route_workflow_pattern
+        pat = route_workflow_pattern(prompt, role=role)
+        wf_pattern = pat["name"]
+        wf_reason = pat["reason"]
+    except Exception:
+        wf_pattern = "feature_build"
+        wf_reason = ""
+
     return {
         "tier": tier,
         "effort": effort,
         "mode": mode,
         "recommended_provider": recommended_provider,
         "rationale": rationale,
+        "workflow_pattern": wf_pattern,
+        "pattern_reason": wf_reason,
     }
+
+def recommend_pattern(prompt: str, role: str = "", pattern: str = "") -> Dict[str, Any]:
+    """Recommend a workflow pattern for a task or resolve an explicit pattern."""
+    from workers.patterns import route_workflow_pattern
+    return route_workflow_pattern(prompt, role=role, explicit_pattern=pattern)
 
 def _skill_for(role: str, prompt: str) -> Tuple[str, str]:
     """The role says what kind of work this is. The task decides only when the role doesn't say."""
@@ -136,6 +152,35 @@ def _skill_for(role: str, prompt: str) -> Tuple[str, str]:
         if _s._has_any(text, words):
             return skill, "the task"
     return "reasoning", "the default"
+
+def _emit_routing_manifest(chosen_provider, chosen_model, reason="default", complexity=None, quota_left_pct=None, pot=None, weights_used=None, thread_id="main"):
+    try:
+        from manifest.envelope import make_envelope
+        from manifest.store import append_event
+
+        block = {
+            "type": "routing",
+            "chosen_provider": str(chosen_provider),
+            "chosen_model": str(chosen_model),
+            "reason": str(reason or "default"),
+            "complexity": complexity,
+            "quota_left_pct": quota_left_pct,
+            "pot": pot,
+            "weights_used": weights_used,
+        }
+        ev = make_envelope(
+            thread=str(thread_id or "main"),
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block=block,
+            actor={"kind": "station", "id": str(thread_id or "main"), "verified": True},
+        )
+        base_dir = getattr(_s, "SUBWAY_DIR", None)
+        append_event(str(thread_id or "main"), ev, base_dir=base_dir)
+    except Exception:
+        pass
+
 
 def _pool_left(providers: List[Dict[str, Any]], provider: str, model: str) -> Optional[float]:
     """Lowest live allowance for this model, or None when the tool doesn't report one."""
@@ -175,14 +220,16 @@ def route_task(prompt: str, role: str = "", private: bool = False, god: bool = F
     privacy_flagged = explicit_private or (privacy_mode != "off" and assessment["private"])
     private_reason = "explicit private flag" if explicit_private else (assessment["reason"] if privacy_flagged else "")
     private_kind = "explicit_phrase" if explicit_private else (assessment["kind"] if privacy_flagged else "none")
-    local_model = _s.choose_local_model(need_tools=False) if privacy_flagged else None
+    local_model = _s.choose_local_model(need_tools=True) if privacy_flagged else None  # workers always use tools
     force_local = privacy_flagged and (
         explicit_private or privacy_mode in ("local_only", "off") or bool(local_model)
     )
     if force_local:
-        return {"order": ["local"], "picks": [{"provider": "local", "model": local_model or "local"}], "tier": c["tier"], "effort": c["effort"],
+        res = {"order": ["local"], "picks": [{"provider": "local", "model": local_model or "local"}], "tier": c["tier"], "effort": c["effort"],
                 "private": True, "private_reason": private_reason, "private_kind": private_kind, "skill": skill,
                 "reason": "Private task routed to local models."}
+        _emit_routing_manifest("local", local_model or "local", reason=res["reason"], complexity=c, quota_left_pct=None, pot=None, weights_used=None)
+        return res
 
     tier = "frontier" if god else c["tier"]
     need = _s.TIER_STRENGTH[tier]
@@ -236,7 +283,7 @@ def route_task(prompt: str, role: str = "", private: bool = False, god: bool = F
             model_name = _s._resolve_agy_model(model_name)
         elif not model_name:
             if m["provider"] == "local":
-                model_name = _s.choose_local_model(need_tools=False) or "local"
+                model_name = _s.choose_local_model(need_tools=True) or "local"
             elif m["provider"] == "opencode":
                 oc_cand = [om for om in _s._opencode_models() if om and not _s._model_is_bad(om) and not _s._is_opencode_model_exhausted(om, providers)]
                 model_name = oc_cand[0] if oc_cand else ""
@@ -265,7 +312,12 @@ def route_task(prompt: str, role: str = "", private: bool = False, god: bool = F
         # Autonomous routing strictly picks from the 0-Theos free models unless god/frontier mode is enabled.
         if m["provider"] == "pi" and (m.get("theos_cost") or 0) > 0 and not god:
             continue
+        from worker_supervision.reroute import get_model_reliability_penalty
+        penalty = get_model_reliability_penalty(m["provider"], model_name)
+        if penalty >= 0.95:
+            continue
         m_entry = dict(m, model=model_name)
+        m_entry["reliability_penalty"] = penalty
         strength = float(m_entry.get(skill) if m_entry.get(skill) is not None else 1)
         left = _s._pool_left(providers, m_entry["provider"], m_entry["model"])
         if left is not None and left <= 0:
@@ -375,11 +427,12 @@ def route_task(prompt: str, role: str = "", private: bool = False, god: bool = F
 
     if god:
         # God mode: prefer the strongest model that still has quota, reaching for frontier models
-        enough.sort(key=lambda r: (r[3], -float(r[2].get("adaptive_weight") or 1.0), -r[0], bool(r[2].get("scarce")), -r[1]))
+        enough.sort(key=lambda r: (r[3], float(r[2].get("reliability_penalty") or 0.0), -float(r[2].get("adaptive_weight") or 1.0), -r[0], bool(r[2].get("scarce")), -r[1]))
     elif need >= 4:
         # Hard work: the strongest model, and a scarce one only if nothing else is as strong. Free models last on code edits.
         enough.sort(key=lambda r: (
             r[3],
+            float(r[2].get("reliability_penalty") or 0.0),
             -float(r[2].get("adaptive_weight") or 1.0),
             2 if (r[2]["provider"] == "copilot" and (copilot_limited or copilot_chat_low or r[2].get("copilot_low"))) else (
                 2 if is_code_edit and r[2].get("high_no_change") else (1 if is_code_edit and (r[2].get("free") or r[2]["model"].endswith("-free") or r[2]["provider"] == "local") else 0)
@@ -390,9 +443,15 @@ def route_task(prompt: str, role: str = "", private: bool = False, god: bool = F
         ))
     else:
         # Everyday work: prefer provider tier according to task type, then weakest good enough, saving strong allowances.
-        enough.sort(key=lambda r: (r[3], -float(r[2].get("adaptive_weight") or 1.0), _pref(r[2]), r[0], -r[1]))
+        enough.sort(key=lambda r: (r[3], float(r[2].get("reliability_penalty") or 0.0), -float(r[2].get("adaptive_weight") or 1.0), _pref(r[2]), r[0], -r[1]))
 
-    picks = [{"provider": r[2]["provider"], "model": r[2]["model"]} for r in enough if (r[2].get("model") or "").strip() and not _s._model_is_bad(r[2].get("model") or "")]
+    picks = [
+        {"provider": r[2]["provider"], "model": r[2]["model"]}
+        for r in enough
+        if (r[2].get("model") or "").strip()
+        and not _s._model_is_bad(r[2].get("model") or "")
+        and float(r[2].get("reliability_penalty") or 0.0) < 0.95
+    ]
     first = picks[0] if picks else {}
     label = first.get("model") or first.get("provider", "no agent")
     first_entry = next((r[2] for r in enough if r[2].get("provider") == first.get("provider") and r[2].get("model") == first.get("model")), {})
@@ -409,9 +468,29 @@ def route_task(prompt: str, role: str = "", private: bool = False, god: bool = F
     else:
         reason = f"{tier.capitalize()} {skill} task, with skill taken from {skill_from}. {label} is " + \
                  ("the strongest available." if need >= 4 else "the cheapest good enough, saving stronger allowances.")
+
+    chosen_p = first.get("provider", "")
+    chosen_m = first.get("model", "")
+    quota_left = None
+    if picks and enough:
+        first_match = next((r for r in enough if r[2].get("provider") == chosen_p and r[2].get("model") == chosen_m), None)
+        if first_match:
+            quota_left = first_match[1]
+    _emit_routing_manifest(
+        chosen_provider=chosen_p,
+        chosen_model=chosen_m,
+        reason=reason,
+        complexity=c,
+        quota_left_pct=quota_left,
+        pot=None,
+        weights_used=learned_edges if learned_edges else None,
+    )
+
     return {"order": list(dict.fromkeys(p["provider"] for p in picks)), "picks": picks, "tier": tier, "effort": c["effort"],
             "private": privacy_flagged, "private_reason": private_reason, "private_kind": private_kind,
-            "skill": skill, "reason": reason}
+            "skill": skill, "reason": reason,
+            "workflow_pattern": c.get("workflow_pattern", "feature_build"),
+            "pattern_reason": c.get("pattern_reason", "")}
 
 def t_routing_weights(role: str = "", complexity: str = "") -> str:
     """Return learned routing weights, run counts, and last explanation for matching roles and tiers."""
@@ -505,13 +584,14 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
                 cmd.append(f"--allow-tool=write({os.path.realpath(safe_workdir)}/**)")
             if "terminal:safe" in caps:
                 cmd.extend(f"--allow-tool=shell({command}:*)" for command in _s.AGY_SAFE_COMMANDS + _s.COPILOT_SANDBOXED_COMMANDS)
+        # Lean flags for copilot/pi/antigravity are applied in workers/spawn.py.
         return cmd
 
     if provider == "claude":
         cmd = [bin_path, "--model", model]
         if effort:  # Only send --effort when the model actually has levels.
             cmd.extend(["--effort", effort])
-        cmd.extend(["--output-format", "stream-json", "--verbose"])
+        cmd.extend(["--output-format", "stream-json", "--verbose", "--include-partial-messages"])
         if thread_id:
             cmd.extend(["--resume", thread_id])
         if "browser" in caps:
@@ -535,7 +615,11 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
             cmd.extend(["--permission-prompt-tool", "mcp__subway_permit__request", "--mcp-config", json.dumps(
                 {"mcpServers": {"subway_permit": {"command": sys.executable,
                                                   "args": [os.path.abspath(_s.__file__), "__permit_server", worker_id]}}})])
-        return cmd + ["--output-format", "stream-json", "--verbose", "-p", text]
+        from workers.spawn import _lean_for, _subway_mcp_entry
+        if _lean_for(worker_id):
+            cmd.extend(["--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": {"subway": _subway_mcp_entry()}}), "--disable-slash-commands"])
+        # Lean flags for copilot/pi/antigravity are applied in workers/spawn.py.
+        return cmd + ["--output-format", "stream-json", "--verbose", "--include-partial-messages", "-p", text]
 
     if provider == "pi":
         # A path inside a macOS .app is the DeepAI Code GUI, which rejects -p/--mode. This module is
@@ -559,6 +643,7 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
             cmd.extend(["--model", m])
         if effort and effort != "auto":
             cmd.extend(["--thinking", effort])
+        # Lean flags for copilot/pi/antigravity are applied in workers/spawn.py.
         return cmd
 
     if provider == "opencode":
@@ -573,6 +658,7 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
         cmd = [exe]
         for a in raw_args:
             cmd.append(str(a).replace("{prompt}", text).replace("{model}", model or ""))
+        # Lean flags for copilot/pi/antigravity are applied in workers/spawn.py.
         return cmd
 
     cmd = [bin_path, "--print", text, "--output-format", "stream-json", "--print-timeout", "0"]
@@ -591,3 +677,46 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
             cmd.extend(["--settings", json.dumps({"permissions": {"allow": [f"command({c})" for c in _s.AGY_SAFE_COMMANDS]}})])
     return cmd
 
+
+
+def recommend_topology(task_prompt: str, role: str = "") -> dict:
+    """Google Research T19-1 pattern recommender.
+    Maps task prompt characteristics and role to delegation topology presets.
+    """
+    text = (str(task_prompt or "") + " " + str(role or "")).lower()
+    
+    # Composite: parallel + verify
+    if ("parallel" in text or "independent" in text) and ("then verify" in text or "verify" in text or "hybrid" in text):
+        return {"topology": "hybrid", "confidence": 0.9, "rationale": "composite workflow (parallel generation feeding verification)"}
+    
+    # Review / quality-critical / bug-prone
+    if any(k in text for k in ("review", "critic", "security", "race condition", "gate", "ring")) or any(r in str(role or "").lower() for r in ("reviewer", "critic")):
+        return {"topology": "ring", "confidence": 0.85, "rationale": "quality-critical / review loop with clean critic"}
+        
+    # Independent parallel parts
+    if any(k in text for k in ("concurrent", "parallel", "independent", "separate files", "bus")):
+        return {"topology": "bus", "confidence": 0.85, "rationale": "independent parallel tasks on shared track"}
+        
+    # Ordered dependent steps
+    if any(k in text for k in ("step", "pipeline", "after", "transform", "chain", "ordered")):
+        return {"topology": "chain", "confidence": 0.8, "rationale": "ordered sequential stages with shared budget"}
+        
+    # Large multi-part feature
+    if any(k in text for k in ("large", "multi-part", "decompose", "sub-leads", "sub-worker", "tree", "lineage")):
+        return {"topology": "tree", "confidence": 0.8, "rationale": "hierarchical decomposition with depth/fan-out bounds"}
+        
+    # Exploration / debugging
+    if any(k in text for k in ("explore", "debug", "hypotheses", "cross-pollinate", "mesh", "blackboard")):
+        return {"topology": "mesh", "confidence": 0.75, "rationale": "peer communication and blackboard lease coordination"}
+        
+    # Second opinion / shadow
+    if any(k in text for k in ("second opinion", "shadow", "fork", "point-to-point")):
+        return {"topology": "point-to-point", "confidence": 0.75, "rationale": "dedicated pair / shadow session"}
+        
+    return {"topology": "star", "confidence": 0.6, "rationale": "single scoped edit (default hub-and-spoke)"}
+
+
+def topology_hint(task_prompt: str, role: str = "") -> str:
+    """Return a single-line summary hint with the recommended topology preset and rationale."""
+    rec = recommend_topology(task_prompt, role)
+    return f"Topology suggestion: {rec['topology']} ({rec['rationale']})"

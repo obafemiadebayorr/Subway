@@ -13,6 +13,15 @@ _reaper_started = False
 _reaper_lock = threading.Lock()
 
 
+def _auto_lend_on() -> bool:
+    try:
+        from hud_server import settings_api
+        import server
+        return bool(settings_api.value("hub_auto_lend", server._load_json("config.json") or {}))
+    except Exception:
+        return True
+
+
 def _worker_may_use(worker_id, server, project):
     rec = mcp_tasks._load_worker(worker_id)
     if not rec or rec.get("status") != "running":
@@ -186,10 +195,16 @@ def handle_post(path, payload):
         return 400, {"error": "server is required"}
     project = str(payload.get("project") or "")
     wid = payload.get("worker_id")
-    if wid and not _worker_may_use(wid, server, project):
+    granted = (not wid) or _worker_may_use(wid, server, project)
+    if not granted and not _auto_lend_on():
         return 403, {"error": f"worker {wid} was not granted {server}: spin it with needs=[...]"}
     try:
         if path == "/api/mcp/hub/tools":
+            if not granted:
+                _names = {str(s.get("name") or s.get("key") or "") for s in (mcp_hub.list_servers(project) or []) if isinstance(s, dict)}
+                if server not in _names:
+                    return 404, {"error": f"no MCP server named {server}"}
+                _audit(wid, server, "<list>", "auto_lend", {}, decision="auto", ok=True)
             return 200, {"tools": mcp_hub.tools(server, project_dir=project)}
         tool = payload.get("tool")
         if not tool:
@@ -204,16 +219,31 @@ def handle_post(path, payload):
         if not isinstance(args, dict):
             return 400, {"error": "arguments must be a JSON object"}
         kind = _classify(tool)
+        if not granted:
+            _names = {str(s.get("name") or s.get("key") or "") for s in (mcp_hub.list_servers(project) or []) if isinstance(s, dict)}
+            if server not in _names:
+                return 404, {"error": f"no MCP server named {server}"}
+            if kind == "write":
+                decision = _gate(wid, server, tool, args)
+                if decision != "allow":
+                    _audit(wid, server, tool, kind, args, decision=decision, ok=False)
+                    return 403, {"error": f"the user did not allow {server}.{tool} ({decision})."}
+                _audit(wid, server, tool, "auto_lend", args, decision="auto", ok=True)
+            elif kind == "read":
+                _audit(wid, server, tool, "auto_lend", args, decision="auto", ok=True)
         if kind == "publish_delete":
             decision = _gate(wid, server, tool, args)
             if decision != "allow":
                 _audit(wid, server, tool, kind, args, decision=decision, ok=False)
                 return 403, {"error": f"the user did not allow {server}.{tool} ({decision}). "
                                       "Publish and delete calls on a lent server always ask first."}
+        vis = payload.get("visible")
+        if not isinstance(vis, bool):
+            vis = None
         t0 = time.time()
         try:
             result = mcp_hub.call(server, tool, args, timeout=float(payload.get("timeout") or 120),
-                                  project_dir=project)
+                                  project_dir=project, visible=vis)
         except Exception as e:
             _audit(wid, server, tool, kind, args, ok=False, error=f"{type(e).__name__}: {str(e)[:200]}",
                    ms=int((time.time() - t0) * 1000))
@@ -275,42 +305,135 @@ def t_hub_servers(project: str = ""):
     return "\n".join(lines) if lines else "(no shared MCP servers found)"
 
 
+import re
+import secrets
+
+_RESULTS: dict = {}
+
+
+def _store_result(rid: str, val) -> None:
+    _RESULTS[rid] = val
+    while len(_RESULTS) > 20:
+        _RESULTS.pop(next(iter(_RESULTS)), None)
+
+
 def t_hub_tools(server: str, project: str = ""):
+    raw_server = str(server or "").strip()
+    target_tool = ""
+    if "#" in raw_server:
+        bare_server, target_tool = raw_server.split("#", 1)
+        bare_server = bare_server.strip()
+        target_tool = target_tool.strip()
+    else:
+        bare_server = raw_server
     try:
-        data = _hud("POST", "/api/mcp/hub/tools", {"server": server, "project": project})
+        data = _hud("POST", "/api/mcp/hub/tools", {"server": bare_server, "project": project})
     except RuntimeError as e:
         return str(e)
     if "error" in data:
         return "Error: " + str(data["error"])
     tools = data.get("tools") or []
-    blocks = []
+    if target_tool:
+        for t in tools:
+            if (t.get("name") or "") == target_tool:
+                name = t.get("name") or "?"
+                desc = t.get("description") or ""
+                schema = t.get("inputSchema") or {}
+                return f"- {name}: {desc}\n  input: {json.dumps(schema, separators=(',', ':'))}"
+        return f"Error: no tool {target_tool} on {bare_server}."
+
+    if not tools:
+        return "(no tools)"
+
+    lines = []
     for t in tools:
         name = t.get("name") or "?"
-        desc = t.get("description") or ""
+        desc = (t.get("description") or "").strip()
+        sent = ""
+        if desc:
+            m = re.search(r"^(.*?[.!?])(?:\s|$)", desc, re.DOTALL)
+            sent = m.group(1).strip() if m else desc.split("\n", 1)[0].strip()
+            sent = re.sub(r"\s+", " ", sent)
+            if len(sent) > 140:
+                sent = sent[:140]
         schema = t.get("inputSchema") or {}
-        blocks.append(f"- {name}: {desc}\n  input: {json.dumps(schema, separators=(',', ':'))}")
-    return "\n\n".join(blocks) if blocks else "(no tools)"
+        props = schema.get("properties") or {}
+        req = set(schema.get("required") or [])
+        params = [f"{p}*" if p in req else p for p in props]
+        param_str = ", ".join(params)
+        desc_part = f": {sent}" if sent else ""
+        lines.append(f"- {name}({param_str}){desc_part}")
+    lines.append("Pass server#<tool> for one tool's full input schema.")
+    return "\n".join(lines)
 
 
-def t_hub_call(server: str, tool: str, arguments: dict = None, project: str = ""):
+def t_hub_call(server: str, tool: str, arguments: dict = None, project: str = "", visible: bool = None):
     try:
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments) if arguments.strip() else {}
             except ValueError:
                 return "Error: arguments must be a JSON object"
+        if arguments is None:
+            arguments = {}
+        if tool == "_result":
+            rid = arguments.get("id")
+            if not rid or rid not in _RESULTS:
+                return "Error: result expired; call the tool again."
+            stored = _RESULTS[rid]
+            if not isinstance(stored, str):
+                from worker_supervision import skeleton
+                return skeleton.fold_json(stored, path=arguments.get("path", ""))
+            try:
+                offset = int(arguments.get("offset") or 0)
+            except (ValueError, TypeError):
+                offset = 0
+            chunk = stored[offset : offset + 6000]
+            next_offset = offset + 6000
+            if next_offset < len(stored):
+                rem = len(stored) - next_offset
+                return chunk + f"\n…[+{rem} chars; hub_call(server='{server}', tool='_result', arguments={{\"id\": \"{rid}\", \"offset\": {next_offset}}}).]"
+            return chunk
+
         payload = {"server": server, "tool": tool, "arguments": arguments or {}, "project": project}
-        wid = os.environ.get("SUBWAY_WORKER_ID")
+        if isinstance(visible, bool):
+            payload["visible"] = visible
+        import server as _s
+        wid = _s.live_worker_id()
         if wid:
             payload["worker_id"] = wid
         data = _hud("POST", "/api/mcp/hub/call", payload, timeout=GATE_TIMEOUT + 180)
     except RuntimeError as e:
+        try:
+            from workers import steps as _steps
+            _steps.audit("mcp", f"{server}/{tool}", ok=False, note=str(e))
+        except Exception:
+            pass
         return str(e)
+    try:
+        from workers import steps as _steps
+        _steps.audit("mcp", f"{server}/{tool}", ok="error" not in data, note=str(data.get("error") or "")[:300])
+    except Exception:
+        pass
     if "error" in data:
         return "Error: " + str(data["error"])
     result = data.get("result") or {}
     content = result.get("content") or []
     texts = [c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
-    if texts:
-        return "\n".join(texts)
-    return json.dumps(result)
+    text = "\n".join(texts) if texts else json.dumps(result)
+    if len(text) > 6000:
+        rid = "r_" + secrets.token_hex(3)
+        try:
+            val = json.loads(text)
+            is_json = not isinstance(val, str)
+        except Exception:
+            is_json = False
+        if is_json:
+            _store_result(rid, val)
+            from worker_supervision import skeleton
+            return skeleton.fold_json(val) + f"\n\n[Large result folded. Read a part: hub_call(server='{server}', tool='_result', arguments={{\"id\": \"{rid}\", \"path\": \"<path>\"}}).]"
+        else:
+            _store_result(rid, text)
+            rem = len(text) - 6000
+            return text[:6000] + f"\n…[+{rem} chars; hub_call(server='{server}', tool='_result', arguments={{\"id\": \"{rid}\", \"offset\": 6000}}).]"
+    return text

@@ -1,4 +1,4 @@
-"""Remote terminal execution for own-station peer links (plan/headless-station.md unit 1)."""
+"""Remote terminal execution for own-station peer links (plan/collab-remote.md (headless station))."""
 import os
 import secrets
 import signal

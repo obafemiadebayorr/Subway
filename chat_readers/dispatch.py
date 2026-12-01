@@ -79,6 +79,7 @@ DETECTED_CHAT_SOURCES: Tuple[str, ...] = (
     "pi",
     "cursor",
     "devin",
+    "siri",
 )
 
 
@@ -101,6 +102,8 @@ _CHAT_LISTERS: Dict[str, Callable[[bool], List[Dict[str, Any]]]] = {
     "pi": lambda include_subagents=False: getattr(_s, "pi_list", lambda _inc=False: [])(include_subagents),
     "cursor": lambda include_subagents=False: getattr(_s, "cursor_list", lambda _inc=False: [])(include_subagents),
     "devin": lambda include_subagents=False: getattr(_s, "devin_list", lambda _inc=False: [])(include_subagents),
+    # server does not re-export the Siri lister; call the reader module itself
+    "siri": lambda include_subagents=False: __import__("chat_readers.siri", fromlist=["list_siri_chats"]).list_siri_chats(include_subagents),
 }
 
 
@@ -131,7 +134,8 @@ def all_chats(source: str = "all", include_subagents: bool = False) -> List[Dict
             if lister:
                 chats.extend(lister(include_subagents))
     if not include_subagents:
-        worker_sessions = _s._worker_chat_session_ids()
+        from chat_readers.antigravity import _thread_conversations  # Spun threads are chats, not hidden worker runs.
+        worker_sessions = set(_s._worker_chat_session_ids()) - _thread_conversations()
         cfg = _s._load_json("config.json") or {}
         titles = tuple(t.lower() for t in (cfg.get("launched_titles") or DEFAULT_LAUNCH_TITLES))
         prefixes = tuple(p.lower() for p in (cfg.get("launched_prefixes") or DEFAULT_LAUNCH_PREFIXES))
@@ -174,6 +178,41 @@ def resolve(ident: str, source: str = "all", project: str = "", strict: bool = F
                 return c
         ident = target
         clean_alias = ident.lower().lstrip("@")
+
+    # 1b. Spawned thread IDs -> native conversation ID
+    try:
+        import spawn_thread
+        reg = spawn_thread.registry() or {}
+        if clean_alias.startswith("thread_") or clean_alias in reg or ident in reg:
+            ent = reg.get(ident) or reg.get(clean_alias)
+            if ent is None:
+                for k, v in reg.items():
+                    if str(k).lower() == clean_alias:
+                        ent = v
+                        break
+            conv = ""
+            if isinstance(ent, dict):
+                conv = str(ent.get("conversation") or "").strip()
+                if not conv:
+                    wids = list(reversed(list(ent.get("runs") or [])))
+                    if ent.get("worker_id"):
+                        wids.append(ent.get("worker_id"))
+                    for wid in wids:
+                        ws = str(wid or "").strip()
+                        if not ws:
+                            continue
+                        meta = _s._load_worker(ws) or {}
+                        conv = str(meta.get("conversation") or "").strip()
+                        if conv:
+                            break
+            elif ent:
+                meta = _s._load_worker(str(ent).strip()) or {}
+                conv = str(meta.get("conversation") or "").strip()
+            if conv:
+                ident = conv
+                clean_alias = conv.lower()
+    except Exception:
+        pass
 
     chats = _s.all_chats(source, include_subagents=True)
     if project:
@@ -265,12 +304,22 @@ def resolve(ident: str, source: str = "all", project: str = "", strict: bool = F
 
 
 def _detect_self_uncached() -> Optional[Dict[str, Any]]:
-    forced = _env("SUBWAY_STATION_ID")
-    if forced:
-        return {"source": "manual", "id": forced, "tab_name": None, "synthetic": True}
-    worker_id = _env("SUBWAY_WORKER_ID")
-    if worker_id:
-        return {"source": "worker", "id": worker_id, "tab_name": None, "synthetic": True}
+    if CALLER.get() is not None:
+        forced = _env("SUBWAY_STATION_ID")
+        if forced:
+            return {"source": "manual", "id": forced, "tab_name": None, "synthetic": True}
+        worker_id = _env("SUBWAY_WORKER_ID")
+        if worker_id:
+            return {"source": "worker", "id": worker_id, "tab_name": None, "synthetic": True}
+    else:
+        worker_id = _s.live_worker_id()
+        forced = os.environ.get("SUBWAY_STATION_ID")
+        if forced and (_s.WORKER_ID_RE.match(forced) or forced == os.environ.get("SUBWAY_WORKER_ID")) and not worker_id:
+            forced = None
+        if forced:
+            return {"source": "manual", "id": forced, "tab_name": None, "synthetic": True}
+        if worker_id:
+            return {"source": "worker", "id": worker_id, "tab_name": None, "synthetic": True}
     # DeepAI Code (pi): the app spawns this MCP server as a child of the `pi`
     # runtime and marks the environment. The station id is the newest session
     # transcript for this cwd, so it matches what list_chats/read_chat report.
@@ -481,8 +530,10 @@ def detect_self() -> Optional[Dict[str, Any]]:
             _caller_self_cache[key] = hit
         return hit[1]
     now = time.time()
+    worker = _s.live_worker_id()
     forced = os.environ.get("SUBWAY_STATION_ID")
-    worker = os.environ.get("SUBWAY_WORKER_ID")
+    if forced and (_s.WORKER_ID_RE.match(forced) or forced == os.environ.get("SUBWAY_WORKER_ID")) and not worker:
+        forced = None
     if forced and (_s._self_cache[1] is None or _s._self_cache[1].get("id") != forced):
         _s._self_cache = (now, _s._detect_self_uncached())
     elif not forced and _s._self_cache[1] and _s._self_cache[1].get("source") == "manual":
@@ -609,6 +660,87 @@ def _file_may_contain(path: str, needles: List[bytes]) -> bool:
             tail = chunk[-overlap:]
 
 
+_CHAT_CONTEXT_TAIL_BYTES = 2 * 1024 * 1024
+
+
+def _parse_chat_context_lines(lines: Iterator[bytes]) -> Tuple[Optional[int], Optional[int], int]:
+    raw_lines = list(lines)
+    compactions = 0
+    for raw_line in raw_lines:
+        if b'"compact_boundary"' in raw_line:
+            try:
+                ent = json.loads(raw_line.decode("utf-8", errors="replace"))
+                if ent.get("type") == "system" and ent.get("subtype") == "compact_boundary":
+                    compactions += 1
+            except Exception:
+                pass
+
+    last_tokens: Optional[int] = None
+    last_window: Optional[int] = None
+    for raw_line in reversed(raw_lines):
+        if b'"assistant"' not in raw_line and b'"type":"assistant"' not in raw_line:
+            continue
+        try:
+            ent = json.loads(raw_line.decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+        if ent.get("type") != "assistant":
+            continue
+        msg = ent.get("message") if isinstance(ent.get("message"), dict) else ent
+        if last_tokens is None:
+            usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else ent.get("usage")
+            if isinstance(usage, dict):
+                inp = int(usage.get("input_tokens") or 0)
+                cread = int(usage.get("cache_read_input_tokens") or 0)
+                ccreate = int(usage.get("cache_creation_input_tokens") or 0)
+                last_tokens = inp + cread + ccreate
+        if last_window is None:
+            model = str(msg.get("model") or ent.get("model") or "")
+            if "[1m]" in model.lower() or "1m" in model.lower():
+                last_window = 1000000
+            elif model:
+                last_window = 200000
+        if last_tokens is not None and last_window is not None:
+            break
+    return last_tokens, last_window, compactions
+
+
+def _count_compact_boundaries(f: Any, end_offset: int) -> int:
+    compactions = 0
+    rem = b""
+    remaining = end_offset
+    f.seek(0)
+    while remaining > 0:
+        chunk = f.read(min(1024 * 1024, remaining))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+        buf = rem + chunk
+        nl = buf.rfind(b"\n")
+        if nl == -1:
+            rem = buf
+            continue
+        complete = buf[:nl + 1]
+        rem = buf[nl + 1:]
+        if b'"compact_boundary"' in complete:
+            for raw_line in complete.splitlines():
+                if b'"compact_boundary"' in raw_line:
+                    try:
+                        ent = json.loads(raw_line.decode("utf-8", errors="replace"))
+                        if ent.get("type") == "system" and ent.get("subtype") == "compact_boundary":
+                            compactions += 1
+                    except Exception:
+                        pass
+    if rem and b'"compact_boundary"' in rem:
+        try:
+            ent = json.loads(rem.decode("utf-8", errors="replace"))
+            if ent.get("type") == "system" and ent.get("subtype") == "compact_boundary":
+                compactions += 1
+        except Exception:
+            pass
+    return compactions
+
+
 @ttl_cached(15.0)
 def get_chat_context(session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
     path = None
@@ -633,36 +765,29 @@ def get_chat_context(session_id: Optional[str] = None) -> Optional[Dict[str, Any
     window = 200000
     segments = 1
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if '"compact_boundary"' in line:
-                    try:
-                        ent = json.loads(line)
-                        if ent.get("type") == "system" and ent.get("subtype") == "compact_boundary":
-                            segments += 1
-                            continue
-                    except Exception:
-                        pass
-                if '"assistant"' not in line and '"type":"assistant"' not in line:
-                    continue
-                try:
-                    ent = json.loads(line)
-                except Exception:
-                    continue
-                if ent.get("type") != "assistant":
-                    continue
-                msg = ent.get("message") if isinstance(ent.get("message"), dict) else ent
-                usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else ent.get("usage")
-                if isinstance(usage, dict):
-                    inp = int(usage.get("input_tokens") or 0)
-                    cread = int(usage.get("cache_read_input_tokens") or 0)
-                    ccreate = int(usage.get("cache_creation_input_tokens") or 0)
-                    last_tokens = inp + cread + ccreate
-                model = str(msg.get("model") or ent.get("model") or "")
-                if "[1m]" in model.lower() or "1m" in model.lower():
-                    window = 1000000
-                elif model:
-                    window = 200000
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            tail_seek = max(0, size - _CHAT_CONTEXT_TAIL_BYTES) if not session_id else 0
+            if tail_seek > 0:
+                f.seek(tail_seek)
+                f.readline()  # skip partial first line
+                tail_start = f.tell()
+                last_tokens, last_window, tail_compactions = _parse_chat_context_lines(f)
+                if last_tokens is None:
+                    f.seek(0)
+                    last_tokens, last_window, compactions = _parse_chat_context_lines(f)
+                    segments = 1 + compactions
+                else:
+                    segments = 1 + _count_compact_boundaries(f, tail_start) + tail_compactions
+                if last_window is not None:
+                    window = last_window
+            else:
+                f.seek(0)
+                last_tokens, last_window, compactions = _parse_chat_context_lines(f)
+                segments = 1 + compactions
+                if last_window is not None:
+                    window = last_window
     except Exception:
         pass
     if last_tokens and last_tokens > window:

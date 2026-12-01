@@ -27,6 +27,44 @@ class WakeEvent:
     timestamp: float = field(default_factory=time.time)
     thread_id: str = ""
 
+
+def _emit_wake_manifest(
+    chat_id: str = "",
+    kind: str = "",
+    worker_id: str = "",
+    text: str = "",
+    thread_id: str = "",
+    delivered: bool = False,
+    delivered_at: Optional[float] = None,
+) -> None:
+    """Emit a manifest ``wake`` block. Best-effort: this never raises."""
+    try:
+        from manifest.envelope import make_envelope
+        from manifest.store import append_event
+
+        tid = str(thread_id or chat_id or "main")
+        ev = make_envelope(
+            thread=tid,
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block={
+                "type": "wake",
+                "entity_id": str(chat_id or tid),
+                "chat_id": str(chat_id),
+                "kind": str(kind),
+                "worker_id": str(worker_id),
+                "text": str(text),
+                "delivered": bool(delivered),
+                "delivered_at": delivered_at,
+            },
+            actor={"kind": "chat", "id": tid, "verified": True},
+        )
+        append_event(tid, ev)
+    except Exception:
+        pass
+
+
 def get_spool_dir() -> str:
     spool_dir = os.path.join(_s.SUBWAY_DIR, "wake_spools")
     os.makedirs(spool_dir, exist_ok=True)
@@ -46,6 +84,14 @@ def wake_spool_enqueue(chat_id: str, event: WakeEvent) -> bool:
             win_lock.lock(f.fileno())
             f.write(json.dumps(payload) + "\n")
             win_lock.unlock(f.fileno())
+        _emit_wake_manifest(
+            chat_id=chat_id,
+            kind=getattr(event, "kind", ""),
+            worker_id=getattr(event, "worker_id", ""),
+            text=getattr(event, "text", ""),
+            thread_id=getattr(event, "thread_id", ""),
+            delivered=False,
+        )
         return True
     except Exception:
         return False
@@ -470,7 +516,10 @@ def agy_window_pid(chat_id: str) -> Optional[int]:
     m = _AGY_WIN_PID_RE.match(clean)
     if m:
         return int(m.group(1))
-    if not _AGY_CID_RE.match(clean):
+    # A UUID is only an Antigravity window target when Antigravity knows the conversation;
+    # Claude session ids are UUIDs too, and treating them as Antigravity opened the
+    # Antigravity agent chat for a Claude chat's worker events.
+    if not _AGY_CID_RE.match(clean) or not agy_conversation_known(clean):
         return None
     try:
         reg = os.path.join(_s.SUBWAY_DIR, "agy_windows")
@@ -482,7 +531,6 @@ def agy_window_pid(chat_id: str) -> Optional[int]:
         cwd = os.path.normpath(os.getcwd()).lower()
     except Exception:
         cwd = ""
-    best = None
     for path in files:
         try:
             with open(path, "r", encoding="utf-8") as fh:
@@ -498,8 +546,7 @@ def agy_window_pid(chat_id: str) -> Optional[int]:
                   for w in workspaces if isinstance(w, str))
         if hit:
             return pid  # newest window whose workspace matches cwd
-        best = best or pid  # first (newest) window as fallback
-    return best
+    return None  # no fallback to an unrelated window
 
 
 def agy_gui_wake(chat_id: str, text: str) -> bool:
@@ -979,6 +1026,16 @@ def wake_chat(chat_id: str, event: WakeEvent, config: Optional[Dict[str, Any]] =
     # "(+N earlier event(s) queued ...)".
     if delivered and method not in ("antigravity_throttled", "antigravity_failed", "claude_spooled"):
         wake_spool_drain(chat_id)
+
+    _emit_wake_manifest(
+        chat_id=chat_id,
+        kind=getattr(event, "kind", ""),
+        worker_id=getattr(event, "worker_id", ""),
+        text=str(message),
+        thread_id=event_thread_id,
+        delivered=bool(delivered),
+        delivered_at=time.time() if delivered else None,
+    )
 
     return {
         "chat_id": chat_id,

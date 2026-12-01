@@ -1,5 +1,6 @@
 """Neutral turn format (IR) for the provider transplant (roadmap 73, step A, item 2.1-2.4)."""
 
+import json
 import re
 from datetime import datetime
 from typing import Any, List, TypedDict
@@ -58,7 +59,7 @@ def norm_ts(v: Any) -> float:
     return 0.0
 
 
-def trim_action(tool: str, args: str, result: str, ok: bool = True) -> Action:
+def trim_action(tool: str, args: str, result: str, ok: bool = True, call_id: str = "") -> Action:
     a = args or ""
     r = result or ""
     if len(a) > ARGS_MAX:
@@ -68,7 +69,10 @@ def trim_action(tool: str, args: str, result: str, ok: bool = True) -> Action:
         r = f"[output: {n_lines} lines]"
     if len(r) > RESULT_MAX:
         r = r[:RESULT_MAX] + "…"
-    return {"tool": tool, "args": a, "result": r, "ok": ok}
+    act: Action = {"tool": tool, "args": a, "result": r, "ok": ok}
+    if call_id:
+        act["call_id"] = call_id
+    return act
 
 
 def _paragraphs(text: str) -> List[str]:
@@ -216,6 +220,7 @@ def trim(conv, k: int = 12, budget_chars: int = 0, full: bool = False) -> Conver
         "title": conv.get("title") or "",
         "turns": [_copy_turn(t) for t in (conv.get("turns") or [])],
         "git": dict(conv.get("git") or {}),
+        "permission_mode": str(conv.get("permission_mode") or ""),
     }
     if full:
         return out
@@ -275,3 +280,112 @@ def validate(conv) -> List[str]:
                 problems.append(f"turn {i}: forbidden key {key!r}")
     _scan_forbidden(conv, "", problems)
     return problems
+
+
+def from_manifest(thread_id: str, *, k: int = 12, budget_chars: int = 0, full: bool = False, target_provider: str = "", target_model: str = "", base_dir: str | None = None) -> Conversation:
+    from manifest.store import read_events
+
+    events = read_events(thread_id, base_dir=base_dir)
+    reverted_seqs: set[int] = set()
+    for ev in events:
+        blk = ev.block if isinstance(ev.block, dict) else {}
+        if blk.get("type") == "revert" and not blk.get("undone"):
+            hs = blk.get("hidden_seqs") or []
+            if isinstance(hs, list) and len(hs) == 2 and all(isinstance(x, int) for x in hs) and hs[0] <= hs[1]:
+                reverted_seqs.update(range(hs[0], hs[1] + 1))
+            else:
+                for x in hs:
+                    if isinstance(x, int):
+                        reverted_seqs.add(x)
+            if isinstance(blk.get("cut_seq"), int) and isinstance(ev.seq, int):
+                reverted_seqs.update(range(blk["cut_seq"] + 1, ev.seq))
+
+    kept_events = []
+    for ev in events:
+        blk = ev.block if isinstance(ev.block, dict) else {}
+        btype = str(blk.get("type") or "")
+        if ev.seq in reverted_seqs:
+            continue
+        if btype == "revert":
+            continue
+        kept_events.append(ev)
+
+    pending_calls: dict[str, tuple[str, str]] = {}
+    open_tasks: dict[str, str] = {}
+    turns: List[Turn] = []
+    cur_assistant: Turn | None = None
+
+    for ev in kept_events:
+        blk = ev.block if isinstance(ev.block, dict) else {}
+        btype = str(blk.get("type") or "")
+        if btype == "task":
+            eid = str(blk.get("entity_id") or blk.get("title") or "")
+            status = str(blk.get("status") or "")
+            if status in ("done", "dropped", "scrapped"):
+                open_tasks.pop(eid, None)
+            else:
+                open_tasks[eid] = str(blk.get("title") or eid)
+        if ev.role == "user" and btype == "text":
+            cur_assistant = None
+            turns.append({
+                "role": "user",
+                "text": str(blk.get("text") or ""),
+                "actions": [],
+                "files": [],
+                "decisions": [],
+                "model": str(ev.model or ""),
+                "provider": str(ev.provider or ""),
+                "ts": norm_ts(ev.ts),
+            })
+        if ev.role == "assistant":
+            if btype == "thinking":
+                continue
+            if cur_assistant is None:
+                cur_assistant = {
+                    "role": "assistant",
+                    "text": "",
+                    "actions": [],
+                    "files": [],
+                    "decisions": [],
+                    "model": str(ev.model or ""),
+                    "provider": str(ev.provider or ""),
+                    "ts": norm_ts(ev.ts),
+                }
+                turns.append(cur_assistant)
+            if btype == "text":
+                txt = str(blk.get("text") or "")
+                if cur_assistant["text"]:
+                    cur_assistant["text"] = cur_assistant["text"] + "\n\n" + txt
+                else:
+                    cur_assistant["text"] = txt
+            if btype == "tool_call":
+                cid = str(blk.get("call_id") or "")
+                tname = str(blk.get("tool") or "")
+                raw = blk.get("args")
+                targs = json.dumps(raw) if isinstance(raw, (dict, list)) else str(raw or "")
+                if cid:
+                    pending_calls[cid] = (tname, targs)
+            if btype == "tool_result":
+                cid = str(blk.get("call_id") or "")
+                tname, targs = pending_calls.pop(cid, (str(blk.get("tool") or ""), ""))
+                cur_assistant["actions"].append(trim_action(tool=tname or str(blk.get("tool") or ""), args=targs, result=str(blk.get("output") or ""), ok=bool(blk.get("ok", True)), call_id=cid))
+            if btype == "edit":
+                p = str(blk.get("path") or "")
+                if p and p not in cur_assistant["files"]:
+                    cur_assistant["files"].append(p)
+                cur_assistant["actions"].append(trim_action(tool="edit", args=p, result=str(blk.get("diff") or ""), ok=True))
+
+    for t in turns:
+        if t.get("role") == "assistant" and t.get("text"):
+            t["decisions"] = _exchange_decisions([t["text"]])
+
+    conv: Conversation = {
+        "id": thread_id,
+        "source": str(turns[-1]["provider"] if turns else ""),
+        "project_dir": "",
+        "title": "",
+        "turns": turns,
+        "git": ({"open_tasks": list(open_tasks.values())} if open_tasks else {}),
+        "permission_mode": "",
+    }
+    return trim(conv, k=k, budget_chars=budget_chars, full=full)

@@ -48,6 +48,22 @@ def _drop_moved(chats):
     except Exception:
         return chats
     return [c for c in chats if str(c.get("id") or "") not in moved] if moved else chats
+
+def _parse_devin_models(out: str) -> list:
+    from hud_server import cli_models
+    return cli_models.parse_devin(out)
+
+
+def _cli_models_entry(pid: str):
+    """Provider entry from that provider's own CLI (see hud_server.cli_models), or None."""
+    from hud_server import cli_models
+    return cli_models.entry(pid, load=_s._load_json, save=_s._save_json,
+                            run=lambda *a, **k: subprocess.run(*a, **k))
+
+
+def _devin_models_entry():
+    return _cli_models_entry("devin")
+
 import shutil
 
 import signal
@@ -122,6 +138,7 @@ import guard
 import server as _s
 from hud_server import attachments
 from hud_server import composer_api
+from hud_server import git_cache
 import pairing
 import postmail
 
@@ -131,12 +148,82 @@ import fastmail
 
 # Mutating routes whose successful answers are recorded in audit.jsonl (layer 2: who did what).
 AUDITED = frozenset({"/api/acp_pump/close", "/api/peer/thread/send", "/api/answer_permission", "/api/approve_worker", "/api/reject_worker", "/api/stop_worker",
-    "/api/spawn", "/api/peer/spawn", "/api/peer/approve_worker", "/api/run_concurrent", "/api/thread_action", "/api/thread_cut", "/api/thread_fork", "/api/chat_compact", "/api/home_prefs", "/api/mail", "/api/peer/mail", "/api/chat", "/api/chat/new", "/api/conversation/swap", "/api/peer/hub_call", "/api/peer/file", "/api/peer/term/run", "/api/broadcast", "/api/settings",
+    "/api/spawn", "/api/peer/spawn", "/api/peer/approve_worker", "/api/run_concurrent", "/api/thread_action", "/api/thread_cut", "/api/thread_fork", "/api/chat_compact", "/api/home_prefs", "/api/mail", "/api/peer/mail", "/api/chat", "/api/chat/new", "/api/chat/stop", "/api/conversation/swap", "/api/peer/hub_call", "/api/peer/file", "/api/peer/term/run", "/api/broadcast", "/api/settings",
     "/api/remote_workers/approve", "/api/remote_workers/reject", "/api/remote_workers/land", "/api/peers/answer_permission", "/api/peers/alias",
     "/api/budget", "/api/chat_budget", "/api/pair/approve", "/api/pair/deny", "/api/pair/revoke", "/api/pair/rename", "/api/worker/instruct", "/api/devices/grant",
-    "/api/claim", "/api/release", "/api/landing/resolve", "/api/landing/drop", "/api/landing/merge", "/api/landing/discard", "/api/worker_archive", "/api/worker_unarchive", "/api/clear_history",
+    "/api/claim", "/api/release", "/api/landing/resolve", "/api/landing/drop", "/api/landing/merge", "/api/landing/discard", "/api/worker_archive", "/api/worker_unarchive", "/api/worker_remediate", "/api/clear_history",
     "/api/iteration/start", "/api/iteration/stop", "/api/thread/rewind", "/api/thread/fork",
-    "/api/peer/prepare", "/api/peer/complete", "/api/peers/allowance", "/api/peers/grants", "/api/peers/controller", "/api/peers/rotate_keys", "/api/peer/unlink", "/api/peer/wake", "/api/peer/link", "/api/peer/screen/request", "/api/screen/answer", "/api/screen/control", "/api/ship/start", "/api/ship/advance", "/api/peer/thread/pen", "/api/vms/action"})
+    "/api/peer/prepare", "/api/peer/complete", "/api/peers/allowance", "/api/peers/grants", "/api/peers/controller", "/api/peers/rotate_keys", "/api/peer/unlink", "/api/peer/wake", "/api/peer/link", "/api/peer/screen/request", "/api/screen/answer", "/api/screen/control", "/api/ship/start", "/api/ship/advance", "/api/peer/thread/pen", "/api/vms/action",
+    "/api/schedules/toggle", "/api/schedules/remove"})
+
+
+def _epoch(v: Any) -> float:
+    """Seconds since the epoch from a number or an ISO timestamp (worker records use ISO)."""
+    if v in (None, ""):
+        return 0.0
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        pass
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _child_threads_by_parent() -> Dict[str, list]:
+    """{parent chat id or thread id: [open child threads]} from the spawned-thread registry. A parent named by
+    alias or thread id is mapped to its conversation, so the parent's own chat row finds its children."""
+    import time as _t
+    cache = getattr(_child_threads_by_parent, "_cache", None)
+    if cache and _t.time() - cache[0] < 2.0:
+        return cache[1]
+    import spawn_thread as _spk
+    reg = _spk.registry() or {}
+    try:
+        aliases = {str(k).lower(): str(v) for k, v in (_s.load_aliases() or {}).items()}
+    except Exception:
+        aliases = {}
+    active = getattr(_s, "ACTIVE_WORKER_STATES", {"running", "starting", "claimed", "assigned", "active"})
+
+    def run_of(e: Dict[str, Any]) -> Dict[str, Any]:
+        runs = list(e.get("runs") or [])
+        wid = str(e.get("active_run") or (runs[-1] if runs else "") or e.get("worker_id") or "")
+        return (_s._load_worker(wid) or {}) if wid else {}
+
+    def conv_of(e: Dict[str, Any]) -> str:
+        return str(e.get("conversation") or run_of(e).get("conversation") or "")
+
+    out: Dict[str, list] = {}
+    for tid, e in reg.items():
+        if not isinstance(e, dict) or str(e.get("kind") or "") != "child" or e.get("closed_at"):
+            continue
+        if str(e.get("status") or "") in ("stopped", "closed", "rejected"):
+            continue
+        p = str(e.get("parent") or "").strip().lstrip("@")
+        if not p:
+            continue
+        w = run_of(e)
+        running = str(w.get("status") or "") in active
+        st = str(e.get("status") or "idle")
+        item = {"thread_id": str(tid), "name": str(e.get("name") or tid), "conversation": conv_of(e),
+                "provider": str(w.get("provider") or e.get("provider") or ""), "model": str(w.get("model") or e.get("model") or ""),
+                "status": "running" if running else ("idle" if st in ("running", "starting") else st), "depth": int(e.get("depth") or 1),
+                "tokens": int((e.get("ledger") or {}).get("tokens") or 0), "created": _epoch(e.get("created")),
+                "started": _epoch(w.get("started_at") or w.get("created_at")) if running else 0.0}
+        keys = {p}
+        if p in reg and isinstance(reg[p], dict):
+            keys.add(conv_of(reg[p]))
+        if p.lower() in aliases:
+            keys.add(aliases[p.lower()])
+        for k in keys:
+            if k:
+                out.setdefault(k, []).append(item)
+    for v in out.values():
+        v.sort(key=lambda x: (x["status"] != "running", -x["created"]))
+    _child_threads_by_parent._cache = (_t.time(), out)
+    return out
 
 
 def _conversation_links() -> list:
@@ -255,12 +342,7 @@ def _uncommitted_diff(repo: str) -> str:
 
 
 def _is_git_repo(path: str) -> bool:
-    if not path or not os.path.isdir(path):
-        return False
-    with contextlib.suppress(Exception):
-        p = subprocess.run(["git", "-C", path, "rev-parse", "--is-inside-work-tree"], capture_output=True, timeout=3)
-        return p.returncode == 0
-    return False
+    return git_cache.is_git_repo(path)
 
 
 def _default_git_repo() -> str:
@@ -390,23 +472,27 @@ _BRANCH_REFS_CACHE: dict = {}  # repo -> (ts, existing:set, merged:set)
 
 
 def _branch_refs(repo: str):
-    """Local branch names and those merged into HEAD, cached 10 s per repo (2 git calls)."""
-    now = time.time()
-    hit = _BRANCH_REFS_CACHE.get(repo)
-    if hit and now - hit[0] < 10:
-        return hit[1], hit[2]
+    """Local branch names and those merged into HEAD, cached via git_cache (TTL 15s, 2 git calls on miss)."""
+    return git_cache.cached_git(
+        key=("branch_refs", repo),
+        ttl=15.0,
+        fn=lambda: _branch_refs_fn(repo),
+        default=(None, None),
+        sync_on_miss=True,
+    )
+
+
+def _branch_refs_fn(repo: str):
     existing, merged = set(), set()
     try:
         r = subprocess.run(["git", "-C", repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/"], capture_output=True, text=True, timeout=5)
-        if r.returncode != 0:
-            return None, None
-        existing = {l.strip() for l in r.stdout.splitlines() if l.strip()}
+        if r.returncode == 0:
+            existing = {l.strip() for l in r.stdout.splitlines() if l.strip()}
         m = subprocess.run(["git", "-C", repo, "branch", "--merged", "HEAD", "--format=%(refname:short)"], capture_output=True, text=True, timeout=5)
         if m.returncode == 0:
             merged = {l.strip() for l in m.stdout.splitlines() if l.strip()}
     except (OSError, subprocess.SubprocessError):
-        return None, None
-    _BRANCH_REFS_CACHE[repo] = (now, existing, merged)
+        pass
     return existing, merged
 
 
@@ -459,6 +545,7 @@ def _settle_worker_branch(wid: str, action: str) -> Tuple[int, Dict[str, Any]]:
         with contextlib.suppress(OSError):
             with open(os.path.join(_s.WORKERS_DIR, f"{wid}.json"), "w", encoding="utf-8") as wf:
                 json.dump(meta, wf, indent=2)
+    git_cache.invalidate(("branch_refs", repo))
     with contextlib.suppress(Exception):
         sse_stream.publish("worker", {"id": wid, "status": meta.get("status"), "merged": bool(meta.get("merged"))})
     return 200, {"ok": True, "result": f"Merged {branch}" if action == "merge" else f"Discarded {branch}"}
@@ -725,6 +812,87 @@ def _provider_archive_or_delete(tid: str, action: str, value: Any = None) -> Dic
     return out
 
 
+def dags_payload(limit=50):
+    """Read newest dag state files under SUBWAY_DIR/dags and return summaries for Atlas."""
+    import server
+    dags_dir = os.path.join(server.SUBWAY_DIR, "dags")
+    if not os.path.isdir(dags_dir):
+        return []
+    entries = []
+    try:
+        with os.scandir(dags_dir) as it:
+            for entry in it:
+                if entry.name.endswith(".json") and entry.is_file():
+                    try:
+                        mtime = entry.stat().st_mtime
+                        entries.append((mtime, entry.path))
+                    except OSError:
+                        continue
+    except OSError:
+        return []
+
+    entries.sort(key=lambda x: x[0], reverse=True)
+    out = []
+    for _, fpath in entries[:limit]:
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                continue
+            deps = data.get("deps") or {}
+            workers = data.get("workers") or {}
+            edges = []
+            if isinstance(deps, dict) and isinstance(workers, dict):
+                for task_id, up_list in deps.items():
+                    to_w = workers.get(task_id)
+                    if not to_w or not isinstance(up_list, (list, tuple)):
+                        continue
+                    for up_id in up_list:
+                        from_w = workers.get(up_id)
+                        if from_w:
+                            edges.append({"from": from_w, "to": to_w})
+            out.append({
+                "id": data.get("id"),
+                "topology": data.get("topology"),
+                "created": data.get("created"),
+                "edges": edges,
+            })
+        except Exception:
+            continue
+    return out
+
+
+def search_payload(q: str) -> Dict[str, Any]:
+    q = (q or "").strip()
+    if len(q) < 3:
+        return {"results": []}
+    from cli_tools import chats as _chats
+    text = _chats.t_search_chat(quote=q, peers_too=False)
+    return {"results": [], "text": str(text or "")[:4000]}
+
+
+_PEER_DECISION_TYPES = {"text", "edit", "task_list", "error"}
+
+
+def _peer_event_ok(ev, decisions: bool) -> bool:
+    """Linked stations never see private events; a 'decisions' grant sees only outcome blocks."""
+    if not isinstance(ev, dict) or ev.get("visibility") == "private":
+        return False
+    return not decisions or ((ev.get("block") or {}).get("type") in _PEER_DECISION_TYPES)
+
+
+def _peer_frame_ok(frame: str, decisions: bool) -> bool:
+    for line in frame.splitlines():
+        if line.startswith("data: "):
+            try:
+                ev = json.loads(line[6:])
+            except ValueError:
+                return True
+            if isinstance(ev, dict) and ("block" in ev or "visibility" in ev):
+                return _peer_event_ok(ev, decisions)
+    return True
+
+
 class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "SubwayHUD"
@@ -840,7 +1008,7 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
         return False
 
     def _security_headers(self, nonce: str = "") -> None:
-        csp = ("default-src 'none'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; "
+        csp = ("default-src 'none'; connect-src 'self'; manifest-src 'self'; img-src 'self' data: blob:; base-uri 'none'; form-action 'none'; "
                "font-src https://fonts.gstatic.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
                f"script-src 'self' {repr('nonce-' + nonce) if nonce else ''}; "
                "frame-src 'self'; "
@@ -905,6 +1073,12 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             audit.record(self._audit_actor(), path, target, ok=status < 400)
         except Exception:
             pass
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        if str(getattr(self, "path", "")).startswith("/api/"):  # API clients get JSON, not an HTML page
+            self.send_json({"error": message or self.responses.get(code, ("error",))[0]}, code)
+            return
+        super().send_error(code, message, explain)
 
     def send_json(self, data: Any, status: int = 200) -> None:
         self._maybe_audit(status, data)
@@ -1099,8 +1273,26 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             'if(init&&init.headers&&typeof init.headers.append==="function"){init=new Object(init);init.headers=new Headers(init.headers);init.headers.set("X-Subway-Token",t)}'
             'else{init=init?Object.assign({},init):{};var h=new Headers(init.headers||((typeof i!=="string"&&i&&i.headers)?i.headers:undefined));h.set("X-Subway-Token",t);init.headers=h}}'
             'return F.call(this,i,init)};'
+            # In an IDE webview the HUD is a cross-site frame, so the SameSite=Strict cookie is dropped
+            # and a plain <img src="/api/..."> 401s (broken previews). Framed only: load those images
+            # through the token-carrying fetch and show them as blob: URLs.
+            'if(t&&window.self!==window.top){'
+            'var fx=function(el){var a=el.getAttribute("src");if(!a||a.indexOf("blob:")===0||el.__swSrc===a)return;'
+            'var p=s(a);if(!p||p.origin!==location.origin||p.pathname.indexOf("/api/")!==0)return;el.__swSrc=a;'
+            'window.fetch(a,{cache:"no-store"}).then(function(r){if(!r.ok)throw 0;return r.blob()}).then(function(b){'
+            'if(el.__swSrc!==a)return;if(el.__swBlob)URL.revokeObjectURL(el.__swBlob);el.__swBlob=URL.createObjectURL(b);el.src=el.__swBlob}).catch(function(){})};'
+            'var sc=function(n){if(n.nodeType!==1)return;if(n.tagName==="IMG")fx(n);else if(n.querySelectorAll){var l=n.querySelectorAll("img[src]");for(var k=0;k<l.length;k++)fx(l[k])}};'
+            'new MutationObserver(function(ms){for(var x=0;x<ms.length;x++){var mu=ms[x];'
+            'if(mu.type==="attributes")fx(mu.target);else for(var y=0;y<mu.addedNodes.length;y++)sc(mu.addedNodes[y])}})'
+            '.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["src"]});'
+            'document.addEventListener("DOMContentLoaded",function(){sc(document.documentElement)})}'
             '})();</script>'
         ).replace("__CSP_NONCE__", nonce)
+        # EventSource cannot send headers, and in an IDE webview iframe the SameSite=Strict cookie is
+        # dropped as cross-site, so every stream 401'd there. Streams go over fetch (header above).
+        es_shim = _eventsource_fetch_js()
+        if es_shim and token:
+            shim += f'<script nonce="{nonce}">{es_shim}</script>'
         if "</head>" in page:
             page = page.replace("</head>", shim + "\n</head>", 1)
         else:
@@ -1159,12 +1351,13 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             ".jpeg": "image/jpeg",
             ".webp": "image/webp",
             ".woff2": "font/woff2",
+            ".webmanifest": "application/manifest+json",
         }
         kind = kinds.get(ext)
         if not kind:
             self._deny(404, "Not found")
             return
-        if not re.fullmatch(r"(?:icons/|wallpaper/|logo/)?[A-Za-z0-9._-]+\.(?:js|css|svg|png|jpg|jpeg|webp|woff2)", rel):
+        if not re.fullmatch(r"(?:icons/|wallpaper/|logo/)?[A-Za-z0-9._-]+\.(?:js|css|svg|png|jpg|jpeg|webp|woff2|webmanifest)", rel):
             self._deny(404, "Not found")
             return
         try:
@@ -1175,7 +1368,7 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             self.send_response(200)
-            self.send_header("Content-Type", f"{kind}; charset=utf-8" if kind.startswith("text/") or kind == "image/svg+xml" else kind)
+            self.send_header("Content-Type", f"{kind}; charset=utf-8" if kind.startswith("text/") or kind == "image/svg+xml" or kind == "application/manifest+json" else kind)
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self._security_headers()
@@ -1280,9 +1473,14 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                 tail_stop.set()
             b.unsubscribe(sub_q)
 
-    def _stream_chat(self, chat_id: str, source: str) -> None:
-        """Live SSE for one chat: a `chat` event (chat_live JSON) whenever the transcript changes."""
-        from cli_tools import chats as _chats
+    def _stream_manifest(self) -> None:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        thread = (qs.get("thread", [""])[0] or "").strip()
+        if not thread:
+            self.send_json({"ok": False, "error": "thread is required"}, status=400)
+            return
+        after_raw = (qs.get("after_seq", [""])[0] or "").strip()
+        last_id = (self.headers.get("Last-Event-ID") or "").strip() or after_raw or None
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -1295,171 +1493,25 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
         self._security_headers()
         self.end_headers()
 
-        def _sig(p: str):
-            try:
-                st = os.stat(p)
-                return (st.st_mtime, st.st_size)
-            except OSError:
-                return None
+        try:
+            init_msg = f"event: connect\ndata: {json.dumps({'thread': thread, 'status': 'connected'})}\n\n"
+            self.wfile.write(init_msg.encode("utf-8"))
+            self.wfile.flush()
+            from manifest.sse import stream_thread
 
-        stop = threading.Event()
-        deadline = time.monotonic() + 900.0
-        path: Optional[str] = None
-        last_sig = None
-        last_call = 0.0
-        last_json: Optional[str] = None
-        last_sent = time.monotonic()
-        extra: Optional[str] = None
-        last_extra_sig = None
-        run_meta: Optional[dict] = None
-        live_key = ""
-        last_live_v = 0
-        last_live_running: Optional[bool] = None
-        try:
-            from hud_server import live_relay
-        except Exception:
-            live_relay = None  # type: ignore
-        try:
-            while time.monotonic() < deadline:
-                now = time.monotonic()
-                due = False
-                if not path:
-                    due = path is None or now - last_call >= 1.5
-                else:
-                    sig = _sig(path)
-                    if sig != last_sig:
-                        last_sig = sig
-                        due = True
-                    elif extra and _sig(extra) != last_extra_sig:
-                        # Transcript unchanged but the run log grew: cheap delta straight
-                        # from the run log, no chat_live call, no full chat event.
-                        last_extra_sig = _sig(extra)
-                        _meta = run_meta or {"log": extra, "offset": 0, "text": ""}
-                        try:
-                            import provider_lines as _fml
-                            _live = _fml.live_from_run(_meta)
-                        except Exception:
-                            _live = {"text": "", "running": False}
-                        msg = f"event: delta\ndata: {json.dumps({'text': _live.get('text') or '', 'running': bool(_live.get('running'))}, ensure_ascii=False)}\n\n"
-                        self.wfile.write(msg.encode("utf-8"))
-                        self.wfile.flush()
-                if due:
-                    last_call = now
-                    try:
-                        data = _chats.chat_live(chat_id, source=source)
-                    except (ValueError, LookupError, KeyError) as e:
-                        msg = f"event: error\ndata: {json.dumps({'error': str(e)})}\n\n"
-                        self.wfile.write(msg.encode("utf-8"))
-                        self.wfile.flush()
-                        return
-                    extra = None
-                    run_meta = None
-                    try:
-                        from transplant import engine as _eng
-                        _root, _rec = _eng.conversation_for(chat_id)
-                        if _rec and len(_rec.get("segments") or []) > 1:
-                            merged, conv = _eng.merge_conversation_turns(chat_id, data.get("turns") or [])
-                            data["turns"], data["conversation"], data["total"] = merged, conv, len(merged)
-                            cur = _eng.current_segment(_rec) or {}
-                            sent = cur.get("sent") or []
-                            if sent:
-                                last_sent_entry = sent[-1]
-                                extra = last_sent_entry.get("log")   # headless run log of the latest send into the current segment
-                                if extra:
-                                    run_meta = {"log": extra, "offset": last_sent_entry.get("offset") or 0,
-                                                "text": last_sent_entry.get("text") or ""}
-                                    live_text = _eng._strip_cli_noise(_eng._log_tail(extra, last_sent_entry.get("offset") or 0))
-                                    data["live"] = {"text": live_text, "user": last_sent_entry.get("text") or ""}
-                    except Exception:
-                        pass
-                    if not extra:
-                        # No swapped-transcript segment to tail: fall back to the newest recorded headless run.
-                        try:
-                            import provider_lines as _fml
-                            _meta = _fml.latest_run(chat_id)
-                            if _meta:
-                                extra = _meta["log"]
-                                run_meta = _meta
-                                data["live"] = {**(data.get("live") or {}), **_fml.live_from_run(_meta)}
-                        except Exception:
-                            pass
-                    if extra and run_meta and "running" not in run_meta:
-                        # Swap-branch meta has no proc of its own; take the running flag from the recorded run.
-                        try:
-                            import provider_lines as _fml
-                            _m = _fml.latest_run(chat_id)
-                            if _m:
-                                run_meta["running"] = _m.get("running")
-                        except Exception:
-                            pass
-                    path = str(data.get("path") or "")
-                    if path:
-                        last_sig = _sig(path)
-                    last_extra_sig = _sig(extra)
-                    live_key = os.path.basename(extra)[:-4] if extra and str(extra).endswith(".log") else ""
-                    if live_key:
-                        try:
-                            last_live_v = live_relay.version(live_key) if live_relay else 0
-                            last_live_running = live_relay.running(live_key) if live_relay else None
-                        except Exception:
-                            last_live_v = 0
-                            last_live_running = None
-                    else:
-                        last_live_v = 0
-                        last_live_running = None
-                    payload = json.dumps(data, ensure_ascii=False, default=str)
-                    if payload != last_json:
-                        last_json = payload
-                        self.wfile.write(f"event: chat\ndata: {payload}\n\n".encode("utf-8"))
-                        self.wfile.flush()
-                        last_sent = time.monotonic()
-                if time.monotonic() - last_sent >= 15.0:
-                    self.wfile.write(b": ping\n\n")
-                    self.wfile.flush()
-                    last_sent = time.monotonic()
-                sleep_s = 0.1 if extra else 0.3
-                if live_key and live_relay and live_relay.running(live_key) is not None:
-                    v = live_relay.wait(live_key, last_live_v, 0.5)
-                    if v != last_live_v:
-                        last_live_v = v
-                        rnow = bool(live_relay.running(live_key))
-                        if last_live_running is True and rnow is False:
-                            due = True
-                        last_live_running = rnow
-                        msg = f"event: delta\ndata: {json.dumps({'text': live_relay.text(live_key), 'running': rnow}, ensure_ascii=False)}\n\n"
-                        self.wfile.write(msg.encode("utf-8"))
-                        self.wfile.flush()
-                        last_sent = time.monotonic()
-                        continue
-                if path and os.path.exists(path) and hasattr(select, "kqueue"):
-                    kq = None
-                    fd = -1
-                    try:
-                        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-                        kq = select.kqueue()
-                        kq.control([select.kevent(fd, select.KQ_FILTER_VNODE,
-                            select.KQ_EV_ADD | select.KQ_EV_CLEAR | select.KQ_EV_ONESHOT,
-                            select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_ATTRIB | select.KQ_NOTE_RENAME)], 0)
-                        woke = bool(kq.control(None, 1, sleep_s))
-                        if not woke:
-                            stop.wait(max(0.0, sleep_s - (time.monotonic() - now)))
-                    except (OSError, ValueError):
-                        stop.wait(sleep_s)
-                    finally:
-                        if kq is not None:
-                            try:
-                                kq.close()
-                            except Exception:
-                                pass
-                        if fd >= 0:
-                            try:
-                                os.close(fd)
-                            except OSError:
-                                pass
-                else:
-                    stop.wait(0.3)
+            for frame in stream_thread(
+                thread,
+                last_event_id=last_id,
+                base_dir=getattr(_s, "SUBWAY_DIR", None),
+                keepalive_interval_s=15.0,
+            ):
+                pm = getattr(self, "_peer_manifest", None)
+                if pm and not _peer_frame_ok(frame, pm == "decisions"):
+                    continue
+                self.wfile.write(frame.encode("utf-8"))
+                self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
-            return
+            pass
 
     def _stream_worker_log(self, query: Dict[str, List[str]]) -> None:
         """Live SSE for a worker log: a `log` event whenever the tail changes, `done` on terminal status."""
@@ -1624,6 +1676,20 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
         path = pr.path
         query = urllib.parse.parse_qs(pr.query)
 
+        if path in ("/api/peer/manifest", "/api/peer/manifest/stream"):
+            if not self._gate(api=True):
+                return
+            import peers as _peers
+            tid = (query.get("thread") or [""])[0].strip()
+            if tid and threads.is_chat_excluded({"id": tid}, base_dir=_s.SUBWAY_DIR):
+                self._deny(403, "Thread not shared")
+                return
+            me = _peers.by_device(getattr(self, "_device_id", "") or "")
+            as_peer = pairing._normalise_scope(getattr(self, "_scope", "full")) == pairing.SCOPE_PEER
+            decisions = bool(as_peer and me and _peers.effective_grants(me).get("chats") == "decisions")
+            self._peer_manifest = "decisions" if decisions else "full"
+            path = path.replace("/api/peer/manifest", "/api/manifest", 1)
+
         if path.startswith("/api/mcp/proxy/"):
             if self._gate(api=False):
                 import mcp_proxy
@@ -1644,6 +1710,16 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             status, body = mcp_connect_api.handle_get(_mc_proj)
             self.send_json(body, status=status)
             return
+        if path == "/api/fork_targets":
+            if not self._gate(api=True):
+                return
+            import forks
+            try:
+                self.send_json({"targets": forks.fork_targets()})
+            except Exception as e:
+                self.send_json({"targets": {}, "error": str(e)})
+            return
+
         if path == "/api/mcp/hub/servers":
             if not self._gate(api=True):
                 return
@@ -1675,7 +1751,7 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             return
         if path != "/" and not path.startswith("/api/"):
             # hud_next static files at root and allowed subdirs
-            if re.fullmatch(r"/[A-Za-z0-9._-]+\.(?:js|css|svg|png|jpg|jpeg|webp|woff2)", path) or \
+            if re.fullmatch(r"/[A-Za-z0-9._-]+\.(?:js|css|svg|png|jpg|jpeg|webp|woff2|webmanifest)", path) or \
                re.fullmatch(r"/(?:icons|wallpaper|logo)/[A-Za-z0-9._-]+\.(?:js|css|svg|png|jpg|jpeg|webp|woff2)", path):
                 if self._gate(api=False):
                     self._serve_hud_next_asset(path)
@@ -1732,12 +1808,12 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             self._stream_events()
             return
 
+        if path == "/api/manifest/stream":
+            self._stream_manifest()
+            return
+
         if path == "/api/chat_stream":
-            cid = query.get("id", [""])[0]
-            if not cid:
-                self._deny(400, "Missing chat id")
-                return
-            self._stream_chat(cid, query.get("source", ["all"])[0])
+            self.send_json({"error": "retired: use /api/manifest"}, status=410)
             return
 
         if path == "/api/debug/stacks":
@@ -1758,14 +1834,157 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/manifest":
-            import vfs
+            thread = (query.get("thread") or [""])[0].strip()
+            project = (query.get("project") or [""])[0].strip()
+            if bool(thread) == bool(project):
+                self._deny(400, "Provide exactly one of 'thread' or 'project'")
+                return
+
+            if project:
+                import vfs
+                try:
+                    limit = (query.get("limit") or [str(vfs.MAX_FILES)])[0]
+                    self.send_json(vfs.manifest(project, limit=limit))
+                except ValueError as e:
+                    self._deny(400, str(e))
+                except FileNotFoundError as e:
+                    self._deny(404, str(e))
+                return
+
+            # thread manifest
+            # Validate thread id: reject empty, >200 chars, or containing unsafe patterns
+            if not thread or len(thread) > 200 or any(p in thread for p in ("..", "/", "\\")):
+                self._deny(400, "Invalid thread identifier")
+                return
+
+            def _qint(name: str):
+                vals = query.get(name)
+                if not vals:
+                    return None, False
+                raw = vals[0]
+                try:
+                    return int(raw), True
+                except Exception:
+                    raise ValueError(f"Invalid integer for '{name}'")
+
             try:
-                limit = (query.get("limit") or [str(vfs.MAX_FILES)])[0]
-                self.send_json(vfs.manifest(query.get("project", [""])[0], limit=limit))
+                limit_raw = (query.get("limit") or ["60"])[0]
+                try:
+                    limit = int(limit_raw)
+                except Exception:
+                    raise ValueError("Invalid integer for 'limit'")
+                if limit <= 0:
+                    raise ValueError("Invalid integer for 'limit'")
+
+                cursor_specs = []
+                for canon, aliases in (("before", ("before", "before_seq")),
+                                       ("after", ("after", "after_seq")),
+                                       ("around", ("around", "around_seq"))):
+                    found_val = None
+                    found = False
+                    for a in aliases:
+                        v, present = _qint(a)
+                        if present:
+                            if found and found_val != v:
+                                # same semantic cursor given twice inconsistently
+                                raise ValueError(f"Conflicting values for '{canon}'")
+                            found = True
+                            found_val = v
+                    if found:
+                        cursor_specs.append((canon, found_val))
+                if len(cursor_specs) > 1:
+                    self._deny(400, "Provide at most one of before/after/around")
+                    return
+
+                before = after = around = None
+                for name, val in cursor_specs:
+                    if name == "before":
+                        before = val
+                    elif name == "after":
+                        after = val
+                    elif name == "around":
+                        around = val
+
+                # First-read ingest: if no manifest exists, try to ingest from source
+                try:
+                    import os as _os
+                    _manifest_path = _os.path.join(str(_s.SUBWAY_DIR), "threads", thread, "manifest.jsonl")
+                    _opened = SubwayHUDHandler.__dict__.get("_mf_opened") or set()
+                    SubwayHUDHandler._mf_opened = _opened
+                    if not _os.path.exists(_manifest_path) or thread not in _opened:  # first open per process: catch up + reader-version re-decode
+                        _opened.add(thread)
+                        chat = _s.resolve(thread)
+                        if isinstance(chat, dict):
+                            _chat_path = chat.get("path")
+                            _chat_source = chat.get("source")
+                            if _chat_source:
+                                import manifest.ingest as _ingest
+                                if _chat_path and _os.path.exists(str(_chat_path)):
+                                    _ingest.ingest_path(str(_chat_path), provider=str(_chat_source))
+                                elif not _chat_path and hasattr(_ingest, "ingest_for_thread"):
+                                    _ingest.ingest_for_thread(thread, str(_chat_source))
+                except Exception:
+                    pass
+
+                from manifest import index as manifest_index
+                from manifest import state as manifest_state
+
+                events = manifest_index.page_events(
+                    thread,
+                    before=before,
+                    after=after,
+                    around=around,
+                    limit=limit,
+                    base_dir=str(_s.SUBWAY_DIR),
+                )
+                st = manifest_state.load_state(thread, base_dir=str(_s.SUBWAY_DIR))
+                event_dicts = [ev.to_dict() for ev in events]
+                oldest_seq = event_dicts[0]["seq"] if event_dicts else None
+                newest_seq = event_dicts[-1]["seq"] if event_dicts else None
+                head_seq = st.get("head_seq", 0)
+                if not event_dicts:
+                    has_more = False
+                elif after is not None:
+                    has_more = len(event_dicts) >= limit
+                elif before is not None:
+                    has_more = isinstance(oldest_seq, int) and oldest_seq > 1
+                elif around is not None:
+                    has_more = (isinstance(oldest_seq, int) and oldest_seq > 1) or (
+                        isinstance(newest_seq, int) and isinstance(head_seq, int) and newest_seq < head_seq
+                    )
+                else:
+                    has_more = isinstance(oldest_seq, int) and oldest_seq > 1
+
+                pm = getattr(self, "_peer_manifest", None)
+                if pm:
+                    event_dicts = [e for e in event_dicts if _peer_event_ok(e, pm == "decisions")]
+                cut_pub = None
+                try:
+                    from transplant import engine as _eng
+                    _c = _eng.cut_for(thread)
+                    if isinstance(_c, dict):
+                        cut_pub = {
+                            "seq": _c.get("seq"),
+                            "sent": bool(_c.get("sent")),
+                            "ranges": list(_c.get("ranges") or []),
+                        }
+                except Exception:
+                    cut_pub = None
+                self.send_json({
+                    "thread": thread,
+                    "events": event_dicts,
+                    "head_seq": head_seq,
+                    "era": st.get("era", 0),
+                    "has_more": has_more,
+                    "oldest_seq": oldest_seq,
+                    "newest_seq": newest_seq,
+                    "starting": bool(not event_dicts and not pm and _is_starting_chat(thread)),  # launched, no transcript yet
+                    "cut": cut_pub,
+                })
             except ValueError as e:
                 self._deny(400, str(e))
-            except FileNotFoundError as e:
-                self._deny(404, str(e))
+            except Exception as e:
+                self._deny(400, str(e))
             return
 
         if path == "/api/blob":
@@ -1815,6 +2034,44 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             if rev and query.get("models_rev", [""])[0] == rev:
                 d = {k: v for k, v in d.items() if k != "models_track"}
             self.send_json(d)
+            return
+
+        if path == "/api/project_settings":
+            import settings_layers
+            project = query.get("project", [""])[0]
+            self.send_json({"project": project, "values": settings_layers.project_values(project)})
+            return
+
+        if path == "/api/slash_commands":
+            import settings_layers
+            import slash_commands
+            chat = (query.get("chat") or [""])[0].strip()
+            project = (query.get("project") or [""])[0].strip()
+            if not project and chat:
+                try:
+                    project = settings_layers.project_for_chat(chat)
+                except Exception:
+                    project = ""
+            raw_prov = (query.get("provider") or [""])[0].strip()
+            if not raw_prov and chat:
+                resolved = {}
+                try:
+                    if chat.startswith("worker_"):
+                        resolved = _s._load_worker(chat) or {}
+                    else:
+                        resolved = _s.resolve(chat, "", "") or {}
+                except Exception:
+                    resolved = {}
+                if isinstance(resolved, dict):
+                    raw_prov = str(
+                        resolved.get("agent")
+                        or resolved.get("provider")
+                        or resolved.get("source")
+                        or ""
+                    ).strip()
+            prov = slash_commands.normalize_provider(raw_prov)
+            cmds, stamp = slash_commands.commands_with_stamp(prov, project or None)
+            self.send_json({"provider": prov, "commands": cmds, "stamp": float(stamp)})
             return
 
         if path == "/api/iterations":
@@ -1897,40 +2154,8 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(_chat_context_info(cid))
             return
         if path == "/api/chat_read":
-            from cli_tools import chats as _chats
-            chat_wanted = query.get("id", [""])[0]
-            if not chat_wanted:
-                self._deny(400, "Missing chat id")
-                return
-            source_wanted = query.get("source", ["all"])[0] or "all"
-            try:
-                turns_wanted = int(query.get("turns", ["20"])[0] or 20)
-            except ValueError:
-                turns_wanted = 20
-            turns_wanted = min(100, max(1, turns_wanted))
-            try:
-                payload = _chats.chat_turns(chat_wanted, source=source_wanted, turns=turns_wanted)
-                try:
-                    from transplant import engine as _eng
-                    _merged, _conv = _eng.merge_conversation_turns(chat_wanted, payload.get("turns") or [], turns_limit=turns_wanted)
-                    if _conv:
-                        payload["turns"], payload["conversation"] = _merged, _conv
-                except Exception:
-                    pass
-                payload["checkpoints"] = _principal_checkpoints(chat_wanted)
-                self.send_json(payload)
-            except ValueError as e:
-                if _is_starting_chat(chat_wanted):
-                    self.send_json({"ok": True, "starting": True, "turns": []})
-                    return
-                self._deny(400, str(e))
-            except (LookupError, OSError, KeyError) as e:
-                if _is_starting_chat(chat_wanted):
-                    self.send_json({"ok": True, "starting": True, "turns": []})
-                    return
-                self._deny(404, str(e))
+            self.send_json({"error": "retired: use /api/manifest"}, status=410)
             return
-
         if path == "/api/conversation/links":
             self.send_json({"links": _conversation_links()})
             return
@@ -2011,9 +2236,11 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/thread_settings":
+            import settings_layers
             tid = query.get("id", [""])[0].strip()
             data = _s._load_json("thread_settings.json")
             overrides = data.get(tid, {}) if isinstance(data, dict) else {}
+            overrides = overrides if isinstance(overrides, dict) else {}
             cfg = _s._load_json("config.json")
             universal = {
                 "permission_mode": cfg.get("permission_mode") or "ask",
@@ -2022,19 +2249,60 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                 "compaction": cfg.get("compaction") or "auto",
                 "compact_at_tokens": cfg.get("compact_at_tokens") or 80000,
             }
-            ov_pm = overrides.get("permission_mode")
-            ov_tm = overrides.get("terminal_mode")
-            eff_pm = ov_pm if ov_pm in _s.PERMISSION_MODES else universal["permission_mode"]
-            eff_tm = ov_tm if ov_tm in _s.PERMISSION_MODES else universal["terminal_mode"]
-            effective = {
-                "permission_mode": eff_pm,
-                "terminal_mode": eff_tm,
-                "budget_tokens": overrides.get("budget_tokens", universal["budget_tokens"]),
-                "compaction": overrides.get("compaction") or universal["compaction"],
-                "compact_at_tokens": overrides.get("compact_at_tokens", universal["compact_at_tokens"]),
-            }
-            self.send_json({"id": tid, "effective": effective, "universal": universal, "overrides": overrides})
+            layers = {k: settings_layers.effective(k, tid) for k in settings_layers.LAYERED_KEYS}
+            effective = {k: layers[k]["value"] for k in settings_layers.LAYERED_KEYS}
+            effective["permission_mode"] = layers["permission_mode"]["value"] or universal["permission_mode"]
+            effective["terminal_mode"] = layers["terminal_mode"]["value"] or universal["terminal_mode"]
+            effective["budget_tokens"] = overrides.get("budget_tokens", universal["budget_tokens"])
+            effective["compaction"] = overrides.get("compaction") or universal["compaction"]
+            effective["compact_at_tokens"] = overrides.get("compact_at_tokens", universal["compact_at_tokens"])
+            self.send_json({"id": tid, "effective": effective, "universal": universal,
+                            "overrides": overrides, "layers": layers})
             return
+
+        if path == "/api/tasks":
+            import thread_tasks as _tt
+            _thr = (query.get("thread") or [""])[0].strip()
+            _arch = (query.get("include_archived") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            _snoozed = (query.get("include_snoozed") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            self.send_json({"tasks": _tt.list_(thread=_thr or None, include_archived=_arch, include_snoozed=_snoozed),
+                            "statuses": list(_tt.STATUSES),
+                            "flags": list(_tt.FLAGS)})
+            return
+
+        if path == "/api/tasks/share":
+            import thread_tasks as _tt
+            _thr = (query.get("thread") or [""])[0].strip()
+            self.send_json({"markdown": _tt.t_task_share(_thr)})
+            return
+
+        if path == "/api/search":
+            q = (query.get("q") or [""])[0].strip()
+            self.send_json(search_payload(q))
+            return
+
+        if path == "/api/worker_steps":
+            wid = (query.get("id") or [""])[0].strip()
+            if not re.fullmatch(r"worker_[0-9a-f]{4,16}", wid):
+                self.send_json({"error": "invalid worker id"}, 400)
+                return
+            import workers.steps as steps_mod
+            data = steps_mod.load(wid)
+            steps = data.get("steps", []) if isinstance(data, dict) else []
+            audit = steps_mod.audit_rows(wid) if hasattr(steps_mod, "audit_rows") else []
+            self.send_json({"steps": steps, "audit": audit})
+            return
+
+        if path == "/api/schedules":
+            import schedules as _sched
+            self.send_json({"schedules": _sched.list_()})
+            return
+
+        if path == "/api/compaction_split":
+            import json as _json
+            from cli_tools.chats import t_split_compaction
+            out = t_split_compaction(query.get("chat", [""])[0], "status")
+            self.send_json(_json.loads(out) if out.startswith("{") else {"error": out}); return
 
         if path in ("/api/chats", "/api/threads"):
             scope_default = "all" if ("source" in query or path == "/api/chats") else "subway"
@@ -2186,6 +2454,38 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                 mode = entry.get("permission_mode") if isinstance(entry, dict) else None
                 return mode if mode in _s.PERMISSION_MODES else None
 
+            thread_by_conv: Dict[str, Dict[str, Any]] = {}
+            try:
+                import spawn_thread as _spawn_map
+                for _tid, _ent in (_spawn_map.registry() or {}).items():
+                    if not isinstance(_ent, dict):
+                        continue
+                    _wid = str(_ent.get("worker_id") or "").strip()
+                    _wrec = _s._load_worker(_wid) if _wid else None
+                    if not isinstance(_wrec, dict):
+                        _wrec = {}
+                    _conv = str(_ent.get("conversation") or "").strip()
+                    if not _conv:
+                        _conv = str(_wrec.get("conversation") or "").strip()
+                    if not _conv:
+                        for _rwid in reversed(list(_ent.get("runs") or [])):
+                            _rw = _s._load_worker(str(_rwid or "").strip())
+                            if isinstance(_rw, dict):
+                                _rc = str(_rw.get("conversation") or "").strip()
+                                if _rc:
+                                    _conv = _rc
+                                    if not _wrec:
+                                        _wrec = _rw
+                                    break
+                    if _conv and (_ent.get("kind") or _wrec.get("spawned_thread") or _wrec.get("thread_kind")):
+                        thread_by_conv[_conv] = {
+                            "thread_id": str(_tid),
+                            "thread_kind": str(_wrec.get("thread_kind") or _ent.get("kind") or "sub-workers"),
+                            "worker_meta": _wrec,
+                        }
+            except Exception:
+                pass
+
             thread_items = []
             for c in chats:
                 cid = str(c.get("id") or "")
@@ -2198,7 +2498,9 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                 meta = thread_meta_all.get(cid) or thread_state.public(None)
                 if meta.get("deleted"):
                     continue
-                thread_items.append({
+                t_info = thread_by_conv.get(cid)
+                is_thread = t_info is not None
+                row = {
                     "source": c.get("source"), "id": cid, "title": meta.get("title") or c.get("title"),
                     "meta": meta,
                     "lifecycle": _lifecycle(w_list, c, meta),
@@ -2209,7 +2511,8 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                     "paid_by": _thread_payers(w_list),
                     "cost_usd": _thread_cost(w_list, c),
                     "project": c.get("project"), "updated": c.get("updated"), "open": bool(c.get("open")),
-                    "tab_name": c.get("tab_name"), "worker": bool(c.get("worker")),
+                    "tab_name": c.get("tab_name"), "worker": False if is_thread else bool(c.get("worker")),
+                    "thread": is_thread,
                     "subagent": bool(c.get("subagent")), "parent": c.get("parent") or "",
                     "surface": c.get("surface") or "", "model": c.get("model") or "",
                     "tokens": c.get("tokens"), "usage": c.get("usage"),
@@ -2219,16 +2522,75 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                     "budget_override": ov_dict.get("budget_tokens"),
                     "compaction_override": ov_dict.get("compaction"),
                     "thread_settings": ov_dict,
-                    "used_subway": used_subway,
+                    "used_subway": True if is_thread else used_subway,
                     "used_subway_at": used_at,
                     "workers": w_list,
                     "worker_count": len(w_list),
-                })
+                }
+                # Fork segments are normal chat rows with the same title as their
+                # source. Carry the transplant record's link so another device can
+                # re-pin the fork tab beside its source after a reload.
+                try:
+                    from transplant import engine as _teng
+                    _fork_root, _fork_rec = _teng.conversation_for(cid)
+                    row["fork_of"] = str((_fork_rec or {}).get("from_root") or "") if _fork_rec else ""
+                except Exception:
+                    row["fork_of"] = ""
+                if is_thread and t_info:
+                    row["thread_id"] = t_info["thread_id"]
+                    row["thread_kind"] = t_info["thread_kind"]
+                thread_items.append(row)
+            # Threads made by spin_thread run as workers, so the worker filter above hides them.
+            # List each one as its own row so the panel shows it (kind child/independent/shadow/fork).
+            try:
+                import spawn_thread as _spawn
+                by_id = {str(w.get("id") or ""): w for w in all_workers}
+
+                def _thread_project(w):
+                    # Full path, like other chats: the Load filter compares paths, not folder names.
+                    # An isolated worker runs in a worktree, so its repo comes first.
+                    wt = os.path.join(_s.SUBWAY_DIR, "worktrees")
+                    for v in (w.get("repo"), w.get("project_dir")):
+                        if v and not os.path.abspath(str(v)).startswith(wt):
+                            return str(v)
+                    return ""
+                seen_cids = {str(r.get("id") or "") for r in thread_items}
+                seen_tids = {str(r.get("thread_id") or "") for r in thread_items if r.get("thread_id")}
+                for tid, ent in (_spawn.registry() or {}).items():
+                    if not isinstance(ent, dict):
+                        continue
+                    w = by_id.get(str(ent.get("worker_id") or "")) or {}
+                    _conv = str(ent.get("conversation") or w.get("conversation") or "").strip()
+                    if str(tid) in seen_tids or (_conv and _conv in seen_cids):
+                        continue
+                    st = str(w.get("status") or ent.get("status") or "")
+                    thread_items.append({
+                        "source": w.get("provider") or ent.get("provider") or "", "id": tid,
+                        "title": ent.get("name") or tid, "meta": thread_state.public(None),
+                        "lifecycle": st or "starting", "activity": None,
+                        "project": _thread_project(w) or str(ent.get("project_dir") or ""), "updated": w.get("completed_at") or w.get("created_at") or ent.get("created"),
+                        "open": st in ("running", "starting", "pending", "approved"),
+                        "tab_name": ent.get("name") or "", "worker": False, "subagent": False,
+                        "spawned_thread": True, "kind": ent.get("kind") or "child",
+                        "parent": ent.get("parent") or "", "worker_id": ent.get("worker_id") or "",
+                        "conversation": _conv, "native": bool(ent.get("native")), "surface": "", "model": w.get("model") or ent.get("model") or "",
+                        "aliases": [], "used_subway": True, "workers": [], "worker_count": 0,
+                    })
+            except Exception:
+                pass
+            # Each parent's open child threads, for the panel's paper-clip tray (the agent map).
+            with contextlib.suppress(Exception):
+                for _row in thread_items:
+                    _kids = _child_threads_by_parent().get(str(_row.get("id") or "")) or \
+                        _child_threads_by_parent().get(str(_row.get("thread_id") or ""))
+                    if _kids:
+                        _row["child_threads"] = _kids
             if project_filter:
                 thread_items = [t for t in thread_items if str(t.get("project") or "") == project_filter]
             if open_only:
                 thread_items = [t for t in thread_items if t.get("open")]
-            thread_items.sort(key=lambda t: (bool((t.get("meta") or {}).get("pinned")), bool(t.get("open"))), reverse=True)
+            # Spawned threads rank with open chats so a 2000-row limit never cuts them off.
+            thread_items.sort(key=lambda t: (bool((t.get("meta") or {}).get("pinned")), bool(t.get("open")) or bool(t.get("spawned_thread"))), reverse=True)
             total_all = len(thread_items)
             subway_items = [t for t in thread_items if t["used_subway"]]
             total_subway = len(subway_items)
@@ -2328,6 +2690,7 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                     "max_reads": max_reads,
                     "mcp_read_tools": guard.principal_mcp_read_tools(cfg),
                     "small_edit_lines": max(0, int(cfg.get("principal_small_edit_lines", 0) or 0)),
+                    "turn_edit_lines": max(0, int(cfg.get("principal_turn_edit_lines", 0) or 0)),
                 }
             })
             return
@@ -2470,18 +2833,28 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                     if out_id in seen_ids:
                         continue
                     seen_ids.add(out_id)
-                    models_out.append({
+                    m_entry = {
                         "id": out_id,
                         "name": out_name,
                         "efforts": effs,
                         "hint": m.get("hint") or "",
                         "tag": m.get("tag") or "",
-                    })
+                    }
+                    if "max_input_chars" in m:
+                        m_entry["max_input_chars"] = m["max_input_chars"]
+                    models_out.append(m_entry)
                 providers_list.append({
                     "id": pid,
                     "label": pid.replace("-", " ").title(),
                     "models": models_out,
                 })
+            # Providers whose CLI lists its own models: shown only when that CLI is installed.
+            from hud_server import cli_models as _cm
+            for _pid in _cm.SPECS:
+                if not any(p.get("id") == _pid for p in providers_list):
+                    _dv = _cli_models_entry(_pid)
+                    if _dv:
+                        providers_list.append(_dv)
             self.send_json({"models": cat, "providers": providers_list, "ladder": list(getattr(_s, "LADDER", []))})
             return
 
@@ -2570,6 +2943,26 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             self.send_json({"skills": rows, "count": len(rows)})
             return
 
+        if path == "/api/railyard":
+            if not self._gate(api=True):
+                return
+            try:
+                import railyard
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                provider = (qs.get("provider") or [""])[0].strip()
+                kind = (qs.get("kind") or [""])[0].strip()
+                q = (qs.get("q") or [""])[0].strip()
+                rows = railyard.find_features(query=q, kind=kind, provider=provider)
+                self.send_json({
+                    "features": rows[:500],
+                    "count": len(rows),
+                    "status": railyard.registry_status(),
+                    "providers": sorted({r.get("provider") for r in rows if r.get("provider")}),
+                })
+            except Exception as e:
+                self.send_json({"features": [], "count": 0, "error": str(e)})
+            return
+
         if path == "/api/apps":
             if not self._gate(api=True):
                 return
@@ -2584,6 +2977,15 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             self.send_json({"ok": True, "apps": app_connectors.list_apps()})
             return
 
+        if path == "/api/usage/work":
+            import work_metrics
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            try:
+                days = min(365.0, max(0.04, float((q.get("days") or ["1"])[0] or 1)))
+            except ValueError:
+                days = 1.0
+            self.send_json(work_metrics.compute(days=days, project_dir=(q.get("project") or [""])[0]))
+            return
         if path == "/api/usage/ledger":
             if pairing._normalise_scope(getattr(self, "_scope", "full")) != pairing.SCOPE_FULL:
                 self._deny(403, "usage ledger needs a full-access device")
@@ -3003,6 +3405,258 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(res)
             return
 
+        if path == "/api/thread_artifacts":
+            if not self._gate(api=True):
+                return
+            import artifacts as _artifacts
+            cid = query.get("id", [""])[0]
+            self.send_json(_artifacts.thread_artifacts(cid))
+            return
+
+        if path == "/api/artifacts":
+            if not self._gate(api=True):
+                return
+            import artifacts as _artifacts
+
+            try:
+                limit = max(1, int(query.get("limit", ["30"])[0]))
+            except (TypeError, ValueError):
+                limit = 30
+            self.send_json(_artifacts.all_artifacts(limit))
+            return
+
+        if path == "/api/manifest/reactions":
+            if not self._gate(api=True):
+                return
+            from manifest import reactions as _reactions
+            thread = (query.get("thread") or [""])[0].strip()
+            if not thread or len(thread) > 200 or any(p in thread for p in ("..", "/", "\\")):
+                self.send_error(400)
+                return
+            self.send_json(_reactions.get(thread, base_dir=str(_s.SUBWAY_DIR)))
+            return
+
+        if path == "/api/manifest/blob":  # an attachment's stored bytes: image previews in the chat view
+            if not self._gate(api=True):
+                return
+            from manifest import blobs as _mblobs
+            b_thread = (query.get("thread") or [""])[0].strip()
+            b_sha = (query.get("sha") or [""])[0].strip()
+            b_mime = (query.get("mime") or [""])[0].strip().lower()
+            b_base = getattr(_s, "SUBWAY_DIR", None)
+            b_base = str(b_base) if b_base else None
+            if (not b_thread or len(b_thread) > 200 or any(p in b_thread for p in ("..", "/", "\\"))
+                    or not _mblobs.is_valid_sha256(b_sha)
+                    or not os.path.isdir(os.path.join(str(_s.SUBWAY_DIR), "threads", b_thread))
+                    or not _mblobs.blob_exists(b_thread, b_sha, base_dir=b_base)):
+                self.send_error(404)
+                return
+            b_data = _mblobs.get_blob(b_thread, b_sha, base_dir=b_base, as_bytes=True)
+            b_type = b_mime if b_mime in ("image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp") else "application/octet-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", b_type)
+            self.send_header("Content-Length", str(len(b_data)))
+            self.send_header("Cache-Control", "private, max-age=86400, immutable")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self._security_headers()
+            self.end_headers()
+            self.wfile.write(b_data)
+            return
+
+        if path == "/api/artifact_file":
+            if not self._gate(api=True):
+                return
+            import mimetypes
+            import tempfile
+            import artifacts as _artifacts
+            from hud_server import attachments as _attachments
+
+            cid = query.get("id", [""])[0]
+            req_ref = query.get("ref", [""])[0]
+            req_path = query.get("path", [""])[0]
+            if not cid or (not req_path and not req_ref):
+                self.send_error(404)
+                return
+
+            if req_ref:
+                import base64
+
+                if ":" not in req_ref:
+                    self.send_error(404)
+                    return
+                msg_id, idx_str = req_ref.rsplit(":", 1)
+                try:
+                    img_idx = int(idx_str)
+                except ValueError:
+                    self.send_error(404)
+                    return
+                if not msg_id or img_idx < 0:
+                    self.send_error(404)
+                    return
+
+                chat = _s.resolve(cid)
+                cpath = chat.get("path") if isinstance(chat, dict) else None
+                if not isinstance(cpath, str) or not cpath or not os.path.isfile(cpath):
+                    self.send_error(404)
+                    return
+
+                found_src = None
+                try:
+                    with open(cpath, "r", encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            if msg_id not in line:
+                                continue
+                            try:
+                                obj = json.loads(line)
+                            except Exception:
+                                continue
+                            if not isinstance(obj, dict):
+                                continue
+                            if (obj.get("uuid") or obj.get("id")) != msg_id:
+                                continue
+                            msg = obj.get("message")
+                            content = msg.get("content") if isinstance(msg, dict) else obj.get("content")
+                            if not isinstance(content, list):
+                                break
+                            cur = 0
+                            for blk in content:
+                                if not isinstance(blk, dict):
+                                    continue
+                                btype = blk.get("type")
+                                if btype == "image":
+                                    src = blk.get("source")
+                                    if isinstance(src, dict) and src.get("data"):
+                                        if cur == img_idx:
+                                            found_src = src
+                                            break
+                                        cur += 1
+                                elif btype == "tool_result":
+                                    sub_c = blk.get("content")
+                                    if isinstance(sub_c, list):
+                                        for sub in sub_c:
+                                            if isinstance(sub, dict) and sub.get("type") == "image":
+                                                src = sub.get("source")
+                                                if isinstance(src, dict) and src.get("data"):
+                                                    if cur == img_idx:
+                                                        found_src = src
+                                                        break
+                                                    cur += 1
+                                    if found_src is not None:
+                                        break
+                            break
+                except OSError:
+                    self.send_error(404)
+                    return
+
+                if not isinstance(found_src, dict):
+                    self.send_error(404)
+                    return
+                mtype = str(found_src.get("media_type") or "")
+                if not mtype.startswith("image/"):
+                    self.send_error(404)
+                    return
+                raw_b64 = found_src.get("data")
+                if not isinstance(raw_b64, str) or not raw_b64:
+                    self.send_error(404)
+                    return
+                try:
+                    data = base64.b64decode(raw_b64, validate=True)
+                except Exception:
+                    self.send_error(404)
+                    return
+                if len(data) > 20 * 1024 * 1024:
+                    self.send_error(404)
+                    return
+
+                self.send_response(200)
+                self.send_header("Content-Type", mtype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "private, max-age=86400")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
+            is_worker = cid.startswith("worker:")
+            wid = ""
+            if is_worker:
+                wid = cid[len("worker:"):]
+                if not wid or "/" in wid or "\\" in wid or ".." in wid:
+                    self.send_error(404)
+                    return
+            else:
+                art = _artifacts.thread_artifacts(cid)
+                media_paths = {m.get("path") for m in art.get("media", []) if isinstance(m, dict)}
+                if req_path not in media_paths:
+                    self.send_error(404)
+                    return
+
+            ext = os.path.splitext(req_path)[1].lower()
+            if ext not in _artifacts.MEDIA_EXTS:
+                self.send_error(404)
+                return
+
+            real_p = os.path.realpath(req_path)
+            if not os.path.isfile(real_p):
+                self.send_error(404)
+                return
+
+            try:
+                if os.path.getsize(real_p) > 20 * 1024 * 1024:
+                    self.send_error(404)
+                    return
+            except OSError:
+                self.send_error(404)
+                return
+
+            sdir = os.environ.get("SUBWAY_DIR") or os.path.expanduser("~/.subway")
+            if is_worker:
+                allowed_roots = [
+                    os.path.realpath(os.path.join(sdir, "hub_media", wid)),
+                ]
+            else:
+                allowed_roots = [
+                    os.path.realpath(os.path.join(sdir, "hub_media")),
+                    os.path.realpath(_attachments.attachments_dir()),
+                    os.path.realpath(tempfile.gettempdir()),
+                    os.path.realpath("/private/tmp"),
+                ]
+                try:
+                    from cli_tools import chats as _chats
+                    meta = _chats.chat_turns(cid, turns=1, apply_cut=False)
+                    proj = meta.get("project") if isinstance(meta, dict) else None
+                    if proj and isinstance(proj, str):
+                        allowed_roots.append(os.path.realpath(proj))
+                except Exception:
+                    pass
+
+            def _under_root(p: str, root: str) -> bool:
+                try:
+                    return os.path.commonpath([p, root]) == root
+                except ValueError:
+                    return False
+
+            if not any(_under_root(real_p, r) for r in allowed_roots):
+                self.send_error(404)
+                return
+
+            ctype, _ = mimetypes.guess_type(real_p)
+            if not ctype:
+                ctype = "application/octet-stream"
+            try:
+                with open(real_p, "rb") as f:
+                    data = f.read()
+            except OSError:
+                self.send_error(404)
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=300")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
         if path == "/api/peer/media":
             if not self._gate(api=True):
                 return
@@ -3173,6 +3827,34 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json({"error": res["error"]}, status=res.get("status", 503))
                 return
             self.send_json(res)
+            return
+
+        if path == "/api/peer/tasks":
+            if not self._gate(api=True):
+                return
+            import peers as _peers
+            me = _peers.by_device(getattr(self, "_device_id", "") or "")
+            if not me:
+                self._deny(403, "only linked stations use this route")
+                return
+            if _peers.effective_grants(me).get("threads") in ("", "off", None):
+                self._deny(403, "this station has not granted threads")
+                return
+            import thread_tasks as _tt
+            _thr = (query.get("thread") or [""])[0].strip()
+            raw = _tt.list_(thread=_thr or None)
+            compact = [
+                {
+                    "id": t.get("id"),
+                    "title": t.get("title"),
+                    "status": t.get("status"),
+                    "thread": t.get("thread"),
+                    "track": t.get("track"),
+                    "updated": t.get("updated"),
+                }
+                for t in raw
+            ]
+            self.send_json({"tasks": compact})
             return
 
         if path in ("/api/peer/skills", "/api/peer/skill"):
@@ -3495,6 +4177,21 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json({"error": str(exc)}, 500)
             return
 
+        if path == "/api/thermals":
+            try:
+                from hud_server import thermals as _th
+                self.send_json(_th.read_sensors())
+            except Exception as exc:
+                self.send_json({"error": str(exc)}, 500)
+            return
+
+        if path == "/api/dags":
+            try:
+                self.send_json(dags_payload())
+            except Exception as exc:
+                self.send_json({"error": str(exc)}, 500)
+            return
+
         if path == "/api/diagnostics/stream":
             self._stream_diagnostics()
             return
@@ -3609,15 +4306,19 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             import land_conflicts
             import landing_queue
             cfg = _s._load_json("config.json") or {}
-            dirty = 0
-            live_branches = None
-            with contextlib.suppress(Exception):
-                st = subprocess.run(["git", "-C", _default_git_repo(), "status", "--porcelain"], capture_output=True, timeout=3)
-                if st.returncode == 0:
-                    dirty = len([ln for ln in st.stdout.decode("utf-8", "replace").splitlines() if ln.strip()])
-                br = subprocess.run(["git", "-C", _default_git_repo(), "for-each-ref", "--format=%(refname:short)", "refs/heads/subway/"], capture_output=True, timeout=3)
-                if br.returncode == 0:
-                    live_branches = [ln.strip() for ln in br.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
+            repo = _default_git_repo()
+            st = git_cache.cached_git(
+                ("landing_status", repo), 10.0,
+                lambda r=repo: subprocess.run(["git", "-C", r, "status", "--porcelain"], capture_output=True, text=True, timeout=3),
+                default=None, sync_on_miss=True,
+            )
+            dirty = len([ln for ln in (st.stdout if st and st.returncode == 0 else "").splitlines() if ln.strip()]) if st else 0
+            br = git_cache.cached_git(
+                ("landing_refs", repo), 10.0,
+                lambda r=repo: subprocess.run(["git", "-C", r, "for-each-ref", "--format=%(refname:short)", "refs/heads/subway/"], capture_output=True, text=True, timeout=3),
+                default=None, sync_on_miss=True,
+            )
+            live_branches = [ln.strip() for ln in (br.stdout if br and br.returncode == 0 else "").splitlines() if ln.strip()] if br else None
             self.send_json({"queue": landing_queue.list_queue(),
                             "conflicts": land_conflicts.list_conflicts(_s.SUBWAY_DIR),
                             "land_mode": str(cfg.get("land_mode") or "merge"),
@@ -3723,6 +4424,34 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             return
         self.send_error(404)
 
+    def _fork_chat_at(self, cid, turn, rows, payload):
+        import conversation_swap
+        text = str(payload.get("text") or "").strip() or "Continue from here."
+        import forks_store
+        provider = forks_store.canon(str(payload.get("provider") or ""))
+        try:
+            c = _s.resolve(cid, strict=True)
+        except Exception:
+            c = {}
+        resolved_source = forks_store.canon(str((c or {}).get("source") or provider or ""))
+        project_dir = str((c or {}).get("project_dir") or (c or {}).get("_project_path") or (c or {}).get("cwd") or (c or {}).get("project") or "")
+        target = provider or resolved_source
+        if str(cid).startswith("thread_") and (c or {}).get("id"):
+            cid = str(c["id"])  # a spawned thread forks its own provider session, not the registry id
+        row = next((r for r in rows if r.get("tid") == turn), None)
+        cut_ts = float((row or {}).get("ts") or 0)
+        if not cut_ts:
+            self._deny(409, "that turn has no timestamp")
+            return None
+        res = conversation_swap.fork_chat(c, cid, resolved_source, target, text, cut_ts, tid=turn,
+                                          model=str(payload.get("model") or ""), effort=str(payload.get("effort") or ""),
+                                          project_dir=project_dir)
+        if res.get("ok"):
+            _s.mark_hud_cache_stale()
+            return res
+        self._deny(502, res.get("error") or "fork failed")
+        return None
+
     def do_POST(self):
         self._idem = None
         self._audited = False
@@ -3756,6 +4485,25 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
 
     def _do_POST_routes(self):
         path = urllib.parse.urlparse(self.path).path
+        if path == "/api/manifest/reaction":
+            if not self._gate(api=True):
+                return
+            payload = self._read_payload()
+            if payload is None:
+                return
+            from manifest import reactions as _reactions
+            try:
+                entry = _reactions.toggle(
+                    str(payload.get("thread") or ""),
+                    str(payload.get("event_id") or ""),
+                    str(payload.get("emoji") or ""),
+                    bool(payload.get("on")),
+                    base_dir=str(_s.SUBWAY_DIR),
+                )
+                self.send_json({"ok": True, "entry": entry})
+            except ValueError as e:
+                self.send_json({"error": str(e)}, status=400)
+            return
         if path == "/api/pair/request":
             if not self._gate(api=False):
                 return
@@ -3833,6 +4581,31 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
         if not self._gate(api=True):
             return
         if self._idem_guard(path):
+            return
+
+        if path == "/api/compaction_split":
+            payload = self._read_payload()
+            if payload is None:
+                return
+            chat_id = str(payload.get("chat_id") or payload.get("chat") or "").strip()
+            action = str(payload.get("action") or "").strip().lower()
+            ids = payload.get("ids")
+            if not chat_id:
+                self.send_json({"error": "chat_id is required"}, status=400)
+                return
+            if action not in ("spin", "park", "continue"):
+                self.send_json({"error": "action must be 'spin', 'park' or 'continue'"}, status=400)
+                return
+            if not isinstance(ids, list) or not ids or any(not isinstance(i, str) or not i.strip() for i in ids):
+                self.send_json({"error": "ids must be a non-empty list of strings"}, status=400)
+                return
+            import json as _json
+            from cli_tools.chats import t_split_compaction
+            out = t_split_compaction(chat_id, action, ids=ids)
+            if out.startswith("Error:"):
+                self.send_json({"error": out}, status=400)
+                return
+            self.send_json(_json.loads(out) if out.startswith("{") else {"result": out})
             return
 
         if path == "/api/peer/approve/request":
@@ -4525,7 +5298,8 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             req_id = payload.get("id", 1)
 
             if method == "tools/list":
-                tools = [dict(name=n, **spec) for n, (_f, spec) in getattr(_s, "TOOLS", {}).items()]
+                _hidden = getattr(_s, "HIDDEN_TOOLS", ())
+                tools = [dict(name=n, **spec) for n, (_f, spec) in getattr(_s, "TOOLS", {}).items() if n not in _hidden]
                 self.send_json({"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}})
                 return
             if method == "tools/call":
@@ -4615,6 +5389,55 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self._deny(status, str(obj.get("error", "composer action failed")))
             return
+        elif path in ("/api/tasks", "/api/tasks/archive"):
+            import thread_tasks as _tt
+            try:
+                if path == "/api/tasks":
+                    task = {k: payload[k] for k in ("id", "title", "thread", "status", "track", "owner",
+                                                    "flags", "flags_add", "flags_remove", "worker_id", "due", "note", "detail") if k in payload}
+                    if task.get("id"):
+                        cur = _tt.get(str(task["id"]))
+                        if not cur:
+                            self.send_json({"error": "no such task"}, 404)
+                            return
+                        task = {**cur, **task}
+                    elif not str(task.get("title", "")).strip():
+                        self.send_json({"error": "title is required"}, 400)
+                        return
+                    task["status"] = str(task.get("status") or "todo").lower()
+                    task.setdefault("source", "manual")
+                    self.send_json({"task": _tt.upsert(task)})
+                elif "done_older_than_days" in payload:
+                    n = _tt.archive_done(float(payload.get("done_older_than_days") or 0), manual_too=True)
+                    self.send_json({"archived": n})
+                else:
+                    self.send_json({"archived": _tt.archive([str(i) for i in (payload.get("ids") or [])])})
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 400)
+            return
+        elif path == "/api/schedules/toggle":
+            import schedules as _sched
+            sid = str(payload.get("id") or "").strip()
+            if not sid:
+                self._deny(400, "id is required")
+                return
+            enabled = bool(payload.get("enabled", True))
+            if not _sched.set_enabled(sid, enabled):
+                self._deny(404, "no such schedule")
+                return
+            self.send_json({"ok": True, "id": sid, "enabled": enabled})
+            return
+        elif path == "/api/schedules/remove":
+            import schedules as _sched
+            sid = str(payload.get("id") or "").strip()
+            if not sid:
+                self._deny(400, "id is required")
+                return
+            if not _sched.remove(sid):
+                self._deny(404, "no such schedule")
+                return
+            self.send_json({"ok": True, "id": sid})
+            return
         elif path == "/api/claim":
             claim_peer = ""
             try:
@@ -4664,23 +5487,30 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(res)
             return
         elif path == "/api/thread/fork":
-            thread_id = payload.get("thread_id")
-            if not thread_id:
+            cid = str(payload.get("thread_id") or "").strip()
+            if not cid:
                 self._deny(400, "Missing required 'thread_id'")
                 return
-            import forks
+            from cli_tools import chats as _chats
+            rows = (_chats.chat_turns(cid, turns=100, apply_cut=False) or {}).get("turns") or []
+            if not rows:
+                self._deny(404, "No turns found")
+                return
             at = payload.get("at")
             if at is None:
                 at = payload.get("timestamp")
-            carry_over = bool(payload.get("carry_over", True))
-            base_dir = payload.get("base_dir")
-            res = forks.fork_thread(
-                thread_id=str(thread_id),
-                at=float(at) if at is not None else None,
-                carry_over=carry_over,
-                base_dir=str(base_dir) if base_dir else None,
-            )
-            self.send_json(res)
+            if at is not None:
+                at_ts = float(at)
+                eligible = [r for r in rows if float(r.get("ts") or 0) <= at_ts]
+                row = eligible[-1] if eligible else rows[-1]
+            else:
+                row = rows[-1]
+            turn = str(row.get("tid") or "")
+            res = self._fork_chat_at(cid, turn, rows, payload)
+            if res is not None:
+                out = dict(res)
+                out["thread"] = res.get("chat_id") or res.get("fork_id") or ""
+                self.send_json(out)
             return
         elif path == "/api/release":
             rel_peer = None
@@ -4969,12 +5799,42 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                 if tm and tm not in _s.PERMISSION_MODES:
                     self._deny(400, f"Invalid terminal_mode: {tm}")
                     return
+            if "work_mode" in payload:
+                wm = str(payload.get("work_mode") or "").strip()
+                if wm and wm not in ("plan", "explore", "build"):
+                    self._deny(400, f"Invalid work_mode: {wm}")
+                    return
+            for _sk in ("default_provider", "default_model"):
+                if _sk in payload:
+                    _sv = payload.get(_sk)
+                    if _sv not in (None, "") and (not isinstance(_sv, str) or not _sv.strip()):
+                        self._deny(400, f"Invalid {_sk}: {_sv}")
+                        return
+            if "split_at_compaction" in payload:
+                _sc = payload.get("split_at_compaction")
+                if _sc not in (None, "") and not isinstance(_sc, bool):
+                    self._deny(400, f"Invalid split_at_compaction: {_sc}")
+                    return
+            if "worker_budget" in payload:
+                _wb = payload.get("worker_budget")
+                if _wb not in (None, ""):
+                    if (isinstance(_wb, bool) or not isinstance(_wb, (int, float))
+                            or (isinstance(_wb, float) and not math.isfinite(_wb)) or _wb < 0):
+                        self._deny(400, f"Invalid worker_budget: {_wb}")
+                        return
+            if "auto_handoff" in payload:
+                _ah = payload.get("auto_handoff")
+                if _ah not in (None, "") and not isinstance(_ah, bool):
+                    self._deny(400, f"Invalid auto_handoff: {_ah}")
+                    return
             if "wake_rules" in payload:
                 err = _wake_rules_error(payload.get("wake_rules"))
                 if err:
                     self._deny(400, err)
                     return
-            allowed_keys = {"permission_mode", "terminal_mode", "budget_tokens", "compaction", "compact_at_tokens", "wake_rules"}
+            allowed_keys = {"permission_mode", "terminal_mode", "work_mode", "default_provider",
+                            "default_model", "split_at_compaction", "worker_budget", "auto_handoff",
+                            "budget_tokens", "compaction", "compact_at_tokens", "wake_rules"}
             with _s._state_lock("thread_settings"):
                 data = _s._load_json("thread_settings.json")
                 data = dict(data) if isinstance(data, dict) else {}
@@ -4991,6 +5851,8 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     data.pop(tid, None)
                 _s._save_json("thread_settings.json", data)
+            import settings_layers
+            layers = {k: settings_layers.effective(k, tid) for k in settings_layers.LAYERED_KEYS}
             cfg = _s._load_json("config.json")
             universal = {
                 "permission_mode": cfg.get("permission_mode") or "ask",
@@ -4999,14 +5861,14 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                 "compaction": cfg.get("compaction") or "auto",
                 "compact_at_tokens": cfg.get("compact_at_tokens") or 80000,
             }
-            effective = {
-                "permission_mode": entry.get("permission_mode") or universal["permission_mode"],
-                "terminal_mode": entry.get("terminal_mode") or universal["terminal_mode"],
-                "budget_tokens": entry.get("budget_tokens", universal["budget_tokens"]),
-                "compaction": entry.get("compaction") or universal["compaction"],
-                "compact_at_tokens": entry.get("compact_at_tokens", universal["compact_at_tokens"]),
-            }
-            self.send_json({"id": tid, "effective": effective, "universal": universal, "overrides": entry})
+            effective = {k: layers[k]["value"] for k in settings_layers.LAYERED_KEYS}
+            effective["permission_mode"] = layers["permission_mode"]["value"] or universal["permission_mode"]
+            effective["terminal_mode"] = layers["terminal_mode"]["value"] or universal["terminal_mode"]
+            effective["budget_tokens"] = entry.get("budget_tokens", universal["budget_tokens"])
+            effective["compaction"] = entry.get("compaction") or universal["compaction"]
+            effective["compact_at_tokens"] = entry.get("compact_at_tokens", universal["compact_at_tokens"])
+            self.send_json({"id": tid, "effective": effective, "universal": universal,
+                            "overrides": entry, "layers": layers})
             return
         elif path == "/api/settings":
             res = {}
@@ -5277,7 +6139,7 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                 at_val = payload.get("compact_at_tokens")
                 res["compaction"] = _s.set_compaction(c_val, int(at_val) if isinstance(at_val, (int, float)) else None)
             if "hud_open_in" in payload:
-                allowed_targets = {"auto", "browser", "app", "editor", "antigravity", "vscode", "cursor", "windsurf"}
+                allowed_targets = {"auto", "browser", "off", "app", "editor", "antigravity", "vscode", "cursor", "windsurf"}  # older values still accepted
                 target = str(payload.get("hud_open_in") or "").strip().lower()
                 if target not in allowed_targets:
                     self._deny(400, f"hud_open_in must be one of: {', '.join(sorted(allowed_targets))}")
@@ -5666,6 +6528,25 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                     _s._save_worker(meta)
         elif path == "/api/clear_history":
             res = _s.archive_history()
+        elif path == "/api/benchmarks/refresh":
+            if not self._gate(api=True):
+                return
+            # Force the weekly leaderboard calibration now (all arena.ai/HF axis configs).
+            # Runs inline (a few seconds); the button disables itself while in flight.
+            import model_benchmarks as _mb
+            _mb.refresh_benchmarks(force=True)
+            b_info = _s._load_json("benchmarks.json")
+            rows = b_info.get("rows") or []
+            from collections import Counter as _Counter
+            self.send_json({
+                "ok": True,
+                "fetched_at": b_info.get("fetched_at"),
+                "error": b_info.get("error"),
+                "partial_errors": b_info.get("partial_errors") or [],
+                "rows": len(rows),
+                "by_metric": dict(_Counter(str(r.get("metric") or "") for r in rows)),
+            })
+            return
         elif path == "/api/terminal_sharing":
             val = payload.get("enabled")
             if val is None:
@@ -6018,6 +6899,16 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                     self._deny(400, "small_edit_lines must be an integer from 0 to 50")
                     return
                 updates["principal_small_edit_lines"] = n
+            if "turn_edit_lines" in payload:
+                try:
+                    n = int(payload.get("turn_edit_lines"))
+                except (TypeError, ValueError):
+                    self._deny(400, "turn_edit_lines must be an integer from 0 to 500")
+                    return
+                if n < 0 or n > 500:
+                    self._deny(400, "turn_edit_lines must be an integer from 0 to 500")
+                    return
+                updates["principal_turn_edit_lines"] = n
             if "mcp_read_tools" in payload:
                 raw = payload.get("mcp_read_tools")
                 if isinstance(raw, str):
@@ -6044,7 +6935,26 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                 "max_reads": max(0, int(cfg.get("principal_max_reads", 30) or 0)),
                 "mcp_read_tools": guard.principal_mcp_read_tools(cfg),
                 "small_edit_lines": max(0, int(cfg.get("principal_small_edit_lines", 0) or 0)),
+                "turn_edit_lines": max(0, int(cfg.get("principal_turn_edit_lines", 0) or 0)),
             }})
+            return
+        elif path == "/api/worker_remediate":
+            wid = str(payload.get("worker_id") or payload.get("id") or "").strip()
+            if not wid:
+                self._deny(400, "Missing required 'worker_id'")
+                return
+            from worker_supervision import doctor as _doc
+            with _s._state_lock("workers"):
+                meta = _s._load_worker(wid) or {}
+                if not meta:
+                    self._deny(404, "Unknown worker")
+                    return
+                meta.pop("doctor_queued", None)
+                meta["heal_suggestion"] = ""
+                _s._save_worker(meta)
+            cfg = dict(_s._load_json("config.json") or {}); cfg["worker_self_improve"] = "auto"; cfg["doctor_mode"] = "on"
+            out = _doc.queue_failure_doctor(wid, meta, {"status": meta.get("status")}, cfg=cfg)
+            self.send_json({"ok": bool(out.get("queued")), "result": out})
             return
         elif path == "/api/worker_unarchive":
             wid = str(payload.get("worker_id") or payload.get("id") or "").strip()
@@ -6158,10 +7068,11 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             from cli_tools import chats as _chats
             cid = str(payload.get("id") or "").strip()
             turn = str(payload.get("tid") or "").strip()
+            at_payload = payload.get("at")
             if not cid:
                 self._deny(400, "Missing required 'id'")
                 return
-            if path == "/api/thread_cut" and not turn:
+            if path == "/api/thread_cut" and not turn and not isinstance(at_payload, dict):
                 try:
                     self.send_json({"ok": True, "cleared": _eng.clear_cut(cid)})
                 except ValueError as e:
@@ -6171,42 +7082,44 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                 live = _chats.chat_live(cid, turns=2)
             except Exception:
                 live = {}
-            if ((live or {}).get("live") or {}).get("working"):
-                self._deny(409, "turn running")
+            working = bool(((live or {}).get("live") or {}).get("working"))
+            if working and path == "/api/thread_cut":
+                self._deny(409, "the chat is mid-turn; revert once it finishes")
                 return
             rows = (_chats.chat_turns(cid, turns=100, apply_cut=False) or {}).get("turns") or []
             if turn not in {r.get("tid") for r in rows}:
+                # Long chats: the target turn may be older than the last 100 exchanges.
+                rows = (_chats.chat_turns(cid, turns=10**9, apply_cut=False) or {}).get("turns") or []
+            if turn not in {r.get("tid") for r in rows} and isinstance(at_payload, dict):
+                resolved = _chats.resolve_turn(rows, at_payload)
+                if resolved:
+                    turn = resolved
+            if turn not in {r.get("tid") for r in rows}:
                 self._deny(404, "turn not found")
                 return
+            # A fork copies turns up to the chosen one, so a running chat can fork at any finished turn;
+            # only the exchange still being written can't be forked yet.
+            if working and rows and rows[-1].get("tid") == turn:
+                self._deny(409, "that turn is still running; fork at an earlier one or wait for it to finish")
+                return
             if path == "/api/thread_cut":
-                cut = _eng.set_cut(cid, turn, provider=str(payload.get("provider") or ""))
+                cut = _eng.set_cut(
+                    cid,
+                    turn,
+                    provider=str(payload.get("provider") or ""),
+                    at=at_payload if isinstance(at_payload, dict) else None,
+                )
                 _s.mark_hud_cache_stale()
-                self.send_json({"ok": True, "cut": cut})
+                cut_resp = dict(cut)
+                cut_resp.setdefault("seq", None)
+                cut_resp.setdefault("sent", False)
+                cut_resp.setdefault("ranges", [])
+                self.send_json({"ok": True, "cut": cut_resp})
                 return
 
-            import conversation_swap
-            text = str(payload.get("text") or "").strip() or "Continue from here."
-            provider = str(payload.get("provider") or "").strip()
-            try:
-                c = _s.resolve(cid, strict=True)
-            except Exception:
-                c = {}
-            resolved_source = str((c or {}).get("source") or provider or "")
-            project_dir = str((c or {}).get("project_dir") or (c or {}).get("_project_path") or (c or {}).get("cwd") or (c or {}).get("project") or "")
-            target = provider or resolved_source
-            row = next((r for r in rows if r.get("tid") == turn), None)
-            cut_ts = float((row or {}).get("ts") or 0)
-            if not cut_ts:
-                self._deny(409, "that turn has no timestamp")
-                return
-            res = conversation_swap.fork_chat(c, cid, resolved_source, target, text, cut_ts, tid=turn,
-                                              model=str(payload.get("model") or ""), effort=str(payload.get("effort") or ""),
-                                              project_dir=project_dir)
-            if res.get("ok"):
-                _s.mark_hud_cache_stale()
+            res = self._fork_chat_at(cid, turn, rows, payload)
+            if res is not None:
                 self.send_json(res)
-            else:
-                self._deny(502, res.get("error") or "fork failed")
             return
         elif path == "/api/home_prefs":
             prefs = _s._load_json("home_prefs.json")
@@ -6395,7 +7308,61 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             if status != 200:
                 self._deny(status, str(body.get("error") or "not delivered"))
                 return
+            if body.get("ok") or body.get("delivered"):
+                try:
+                    from manifest import store as _manifest_store
+                    _chat_id = str(payload.get("chat_id") or payload.get("target") or body.get("chat_id") or "").strip()
+                    _chat_id = chat_send._canonical_chat_id(_chat_id)
+                    _text = str(payload.get("text") or payload.get("message") or "")
+                    if _chat_id and _text:
+                        # One optimistic copy per send.  The id is derived from
+                        # the client key so a retried POST folds into this same
+                        # event instead of producing a second bubble; the
+                        # transcript reader's copy pairs with it on arrival.
+                        _client_key = str(self.headers.get("X-Idempotency-Key") or "").strip() or uuid.uuid4().hex
+                        _manifest_store.append_event(_chat_id, {
+                            "thread": _chat_id,
+                            "id": "hud-" + _client_key,
+                            "origin": "hud",
+                            "client_id": _client_key,
+                            "awaiting_transcript": True,
+                            "type": "message",
+                            "kind": "message",
+                            "role": "user",
+                            "ts": time.time(),
+                            "block": {"type": "text", "text": _text},
+                        }, base_dir=getattr(_s, "SUBWAY_DIR", None))
+                except Exception:
+                    pass
             self.send_json(body)
+            return
+        elif path == "/api/open_file":
+            from hud_server import open_file
+            res = open_file.open_path(str(payload.get("path") or ""))
+            if not res.get("ok"):
+                self._deny(400, res.get("error") or "could not open")
+                return
+            self.send_json(res)
+            return
+        elif path == "/api/project_settings":
+            import settings_layers
+            res = settings_layers.set_project(
+                str(payload.get("project") or ""),
+                str(payload.get("key") or ""),
+                payload.get("value"),
+            )
+            if not res.get("ok"):
+                self._deny(400, res.get("error") or "invalid project setting")
+                return
+            self.send_json(res)
+            return
+        elif path == "/api/chat/stop":
+            import provider_lines
+            chat_id = str(payload.get("chat_id") or "").strip()
+            if not chat_id:
+                self._deny(400, "chat_id is required")
+                return
+            self.send_json(provider_lines.stop_hud_inflight(chat_id))
             return
         elif path == "/api/chat/new":
             import provider_lines
@@ -6407,6 +7374,27 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
             model = str(payload.get("model") or "").strip()
             effort = str(payload.get("effort") or "").strip()
             project_dir = str(payload.get("project_dir") or "").strip()
+            if provider == "apple":
+                import device_models
+                res = device_models.route_prompt(text, fallback_provider=payload.get("fallback_provider"))
+                if res.get("route") == "fallback" and res.get("provider") and res.get("provider") != "apple":
+                    provider = res["provider"]
+                elif not res.get("ok"):
+                    self._deny(502, res.get("error") or "Apple on-device model unavailable")
+                    return
+                else:
+                    self.send_json({
+                        "ok": True,
+                        "provider": "apple",
+                        "model": model or "apple-on-device",
+                        "chat_id": f"apple-{int(time.time())}",
+                        "reply": res.get("reply", ""),
+                        "chunked": res.get("chunked", False),
+                        "chunks": res.get("chunks", 1),
+                        "max_input_chars": res.get("max_input_chars"),
+                        "route": res.get("route"),
+                    })
+                    return
             # A chat either belongs to a project folder the caller names, or to no folder at all; then it
             # starts in a fresh empty folder. Never fall back to the HUD's own cwd (that is often $HOME).
             no_folder = bool(payload.get("no_folder")) or not project_dir
@@ -6467,6 +7455,15 @@ class SubwayHUDHandler(http.server.BaseHTTPRequestHandler):
                 return
             self.send_json(res)
             return
+        elif path == "/api/manifest/action":
+            try:
+                from manifest.actions import dispatch_action
+                act = str(body.get("action") or "").strip()
+                res = dispatch_action(act, body, base_dir=getattr(_s, "SUBWAY_DIR", None))
+                code = int(res.get("status") or (200 if res.get("ok") else 400))
+                self._json(res, status=code)
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)}, status=500)
         elif path == "/api/peer/mail":
             import peers as _peers
             me = _peers.by_device(getattr(self, "_device_id", "") or "") if pairing._normalise_scope(getattr(self, "_scope", "full")) == pairing.SCOPE_PEER else None
@@ -6596,6 +7593,23 @@ def _tunnel_secret_ok(presented: str, peer_ip: str) -> bool:
     except OSError:
         return False
     return bool(expected) and hmac.compare_digest(presented.strip(), expected)
+
+
+_ES_FETCH_CACHE: dict = {}
+
+
+def _eventsource_fetch_js() -> str:
+    """hud_next/eventsource_fetch.js, inlined into the page under the CSP nonce (re-read on change)."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hud_next", "eventsource_fetch.js")
+    try:
+        mtime = os.path.getmtime(path)
+        if _ES_FETCH_CACHE.get("m") != mtime:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            _ES_FETCH_CACHE.update(m=mtime, t=text.replace("</script", "<\\/script"))
+        return _ES_FETCH_CACHE.get("t", "")
+    except OSError:
+        return ""
 
 
 def _replay_gap(since: int, oldest) -> bool:

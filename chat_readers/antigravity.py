@@ -122,11 +122,80 @@ def _agy_db() -> Optional[sqlite3.Connection]:
     return None
 
 
+def _agy_cli_dir() -> str:
+    return os.path.join(os.path.dirname(_s.AGY_DIR), "antigravity-cli")
+
+
+def _thread_conversations() -> set:
+    """Conversation ids of spun threads. The CLI store holds every worker run, so only threads are listed from it."""
+    out: set = set()
+    try:
+        import spawn_thread
+        for ent in (spawn_thread.registry() or {}).values():
+            if isinstance(ent, dict):
+                conv = str(ent.get("conversation") or "").strip()
+                if conv:
+                    out.add(conv)
+                wids = []
+                seen_wids = set()
+                for wid in list(ent.get("runs") or []) + [ent.get("worker_id")]:
+                    ws = str(wid or "").strip()
+                    if ws and ws not in seen_wids:
+                        seen_wids.add(ws)
+                        wids.append(ws)
+                for wid in wids:
+                    meta = _s._load_worker(wid) or {}
+                    wconv = str(meta.get("conversation") or "").strip()
+                    if wconv:
+                        out.add(wconv)
+            else:
+                meta = _s._load_worker(str(ent or "")) or {}
+                if meta.get("conversation"):
+                    out.add(str(meta["conversation"]))
+    except Exception:
+        pass
+    return out
+
+
+def _agy_cli_thread_rows(seen: set) -> List[Dict[str, Any]]:
+    keep = _thread_conversations() - seen
+    p = os.path.join(_agy_cli_dir(), "conversation_summaries.db")
+    rows: List[Dict[str, Any]] = []
+    if not keep or not os.path.exists(p):
+        return rows
+    try:
+        con = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5)
+    except Exception:
+        return rows
+    try:
+        for cid, title, preview, steps, lmt, ws in con.execute(
+                "select conversation_id, title, preview, step_count, last_modified_time, workspace_uris from conversation_summaries"):
+            if cid in keep:
+                rows.append({"source": "antigravity", "id": cid,
+                             "title": title or (_s.one_line(preview, 80) if preview else "(thread)"),
+                             "project": _s._workspace_name(ws), "_project_path": _s._workspace_paths(ws),
+                             "updated": lmt, "steps": steps, "subagent": False, "parent": ""})
+    except Exception:
+        pass
+    finally:
+        con.close()
+    return rows
+
+
 def _agy_transcript_path(cid: str) -> str:
     full = os.path.join(_s.AGY_DIR, "brain", cid, ".system_generated", "logs", "transcript_full.jsonl")
     if os.path.exists(full):
         return full
-    return os.path.join(_s.AGY_DIR, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    fallback = os.path.join(_s.AGY_DIR, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    if os.path.exists(fallback):
+        return fallback
+    cli_full = os.path.join(_agy_cli_dir(), "brain", cid, ".system_generated", "logs", "transcript_full.jsonl")
+    if os.path.exists(cli_full):
+        return cli_full
+    cli_fallback = os.path.join(_agy_cli_dir(), "brain", cid, ".system_generated", "logs", "transcript.jsonl")
+    if os.path.exists(cli_fallback):
+        return cli_fallback
+    return fallback
 
 
 def _workspace_name(uris: str) -> str:
@@ -160,7 +229,7 @@ def agy_list(include_subagents: bool = False) -> List[Dict[str, Any]]:
     con = _s._agy_db()
     out: List[Dict[str, Any]] = []
     if con is None:
-        return out
+        return out + _agy_cli_thread_rows(set())
     try:
         fts_titles: Dict[str, str] = {}
         try:
@@ -206,6 +275,7 @@ def agy_list(include_subagents: bool = False) -> List[Dict[str, Any]]:
             })
     finally:
         con.close()
+    out.extend(_agy_cli_thread_rows({c["id"] for c in out}))
     return out
 
 

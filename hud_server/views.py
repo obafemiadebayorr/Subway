@@ -142,12 +142,54 @@ def _other_sessions_uncached(provider: str, now: float) -> Optional[Dict[str, An
     tokens_5h = 0
 
     if provider == "claude":
-        for path in _s.claude_files(True):
+        projects_dir = os.path.join(_s.CLAUDE_DIR, "projects")
+
+        def _iter_recent_claude_files() -> Iterator[str]:
             try:
-                if os.path.getmtime(path) < cutoff_5h:
-                    continue
+                proj_it = os.scandir(projects_dir)
             except OSError:
-                continue
+                return
+            with proj_it:
+                for proj_entry in proj_it:
+                    if proj_entry.name.startswith("."):
+                        continue
+                    try:
+                        if not proj_entry.is_dir():
+                            continue
+                        entry_it = os.scandir(proj_entry.path)
+                    except OSError:
+                        continue
+                    with entry_it:
+                        for entry in entry_it:
+                            name = entry.name
+                            if name.startswith("."):
+                                continue
+                            if name.endswith(".jsonl"):
+                                try:
+                                    if entry.is_file():
+                                        if entry.stat().st_mtime >= cutoff_5h:
+                                            yield entry.path
+                                        continue
+                                except OSError:
+                                    continue
+                            try:
+                                if not entry.is_dir():
+                                    continue
+                                sa_it = os.scandir(os.path.join(entry.path, "subagents"))
+                            except OSError:
+                                continue
+                            with sa_it:
+                                for sa_entry in sa_it:
+                                    sa_name = sa_entry.name
+                                    if sa_name.startswith(".") or not sa_name.endswith(".jsonl"):
+                                        continue
+                                    try:
+                                        if sa_entry.is_file() and sa_entry.stat().st_mtime >= cutoff_5h:
+                                            yield sa_entry.path
+                                    except OSError:
+                                        pass
+
+        for path in _iter_recent_claude_files():
             base = os.path.splitext(os.path.basename(path))[0]
             if base in worker_ids:
                 continue
@@ -166,28 +208,36 @@ def _other_sessions_uncached(provider: str, now: float) -> Optional[Dict[str, An
 
         seen_paths = set()
         for root in roots:
-            pattern = os.path.join(root, "brain", "*", ".system_generated", "logs", "transcript.jsonl")
-            for path in glob.glob(pattern):
-                if path in seen_paths:
-                    continue
-                seen_paths.add(path)
-                try:
-                    if os.path.getmtime(path) < cutoff_5h:
+            brain_dir = os.path.join(root, "brain")
+            try:
+                brain_it = os.scandir(brain_dir)
+            except OSError:
+                continue
+            with brain_it:
+                for b_entry in brain_it:
+                    if b_entry.name.startswith("."):
                         continue
-                except OSError:
-                    continue
-                parts = path.split(os.sep)
-                try:
-                    brain_idx = parts.index("brain")
-                    cid = parts[brain_idx + 1]
-                except (ValueError, IndexError):
-                    cid = ""
-                if cid in worker_ids:
-                    continue
-                usage_events = _s._parse_agy_usage(path)
-                recent_tokens = sum(inp + out for ts, inp, out, _ in usage_events if ts >= cutoff_5h)
-                sessions += 1
-                tokens_5h += recent_tokens
+                    try:
+                        if not b_entry.is_dir():
+                            continue
+                    except OSError:
+                        continue
+                    path = os.path.join(b_entry.path, ".system_generated", "logs", "transcript.jsonl")
+                    if path in seen_paths:
+                        continue
+                    seen_paths.add(path)
+                    try:
+                        if os.stat(path).st_mtime < cutoff_5h:
+                            continue
+                    except OSError:
+                        continue
+                    cid = b_entry.name
+                    if cid in worker_ids:
+                        continue
+                    usage_events = _s._parse_agy_usage(path)
+                    recent_tokens = sum(inp + out for ts, inp, out, _ in usage_events if ts >= cutoff_5h)
+                    sessions += 1
+                    tokens_5h += recent_tokens
         return {"sessions": sessions, "tokens_5h": tokens_5h}
 
     elif provider == "opencode":
@@ -566,10 +616,13 @@ def discover_connected_providers(refresh: bool = True) -> List[Dict[str, Any]]:
                 view["source"] = f"set_quota at {_s.fmt_ts(override.get('set_at'))}"
                 view["manual"] = True
         else:
+            note = "Doesn't expose usage locally, and Subway can't dispatch workers to it yet."
+            if key == "cursor" and getattr(_s, "find_cursor_binary", lambda: None)():
+                note = "Runs through cursor-agent."
             view = {
                 "plan": "", "state": "detected", "source": "", "fetched_at": None, "latency_ms": None,
                 "pools": [], "tokens": None, "error": None,
-                "note": "Doesn't expose usage locally, and Subway can't dispatch workers to it yet."}
+                "note": note}
             override = manual.get(key)
             if override and not view.get("pools"):
                 view["pools"] = [{"key": "manual", "name": "Set by hand", "windows": [

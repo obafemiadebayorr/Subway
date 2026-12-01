@@ -161,6 +161,9 @@ async function hudTab(slot, kind) {
 }
 
 /* ---------- Workers & Permissions ---------- */
+// Code Mode calls are written into the worker log as {"type": "subway_code_mode", "text": ...}: show the text.
+const codeModeLines = (s) => String(s).replace(/^\{"type": ?"subway_code_mode", ?"text": ?"((?:[^"\\]|\\.)*)"\}$/gm,
+  (_m, t) => { try { return "⌘ " + JSON.parse('"' + t + '"'); } catch (_e) { return "⌘ " + t; } });
 const WK = { live: [], hist: [], allHist: [], lastTotal: -1, limit: 100, perms: [], total: 0, filter: "live", q: "", open: new Set(), logs: {}, logStreams: {}, busy: {}, permBusy: {}, undo: {}, err: "", timer: 0, loaded: false, chats: new Map(), chatsAt: 0 };
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const ms = (v) => (typeof v === "number" ? (v > 1e12 ? v : v * 1000) : Date.parse(v || "") || 0);
@@ -250,7 +253,7 @@ function closeLogStream(id) {
 }
 function closeAllLogStreams() { for (const id of Object.keys(WK.logStreams)) closeLogStream(id); }
 function openLogStream(id, slot) {
-  if (typeof EventSource === "undefined") { loadLog(id).then(() => { const host = WK.slot || slot; if (host?.isConnected && WK.open.has(id)) paintWorkers(host); }); return; }
+  if (typeof EventSource === "undefined") { loadLog(id).then(() => { const host = WK.slot?.isConnected ? WK.slot : slot; if (host?.isConnected && WK.open.has(id)) paintWorkers(host); }); return; }
   if (WK.logStreams[id] || !WK.open.has(id)) return;
   const w = rows().find((x) => x && x.id === id);
   const status = String(w?.status || "");
@@ -260,7 +263,7 @@ function openLogStream(id, slot) {
   es.addEventListener("log", (ev) => {
     let d = {}; try { d = JSON.parse(ev.data || "{}"); } catch (_) {}
     WK.logs[id] = d.log || "";
-    const host = WK.slot || slot;
+    const host = WK.slot?.isConnected ? WK.slot : slot;
     const pre = host?.isConnected ? host.querySelector(`pre[data-log="${CSS.escape(id)}"]`) : null;
     if (pre) {
       // Update the rendered log in place: a full paintWorkers() rebuild per chunk would be far too heavy.
@@ -487,11 +490,20 @@ function ticket(w) {
   const prog = k === "wait" ? 0 : k === "done" ? 1 : w.cap && w.tokens ? Math.min(0.96, w.tokens / w.cap)
     : k === "run" && start ? Math.min(0.94, 1 - Math.exp(-(Date.now() - start) / 600000)) : 0.5;
   const tags = [w.archived && "Archived", w.isolate && "Isolated", w.mode === "god" && "Prompts off", ["A", "B", "C"].includes(String(w.billing_mode || "")) && "Mode " + w.billing_mode,
-    w.swarm_id && "Swarm", w.exit_code != null && w.exit_code !== 0 && "Exit " + w.exit_code, w.tool_calls && w.tool_calls + " tool calls"].filter(Boolean);
+    w.swarm_id && "Swarm", w.exit_code != null && w.exit_code !== 0 && "Exit " + w.exit_code, w.tool_calls && w.tool_calls + " tool calls",
+    w.pattern && "Pattern: " + String(w.pattern).replace(/_/g, " "), w.awaiting_review && "Waiting for review",
+    w.verdict === "approve" && "Review: approved", w.verdict === "reject" && "Review: rejected", w.falsifier && "Falsifier warning",
+    (w.topology || w.shape) ? "Shape: " + (w.topology || w.shape) : w.dag && "Scheduled", w.code_mode_calls && "Code Mode ×" + w.code_mode_calls,
+    w.failure_class && "Failure: " + String(w.failure_class).replace(/_/g, " ").toLowerCase(),
+    w.heal_parent && "Retry " + w.heal_attempt + "/2 of " + w.heal_parent,
+    w.steps_total && ("Steps " + (w.steps_done || 0) + "/" + w.steps_total)].filter(Boolean);
   const b = (act, label, cls = "") => `<button type="button" class="wq-btn ${cls}" data-wk="${act}" data-id="${esc(w.id)}"${busy ? " disabled" : ""}>${esc(label)}</button>`;
+  const stepsOpen = !!(WK.stepsOpen && WK.stepsOpen.has(w.id));
   const acts = (k === "run" ? b("stop", "Stop", "danger") : k === "wait" ? b("approve", "Approve", "primary") + b("reject", "Reject", "danger") : (WK.undo[w.id] ? undoPendingHtml(w.id, WK.undo[w.id], w.id) : w.archived ? b("unarchive", "Unarchive") : b("archive", "Archive")))
     + ((w.branch_name || w.merged || w.isolate) ? b("diff", "View diff") : "")
-    + `<button type="button" class="wq-btn" data-wk="toggle" data-id="${esc(w.id)}" aria-expanded="${open}">${open ? "Hide log" : "Show log"}</button>`;
+    + `<button type="button" class="wq-btn" data-wk="toggle" data-id="${esc(w.id)}" aria-expanded="${open}">${open ? "Hide log" : "Show log"}</button>`
+    + (w.steps_total ? `<button type="button" class="wq-btn" data-wk="steps" data-id="${esc(w.id)}" aria-expanded="${stepsOpen}">Steps</button>` : "")
+    + (w.heal_suggestion ? b("remediate", "Apply fix") : "");
   const f = (label, value, title = "") => `<div class="wq-f"><span>${label}</span><b${title ? ` title="${esc(title)}"` : ""}>${esc(value)}</b></div>`;
   return `<article class="wq-t ${k}" aria-label="${esc((w.role || "Worker") + ", " + status)}">
     <div class="wq-band">${TRAIN}<b>Worker ticket</b><span class="st"><i aria-hidden="true"></i>${esc(status)}</span></div>
@@ -506,17 +518,22 @@ function ticket(w) {
       <div class="wq-stub">
         <div class="wq-seat"><div class="wq-f"><span>Seat</span><span class="wq-id">${esc(w.id)}</span></div>${barcode(w.id)}</div>
         <div class="wq-tags"><span class="wq-tag wq-device">${esc(deviceLabel)}</span>${tags.map((t) => `<span class="wq-tag">${esc(t)}</span>`).join("")}</div>
+        ${w.heal_suggestion ? `<p class="wq-note">${esc(w.heal_suggestion)}</p>` : ""}
         <div class="wq-acts">${acts}${b("copy", "Copy id")}</div>
       </div>
     </div>
     ${open ? `<div class="wq-foot">
       ${w.reason ? `<p class="wq-report"><b>Reason:</b> ${esc(w.reason)}</p>` : ""}
+      ${w.verdict ? `<p class="wq-report"><b>Review (${esc(w.verdict_model || "reviewer")}):</b> ${esc((w.verdict === "approve" ? "APPROVE" : "REJECT") + (w.verdict_reason ? ": " + w.verdict_reason : ""))}</p>` : ""}
+      ${w.falsifier ? `<p class="wq-report"><b>Falsifier:</b> ${esc(w.falsifier)}</p>` : ""}
       ${w.report ? `<p class="wq-report">${esc(w.report)}</p>` : ""}
-      <pre class="wq-log" data-log="${esc(w.id)}" aria-label="Log tail">${esc(WK.logs[w.id] ?? "Loading log…")}</pre></div>` : ""}
+      <pre class="wq-log" data-log="${esc(w.id)}" aria-label="Log tail">${esc(codeModeLines(WK.logs[w.id] ?? "Loading log…"))}</pre></div>` : ""}
+    ${stepsOpen ? `<div class="wq-foot wq-steps" data-steps="${esc(w.id)}"><ol>${((WK.steps && WK.steps[w.id]) || []).map((s) => `<li>${esc(s.n)}. ${esc(s.kind)} ${esc(s.target)} — ${esc(s.status)} (${esc(s.tries)})${s.output ? `<details><summary>Output</summary><pre>${esc(s.output)}</pre></details>` : ""}</li>`).join("")}</ol></div>` : ""}
   </article>`;
 }
 
 function paintWorkers(slot) {
+  if (slot && slot.classList && slot.classList.contains("wq-chat")) { paintChatTickets(); return; }
   const all = rows().map((w) => [w, kind(w)]);
   const today = new Date().toDateString();
   const isToday = (w) => new Date(ms(w.completed_at)).toDateString() === today;
@@ -583,13 +600,25 @@ async function act(slot, a, id) {
     else { WK.open.add(id); loadLog(id).then(() => paintWorkers(slot)); openLogStream(id, slot); }
     paintWorkers(slot); return;
   }
+  if (a === "steps") {
+    WK.stepsOpen = WK.stepsOpen || new Set();
+    WK.steps = WK.steps || {};
+    if (WK.stepsOpen.has(id)) { WK.stepsOpen.delete(id); paintWorkers(slot); return; }
+    WK.stepsOpen.add(id);
+    paintWorkers(slot);
+    fetch("/api/worker_steps?id=" + encodeURIComponent(w.id), { credentials: "same-origin" })
+      .then((r) => r.ok ? r.json() : { steps: [] })
+      .then((d) => { WK.steps[id] = Array.isArray(d?.steps) ? d.steps : []; paintWorkers(slot); })
+      .catch(() => {});
+    return;
+  }
   if (a === "diff") { location.hash = "#landing/" + encodeURIComponent(id); return; }
   if (a === "copy") { try { await navigator.clipboard.writeText(id); say("Worker id copied", "success"); } catch (_) {} return; }
   if (a === "archive" || a === "unarchive") {
     startUndo(slot, id, { doneLabel: a === "archive" ? "Archived" : "Restored", onCommit: () => commitWorkerAction(slot, a, id) });
     return;
   }
-  const call = { stop: ["/api/stop_worker", `Stop ${w.role || id}?`, "Stopped"], approve: ["/api/approve_worker", "", "Approved"], reject: ["/api/reject_worker", `Reject ${w.role || id}?`, "Rejected"] }[a];
+  const call = { stop: ["/api/stop_worker", `Stop ${w.role || id}?`, "Stopped"], approve: ["/api/approve_worker", "", "Approved"], reject: ["/api/reject_worker", `Reject ${w.role || id}?`, "Rejected"], remediate: ["/api/worker_remediate", "", "Fix queued"] }[a];
   if (!call || (call[1] && !confirm(call[1]))) return;
   // Optimistic: the ticket and toast change on click; the server result reconciles (or reverts) after.
   const prev = { status: w.status, archived: w.archived };
@@ -757,6 +786,52 @@ function mount() {
   else if (sub === "permissions") permissionsTab(slot);
   else hudTab(slot, sub);
 }
+
+/* ---- the same ticket inside a chat ----
+   A chat shows the Workers page's own ticket for a worker it started: same markup (ticket()),
+   same CSS and the same actions, so the two never drift apart. */
+function ensureCss() {
+  if (!document.getElementById("wq-css")) document.head.append(Object.assign(document.createElement("style"), { id: "wq-css", textContent: CSS }));
+}
+function findWorker(id) { return [...WK.live, ...WK.hist, ...WK.allHist].find((x) => x && x.id === id) || null; }
+function paintChatTickets() {
+  document.querySelectorAll(".wq-chat[data-worker-id]").forEach((host) => {
+    const w = findWorker(host.dataset.workerId);
+    if (w) host.innerHTML = ticket(w);
+  });
+}
+let chatLoading = null;
+function refreshChatTickets() {
+  if (chatLoading) return chatLoading;
+  chatLoading = loadWorkers(true).then(() => { paintChatTickets(); }).finally(() => { chatLoading = null; });
+  return chatLoading;
+}
+function onChatClick(e) {
+  const host = e.currentTarget;
+  const b = e.target.closest("[data-wk]");
+  if (!b || b.disabled) return;
+  e.stopPropagation();
+  if (b.dataset.wk === "undo") { cancelUndo(b.dataset.key || b.dataset.id); return; }
+  act(host, b.dataset.wk, b.dataset.id);
+}
+/* host: an element the chat made; seed: what the chat already knows ({id, role, provider, model, status, track}). */
+function mountChatTicket(host, seed) {
+  ensureCss();
+  host.classList.add("wq-chat");
+  if (seed && seed.id) host.dataset.workerId = seed.id;
+  const known = seed && seed.id ? findWorker(seed.id) : null;
+  host.innerHTML = ticket(known || Object.assign({ status: "launching" }, seed || {}));
+  if (!host.dataset.wqWired) { host.dataset.wqWired = "1"; host.addEventListener("click", onChatClick); }
+  if (seed && seed.id && !known) refreshChatTickets();
+}
+window.SubwayWorkerTicket = { mount: mountChatTicket, refresh: refreshChatTickets };
+// Chat cards drawn before this module loaded: replace them with the real ticket.
+document.querySelectorAll(".cv-ticket[data-wq-seed]").forEach((old) => {
+  let seed = {}; try { seed = JSON.parse(old.dataset.wqSeed || "{}"); } catch (_) {}
+  const host = document.createElement("div"); host.className = "cv-wq";
+  old.replaceWith(host); mountChatTicket(host, seed);
+});
+window.addEventListener("subway:push", () => { if (document.querySelector(".wq-chat[data-worker-id]")) refreshChatTickets(); });
 
 document.addEventListener("page:render", mount);
 mount();

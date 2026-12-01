@@ -2373,6 +2373,9 @@ dialog .rows.worker-grid { grid-template-columns: minmax(0, 1fr); }
 .models-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 12px; color: var(--muted); font-size: 12px; }
 .models-legend-item { display: inline-flex; align-items: center; gap: 6px; }
 .models-foot { margin-top: 12px; }
+.models-bm-stale { color: var(--text-warn, #b8860b); font-weight: 600; }
+.models-bm-refresh { min-height: 26px; padding: 0 10px; font-size: 12px; margin-left: 10px; }
+.models-bm-refresh[aria-busy="true"] { opacity: .6; pointer-events: none; }
 .model-editor { display: flex; flex-direction: column; gap: 12px; padding: 14px; border: 1px solid var(--line-soft); border-radius: var(--radius-md); background: var(--raised); }
 .model-editor-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .model-editor-stat { color: var(--muted); font-size: 12px; }

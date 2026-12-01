@@ -31,9 +31,32 @@ from .workers_cli import (_WATCH_REPORTED, _format_ended_worker, t_watch_workers
 from .terminals_cli import (_terminals_dir, terminal_sharing_enabled, set_terminal_sharing, _tidy_terminals, t_list_terminals, t_read_terminal, t_search_terminal, _capture_hook_output, t_run_terminal)
 
 
+def _emit_report_manifest(entity_id, kind, worker_ids, summary, files_changed=None, tests_passed=None, thread_id="main"):
+    """Best-effort append of a report entry to the manifest. Never raises."""
+    try:
+        from manifest.envelope import make_envelope
+        from manifest.store import append_event
+        block = {
+            "type": "report",
+            "entity_id": str(entity_id),
+            "kind": str(kind),
+            "worker_ids": list(worker_ids or []),
+            "summary": str(summary or "")[:500],
+            "files_changed": list(files_changed or []),
+            "tests_passed": tests_passed,
+        }
+        tid = str(thread_id or "main")
+        ev = make_envelope(thread=tid, provider="subway", origin="subway", role="subway", block=block)
+        append_event(tid, ev)
+    except Exception:
+        pass
+
+
 def t_collect_reports(track: str = "main", wait: bool = False) -> str:
     """Collect final reports, files modified, and decisions from workers on a track."""
-    return _s.poll_guard_check("collect_reports", track, _t_collect_reports_impl(track, wait))
+    result = _s.poll_guard_check("collect_reports", track, _t_collect_reports_impl(track, wait))
+    _emit_report_manifest(track, "collect_reports", [], result, thread_id=track)
+    return result
 
 
 def _t_collect_reports_impl(track: str = "main", wait: bool = False) -> str:
@@ -68,7 +91,8 @@ def _t_collect_reports_impl(track: str = "main", wait: bool = False) -> str:
 
 def t_spin_swarm(role: str, prompt: str, provider: str = "auto", track: str = "main", project_dir: str = "",
                  mode: str = "standard", subtasks: Optional[List[str]] = None, max_tokens_each: int = 0,
-                 permission_mode: str = "", priority: str = "normal") -> str:
+                 permission_mode: str = "", priority: str = "normal",
+                 code: Optional[List[str]] = None) -> str:
     """Queue one worker per subtask. In god mode the caller splits the work, so nobody has to pick a number."""
     if not role or not prompt:
         return "Error: role and prompt are required."
@@ -116,11 +140,11 @@ def t_spin_swarm(role: str, prompt: str, provider: str = "auto", track: str = "m
             res = _s.t_spin_worker(role=f"{role} {i}", prompt=text, provider=assigned_prov, model=assigned_model,
                                 track=track, project_dir=project_dir, mode=mode,
                                 permission_mode=permission_mode, max_tokens=max_tokens_each, swarm_id=swarm_id,
-                                isolate=True, route_reason=why, priority=priority)
+                                isolate=True, route_reason=why, priority=priority, code=code or None)
         else:
             res = _s.t_spin_worker(role=f"{role} {i}", prompt=text, provider=provider, track=track, project_dir=project_dir, mode=mode,
                                 permission_mode=permission_mode, max_tokens=max_tokens_each, swarm_id=swarm_id, isolate=True,
-                                priority=priority)
+                                priority=priority, code=code or None)
         out.append(res.splitlines()[0])
     out.append("Each worker needs approval. Workers over the capacity limit stay queued until a slot opens.")
     return "\n".join(out)
@@ -278,8 +302,11 @@ def t_set_quota(category: str, weekly_left_pct: Optional[float] = None,
 
 
 def send(obj: Dict[str, Any]) -> None:
+    line = json.dumps(obj)
+    if len(line) > 60000:  # Some clients drop the MCP link on long frames (agy: "exceeded the configured maximum line length").
+        sys.stderr.write(f"[subway] large MCP frame: {len(line)} bytes, method={obj.get('method')} id={obj.get('id')}\n")
     with _s._send_lock:
-        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.write(line + "\n")
         sys.stdout.flush()
 
 
@@ -291,6 +318,11 @@ mcp_tasks.set_sender(send)
 def _note_client(params: Dict[str, Any]) -> None:
     """Remember what this chat's client can do, so permission requests use the best route it supports."""
     _s._client.update({"info": params.get("clientInfo") or {}, "capabilities": params.get("capabilities") or {}})
+    with contextlib.suppress(Exception):
+        import railyard
+        client_name = str(_s._client["info"].get("name") or "").strip()
+        if client_name:
+            railyard.learn_client(client_name)
     with contextlib.suppress(OSError, ValueError), _s._state_lock("clients"):
         data = _s._load_json("clients.json")
         name = str(_s._client["info"].get("name") or "unknown")
@@ -340,7 +372,7 @@ def handle(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         pv = (req.get("params") or {}).get("protocolVersion") or "2025-06-18"
         return {"jsonrpc": "2.0", "id": rid, "result": {
             "protocolVersion": pv,
-            "capabilities": {"tools": {"listChanged": True}, "tasks": {},
+            "capabilities": {"tools": {"listChanged": True}, "prompts": {"listChanged": False}, "tasks": {},
                              "experimental": {"claude/channel": {}}},
             "serverInfo": {"name": "subway", "version": _s.VERSION},
             "instructions": "Subway: Multi-window transit for coding agents. "
@@ -354,8 +386,22 @@ def handle(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         with contextlib.suppress(Exception):
             _s.check_and_reload()
     if method == "tools/list":
+        _hidden = getattr(_s, 'HIDDEN_TOOLS', ())
+        _cname = str(((getattr(_s, "_client", None) or {}).get("info") or {}).get("name") or "")
+        _cm = "safe"
+        with contextlib.suppress(Exception):
+            from hud_server import settings_api as _sa
+            _cm = _sa.value("code_mode")
+        _rmethod = "subway_layer"
+        with contextlib.suppress(Exception):
+            import railyard
+            _rmethod = railyard.best_method_for(_cname, "tool_retrieval").get("method") or "subway_layer" if _cname else "subway_layer"
+        if _cm == "off" or os.environ.get("SUBWAY_FULL_TOOLS") == "1" or _rmethod in ("tool_search", "codemode", "use_feature"):
+            return {"jsonrpc": "2.0", "id": rid, "result": {
+                "tools": [dict(name=n, **spec) for n, (_f, spec) in _s.TOOLS.items() if n not in _hidden]}}
+        _core = getattr(_s, "CORE_TOOLS", ())
         return {"jsonrpc": "2.0", "id": rid, "result": {
-            "tools": [dict(name=n, **spec) for n, (_f, spec) in _s.TOOLS.items()]}}
+            "tools": [dict(name=n, **spec) for n, (_f, spec) in _s.TOOLS.items() if n in _core and n not in _hidden]}}
     if method in ("tasks/get", "tasks/result", "tasks/list", "tasks/cancel"):
         # Tasks extension: a worker is a task the spawning chat can render and poll.
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
@@ -452,9 +498,41 @@ def handle(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             _s.log(traceback.format_exc())
             return {"jsonrpc": "2.0", "id": rid, "result": {
                 "content": [{"type": "text", "text": f"Error: {e}"}], "isError": True}}
-    if method in ("resources/list", "prompts/list"):
-        key = "resources" if method.startswith("resources") else "prompts"
-        return {"jsonrpc": "2.0", "id": rid, "result": {key: []}}
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"resources": []}}
+    if method == "prompts/list":
+        try:
+            import skills
+            import railyard
+            try:
+                client_line = railyard.normalize_provider(str(_s._client.get("info", {}).get("name") or ""))
+            except Exception:
+                client_line = ""
+            prompts = [
+                {k: v for k, v in p.items() if not k.startswith("_")}
+                for p in skills.mcp_prompts(client_line)
+            ]
+        except Exception:
+            prompts = []
+        return {"jsonrpc": "2.0", "id": rid, "result": {"prompts": prompts}}
+    if method == "prompts/get":
+        try:
+            import skills
+            import railyard
+            try:
+                client_line = railyard.normalize_provider(str(_s._client.get("info", {}).get("name") or ""))
+            except Exception:
+                client_line = ""
+            pname = str(params.get("name") or "")
+            pargs = params.get("arguments") or {}
+            args_str = str(pargs.get("args") or "") if isinstance(pargs, dict) else ""
+            res = skills.mcp_prompt_get(pname, args_str, client_line)
+            if res is None:
+                return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown prompt"}}
+            return {"jsonrpc": "2.0", "id": rid, "result": res}
+        except Exception as e:
+            _s.log(traceback.format_exc())
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(e)}}
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"method not found: {method}"}}
 
 
@@ -502,6 +580,13 @@ def hook_precompact(event: Dict[str, Any]) -> None:
 
     if sid:
         try:
+            from usage import compaction as _compaction
+            _compaction.record_precompact_split(sid, track=track)
+        except Exception as e:
+            _s.log("hook precompact split record error:", e)
+
+    if sid:
+        try:
             import guard as _guard
             _, _, _, read_budget = _guard._principal_settings()
             if _guard.resolve_read_reset(read_budget, "claude") == "compaction":
@@ -523,23 +608,27 @@ def run_hook_precompact() -> int:
 
 
 def run_hook_session() -> int:
-    """Claude Code SessionStart hook: after a reload, tell the chat to re-arm its worker monitor. Fails open."""
+    """Claude Code SessionStart hook: inject a compact state card after reload/compaction. Fails open."""
     try:
         raw = sys.stdin.read()
         event = json.loads(raw) if raw.strip() else {}
         sid = str(event.get("session_id") or "")
         if not sid:
             return 0
-        active = ("running", "launching", "stopping", "pending_approval", "awaiting_approval")
-        n = sum(1 for w in _s._all_workers() if w.get("launched_by") == sid and w.get("status") in active)
-        if n:
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": (
-                f"Subway: {n} worker(s) launched by this chat are still active. Start a background Monitor running "
-                "`subway watch --stream` now so their completion, failure and permission events reach you.")}}))
+        import state_card
+        card = state_card.build(sid)
+        if card:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": card}}))
     except Exception as e:
         with contextlib.suppress(Exception):
             _s.log("hook session error:", e)
     return 0
+
+
+def _hud_url_for_folder(port: Optional[int] = None) -> str:
+    """HUD URL scoped to the directory this CLI was launched from."""
+    from urllib.parse import quote
+    return f"{_s._hud_url(port or _s.HUD_PORT)}/?folder={quote(os.getcwd())}"
 
 
 def run_cli(argv: List[str]) -> int:
@@ -559,6 +648,17 @@ def run_cli(argv: List[str]) -> int:
         from install import remove_all
         remove_all()
         return 0
+    if arg in ("--hud-url", "hud-url"):
+        port = _s.HUD_PORT
+        for a in rest:
+            if a.isdigit():
+                port = int(a)
+        print(_hud_url_for_folder(port))
+        return 0
+    if arg in ("update-extension", "--update-extension"):
+        from install import ensure_editor_extension
+        ensure_editor_extension(interactive=False, auto_yes=True)
+        return 0
     if arg in ("--hud", "hud"):
         port = _s.HUD_PORT
         no_open = False
@@ -577,7 +677,7 @@ def run_cli(argv: List[str]) -> int:
             else:
                 print(f"[SUBWAY] Could not bind {_s.HUD_HOST}:{port}.", file=sys.stderr)
             return 1
-        print(f"[SUBWAY] Live HUD running at {_s._hud_url(port)}")
+        print(f"[SUBWAY] Live HUD running at {_hud_url_for_folder(port)}")
         if not no_open:
             _s._open_hud(port)
         else:
@@ -974,6 +1074,23 @@ WantedBy=default.target
         print("Usage: subway archive [compress <off|3|7|30|60|90>] "
               "[delete <off|3|7|30|60|90>] | archive maintain")
         return 2
+    if arg == "copilot":
+        import copilot_lsp as _cl
+        sub = rest[0] if rest else "status"
+        if sub == "signin":
+            r = _cl.sign_in()
+            print("Copilot signed in." if r.get("ok") else f"Copilot sign-in failed: {r.get('reason') or r.get('kind') or 'no status'}")
+            return 0 if r.get("ok") else 1
+        if sub == "signout":
+            _cl.sign_out()
+            print("Copilot signed out.")
+            return 0
+        if sub == "status":
+            r = _cl.status()
+            print("Copilot: signed in" if r.get("ok") else f"Copilot: not signed in ({r.get('message') or r.get('kind') or r.get('reason') or 'unknown'})")
+            return 0 if r.get("ok") else 1
+        print("Usage: subway copilot signin | status | signout")
+        return 2
     if arg in ("compaction", "--compaction"):
         if not rest:
             print(f"Compaction mode: {_s.get_compaction()}")
@@ -982,6 +1099,28 @@ WantedBy=default.target
                  1000000 if rest[1].lower().endswith("m") else 1)) if len(rest) > 1 else None
         print(_s.set_compaction(rest[0], at))
         return 0
+    if arg == "cut-notice":
+        if not rest:
+            return 0
+        try:
+            from transplant import engine as _eng
+            notice = _eng.take_cut_notice(rest[0])
+        except Exception:
+            notice = ""
+        if notice:
+            print(notice)
+        return 0
+    if arg == "compact-split":
+        if not rest:
+            print("Usage: subway compact-split <chat> [status|plan|--spin ID...|--park ID...]"); return 2
+        from cli_tools.chats import t_split_compaction
+        sub = rest[1] if len(rest) > 1 else "status"
+        if sub in ("--spin", "--park"):
+            ids = rest[2:]
+            if not ids:
+                print("Usage: subway compact-split <chat> [status|plan|--spin ID...|--park ID...]"); return 2
+            print(t_split_compaction(rest[0], sub[2:], ids=ids)); return 0
+        print(t_split_compaction(rest[0], sub)); return 0
     if arg in ("budget", "--budget"):
         if not rest:
             states = _s.budget_state()

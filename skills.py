@@ -41,12 +41,25 @@ def _parse_frontmatter(text: str) -> Tuple[Dict[str, str], str]:
         if end != -1:
             block = text[3:end].strip("\n")
             body = text[end + 4 :]
-            for line in block.splitlines():
-                if ":" not in line:
+            lines = block.splitlines()
+            i = 0
+            while i < len(lines):
+                line = lines[i]
+                i += 1
+                if ":" not in line or line[:1] in (" ", "\t"):
                     continue
                 k, v = line.split(":", 1)
                 k = k.strip().lower()
-                v = v.strip().strip('"').strip("'")
+                v = v.strip()
+                if v in ("", ">", ">-", ">+", "|", "|-", "|+"):
+                    # YAML block or multi-line value: take the indented lines that follow.
+                    parts: List[str] = []
+                    while i < len(lines) and (lines[i][:1] in (" ", "\t") or not lines[i].strip()):
+                        parts.append(lines[i].strip())
+                        i += 1
+                    joiner = "\n" if v.startswith("|") else " "
+                    v = joiner.join(p for p in parts if p).strip()
+                v = v.strip('"').strip("'")
                 if k in ("name", "description", "version"):
                     fm[k] = v
     return fm, body
@@ -296,8 +309,13 @@ def _provider_roots() -> List[Tuple[str, int]]:
     """(root, dir budget): every dot-dir in HOME, every dir in ~/.config and ~/Library/Application Support, plus config roots."""
     home = _home()
     out: List[Tuple[str, int]] = []
-    for parent, budget, dots_only in ((home, 5000, True), (os.path.join(home, ".config"), 3000, False),
-                                      (os.path.join(home, "Library", "Application Support"), 1500, False)):
+    env = os.environ.get
+    parents = [(home, 5000, True), (env("XDG_CONFIG_HOME") or os.path.join(home, ".config"), 3000, False),  # Linux/mac
+               (env("XDG_DATA_HOME") or os.path.join(home, ".local", "share"), 1500, False),  # Linux
+               (os.path.join(home, "Library", "Application Support"), 1500, False),  # macOS
+               (env("APPDATA") or os.path.join(home, "AppData", "Roaming"), 1500, False),  # Windows
+               (env("LOCALAPPDATA") or os.path.join(home, "AppData", "Local"), 1500, False)]  # Windows
+    for parent, budget, dots_only in parents:
         try:
             names = sorted(os.listdir(parent))
         except OSError:
@@ -509,6 +527,93 @@ def t_list_skills(query: str = "", line: str = "") -> str:
     return f"{len(out)} skills:\n" + "\n".join(out[:60]) + more
 
 
+def record_use(name: str, how: str, line: str = "", chat: str = "") -> None:
+    """Append one usage record to skills_usage.jsonl; never raise."""
+    try:
+        import server
+        rec = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "name": str(name or ""),
+            "how": str(how or ""),
+            "line": str(line or ""),
+            "chat": str(chat or ""),
+        }
+        path = os.path.join(server.SUBWAY_DIR, "skills_usage.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        line_out = json.dumps(rec, ensure_ascii=False) + "\n"
+        with server._state_lock("skills_usage"):
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line_out)
+            try:
+                over = os.path.getsize(path) > 1_000_000
+            except OSError:
+                over = False
+            if over:
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        lines = f.readlines()
+                except Exception:
+                    lines = []
+                kept = lines[-2000:] if len(lines) > 2000 else lines
+                fd, tmp = __import__("tempfile").mkstemp(dir=os.path.dirname(path), prefix=".tmp-", suffix=".jsonl")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.writelines(kept)
+                    os.replace(tmp, path)
+                except BaseException:
+                    with __import__("contextlib").suppress(OSError):
+                        os.remove(tmp)
+                    raise
+        try:
+            from workers import steps as _steps
+            _steps.audit("skill", name, True, how)
+        except Exception:
+            pass
+    except Exception:
+        return
+
+
+def usage_counts(days: int = 30) -> Dict[str, Dict[str, Any]]:
+    """Return {name: {'count': n, 'last': ts}} for records in the last `days` days."""
+    try:
+        import server
+        path = os.path.join(server.SUBWAY_DIR, "skills_usage.jsonl")
+        if not os.path.isfile(path):
+            return {}
+        cutoff = time.time() - (max(0, int(days)) * 86400)
+        out: Dict[str, Dict[str, Any]] = {}
+        with open(path, "r", encoding="utf-8") as f:
+            for raw in f:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except Exception:
+                    continue
+                ts = rec.get("ts") or ""
+                try:
+                    dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                    ts_epoch = dt.timestamp()
+                except Exception:
+                    continue
+                if ts_epoch < cutoff:
+                    continue
+                name = str(rec.get("name") or "")
+                if not name:
+                    continue
+                cur = out.get(name)
+                if cur is None:
+                    out[name] = {"count": 1, "last": ts}
+                else:
+                    cur["count"] += 1
+                    if str(ts) > str(cur.get("last") or ""):
+                        cur["last"] = ts
+        return out
+    except Exception:
+        return {}
+
+
 def borrow_block(e: Dict[str, Any]) -> str:
     body = read_skill_body(e)
     scripts = e.get("scripts") or []
@@ -565,32 +670,306 @@ def list_remote(station: str, query: str = "", line: str = "") -> str:
     return f"{len(rows)} skills on {st}:\n" + "\n".join(out)
 
 
+def _emit_borrow_manifest(kind, name, host_provider=None, station=None, tool=None, ok=True, thread_id="main"):
+    try:
+        import state as _s
+        from manifest import envelope, store
+
+        block = {
+            "type": "borrow",
+            "kind": str(kind),
+            "name": str(name),
+            "host_provider": host_provider,
+            "station": station,
+            "tool": tool,
+            "ok": bool(ok),
+        }
+        ev = envelope.make_envelope(
+            thread=str(thread_id or "main"),
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block=block,
+            actor={"kind": "station", "id": str(thread_id or "main"), "verified": True},
+        )
+        store.append_event(thread_id, ev, base_dir=getattr(_s, "SUBWAY_DIR", None))
+    except Exception:
+        pass
+
+
 def t_borrow_skill(name: str, line: str = "") -> str:
     """Hand a skill's instructions (and its local script paths) to this chat."""
-    nm = str(name or "").strip()
+    raw = str(name or "").strip()
+    if not raw:
+        return "Error: name is required."
+    section = ""
+    if "#" in raw:
+        nm, section = raw.split("#", 1)
+        nm = nm.strip()
+        section = section.strip()
+    else:
+        nm = raw
     if not nm:
         return "Error: name is required."
     if "@" in nm:
         sk, _, st = nm.rpartition("@")
-        return borrow_remote(sk, st, line)
+        out = borrow_remote(sk, st, line)
+        if not out.startswith("Error:"):
+            record_use(sk, "borrow", line=line)
+        _emit_borrow_manifest("skill", sk or nm, station=st, ok=not out.startswith("Error:"))
+        return out
     e = find_skill(nm, line=line)
     if not e:
         import difflib
         names = sorted({str(x.get("name") or "") for x in index_skills()})
         close = difflib.get_close_matches(nm, names, n=5, cutoff=0.5)
-        return f"Error: no skill called {nm}." + (f" Close: {', '.join(close)}" if close else "")
-    return borrow_block(e)
+        out = f"Error: no skill called {nm}." + (f" Close: {', '.join(close)}" if close else "")
+        _emit_borrow_manifest("skill", nm, ok=False)
+        return out
+    out = borrow_block(e)
+    if section == "*":
+        record_use(nm, "borrow", line=line)
+        _emit_borrow_manifest("skill", nm, ok=not out.startswith("Error:"))
+        return out
+    try:
+        from worker_supervision import skeleton
+        folded = skeleton.fold_markdown(out, section)
+        if section and folded is None:
+            out = f"Error: skill {nm} has no section '{section}'."
+            _emit_borrow_manifest("skill", nm, ok=False)
+            return out
+        if folded:
+            out = folded[0] + f"\n\n[Folded {folded[1]} sections. Borrow `{nm}#<Section>` for one section in full, or `{nm}#*` for the whole skill.]"
+    except Exception:
+        pass
+    record_use(nm, "borrow", line=line)
+    _emit_borrow_manifest("skill", nm, ok=not out.startswith("Error:"))
+    return out
+
+
+_CATEGORY_PATTERNS = [
+    ("Design", re.compile(r"\b(?:design|ui|ux|figma|css|frontend|visual|brand|canvas|poster|typography)s?\b")),
+    ("Engineering", re.compile(r"\b(?:code|review|debug|test|deploy|git|refactor|api|architecture|python|incident)s?\b")),
+    ("Documents", re.compile(r"\b(?:docx|pdf|pptx|xlsx|document|slides|spreadsheet|markdown|word)s?\b")),
+    ("Data", re.compile(r"\b(?:data|chart|sql|postgres|analytics|dashboard|metrics)s?\b")),
+    ("Research", re.compile(r"\b(?:research|search|scrape|browser|web)s?\b")),
+    ("Agents", re.compile(r"\b(?:agent|mcp|skill|plugin|hook|prompt|subway)s?\b")),
+]
+_NON_CATEGORY_NAMESPACES = frozenset({"anthropic-skills", "managed"})
+
+
+def _category(e) -> str:
+    """Classify a skill entry into a HUD category."""
+    name = str(e.get("name") or "")
+    text = f"{name.rsplit(':', 1)[-1]} {e.get('description') or ''}".lower().replace("_", " ")
+    for cat, pat in _CATEGORY_PATTERNS:  # topic keywords first; a plugin namespace is only the fallback
+        if pat.search(text):
+            return cat
+    ns = name.split(":", 1)[0].strip() if ":" in name else ""
+    if ns and ns.lower() not in _NON_CATEGORY_NAMESPACES and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", ns, re.I):
+        return re.sub(r"-plugin$", "", ns, flags=re.I).replace("-", " ").title()
+    return "Other"
+
+
+def _is_subway(e) -> bool:
+    """Skills and agents Subway installs (connectors, transit agents, the subway skill itself)."""
+    d = str(e.get("description") or "")
+    return str(e.get("name") or "").lower() == "subway" or "Subway Context" in d or d.startswith(
+        ("Subway transit", "Subway pinned transit"))
 
 
 def skills_rows(entries, needle: str = ""):
     """Trim index entries for the HUD skills list (no paths)."""
     needle = (needle or "").strip().lower()
+    counts = usage_counts()
     rows = []
+    by_base: Dict[str, Dict[str, Any]] = {}
     for e in entries:
-        if needle and needle not in (str(e.get("name", "")) + " " + str(e.get("description", ""))).lower():
+        name = str(e.get("name") or "")
+        desc = str(e.get("description") or "")
+        if needle and needle not in (name + " " + desc).lower():
             continue
-        rows.append({"name": e.get("name"), "line": e.get("line"), "kind": e.get("kind"),
-                     "installed": bool(e.get("installed", True)),
-                     "description": (e.get("description") or "")[:240],
-                     "copies": 1 + len(e.get("also") or [])})
+        subway = _is_subway(e)
+        u = counts.get(name) or {}
+        row = {
+            "name": e.get("name"),
+            "line": e.get("line"),
+            "kind": e.get("kind"),
+            "installed": bool(e.get("installed", True)),
+            "description": desc[:240],
+            "copies": 1 + len(e.get("also") or []),
+            "subway": subway,
+            "category": _category(e),
+            "uses": int(u.get("count") or 0),
+            "last": str(u.get("last") or ""),
+            "also_lines": [],
+        }
+        if subway:
+            rows.append(row)
+            continue
+        base = name.rsplit(":", 1)[-1].lower()
+        kept = by_base.get(base)
+        if kept is None:
+            by_base[base] = row
+            rows.append(row)
+        else:
+            kept["copies"] += row["copies"]
+            kept["uses"] += row["uses"]
+            ln = row.get("line")
+            if ln and ln != kept.get("line") and ln not in kept["also_lines"]:
+                kept["also_lines"].append(ln)
     return rows
+
+
+def mcp_prompts(client_line: str = "", limit: int = 1000) -> List[Dict[str, Any]]:
+    """Return MCP prompt descriptors for skills from other provider lines."""
+    entries = [e for e in index_skills() if not _is_subway(e)]  # connectors are not skills
+    if client_line:
+        entries = [e for e in entries if (e.get("line") or "") != client_line]
+    counts = usage_counts() or {}
+    entries.sort(
+        key=lambda e: (
+            -int((counts.get(e.get("name") or "") or {}).get("count", 0)),
+            str(e.get("name") or ""),
+        )
+    )
+    seen: set = set()
+    out: List[Dict[str, Any]] = []
+    for e in entries:
+        name = str(e.get("name") or "")
+        line = str(e.get("line") or "")
+        desc = str(e.get("description") or "")
+        base = name.replace(":", "-").replace(" ", "-")
+        pname = base
+        if pname in seen:
+            pname = f"{line}-{base}" if line else f"{base}-{len(out)}"
+        while pname in seen:
+            pname = f"{pname}-2"
+        seen.add(pname)
+        out.append({
+            "name": pname,
+            "description": desc[:200] + f" (skill from {line})",
+            "arguments": [{"name": "args", "description": "Extra instructions", "required": False}],
+            "_skill": name,
+            "_line": line,
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def mcp_prompt_get(pname: str, args: str = "", client_line: str = "") -> Optional[Dict[str, Any]]:
+    """Resolve an MCP prompt name to its user message payload and record usage."""
+    match = None
+    for p in mcp_prompts(client_line, limit=10000):
+        if p.get("name") == pname:
+            match = p
+            break
+    if not match:
+        return None
+    skill_name = match["_skill"]
+    skill_line = match["_line"]
+    entry = find_skill(skill_name, skill_line)
+    if not entry:
+        return None
+    body = read_skill_body(entry)
+    record_use(skill_name, "mcp_prompt", skill_line)
+    text = f"Use this skill ({skill_name}).\n\n{body}" + (f"\n\nTask: {args}" if args else "")
+    return {
+        "description": match.get("description") or "",
+        "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+    }
+
+
+_STOP = frozenset({
+    "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with",
+    "this", "that", "is", "are", "be", "it", "as", "at", "by", "from",
+    "file", "files", "code", "make", "add", "use", "using", "new", "fix",
+    "update", "run", "test", "tests", "please", "should", "must", "will",
+    "can", "do", "not", "no", "yes", "line", "lines",
+})
+
+
+def _tokens(text: str) -> List[str]:
+    if not text:
+        return []
+    return [
+        t for t in re.findall(r"[a-z][a-z0-9]+", text.lower())
+        if len(t) >= 3 and t not in _STOP
+    ]
+
+
+_SUGGEST_CACHE: Dict[Any, Any] = {}
+
+
+def suggest_for(
+    text: str,
+    limit: int = 3,
+    min_score: float = 2.0,
+    project_dir: str = "",
+) -> List[Dict[str, Any]]:
+    import math
+    from collections import Counter
+
+    q_tokens = set(_tokens(text))
+    if not q_tokens:
+        return []
+
+    entries = index_skills(project_dir=project_dir)
+    if not entries:
+        return []
+
+    cache_key = (len(entries), entries[0].get("name", ""), entries[-1].get("name", ""), project_dir)
+    cached = _SUGGEST_CACHE.get(cache_key)
+    if cached is None:
+        docs = []
+        df: Dict[str, int] = {}
+        for entry in entries:
+            if entry.get("kind") != "skill":
+                continue
+            name = entry.get("name") or ""
+            name_parts = re.split(r"[-_:]", name)
+            name_toks = _tokens(" ".join(name_parts))
+            desc_toks = _tokens(entry.get("description") or "")
+            tf = Counter(name_toks * 3 + desc_toks)
+            for tok in tf:
+                df[tok] = df.get(tok, 0) + 1
+            docs.append((entry, tf))
+        cached = (docs, df, len(docs))
+        if len(_SUGGEST_CACHE) > 8:
+            _SUGGEST_CACHE.clear()
+        _SUGGEST_CACHE[cache_key] = cached
+
+    docs, df, n_docs = cached
+    if not n_docs:
+        return []
+
+    usage = usage_counts(days=30) or {}
+    scored = []
+    for entry, tf in docs:
+        score = 0.0
+        for tok in q_tokens:
+            f = tf.get(tok, 0)
+            if not f:
+                continue
+            idf = math.log(1.0 + n_docs / df[tok])
+            score += idf * (f * 2.2 / (f + 1.2))
+        if score <= 0.0:
+            continue
+        name = entry.get("name") or ""
+        u = usage.get(name)
+        cnt = u.get("count", u.get("total", 0)) if isinstance(u, dict) else (u or 0)
+        if cnt:
+            score += 0.5 * math.log1p(cnt)
+        if score >= min_score:
+            desc = (entry.get("description") or "")[:160]
+            scored.append({
+                "name": name,
+                "line": entry.get("line") or "",
+                "description": desc,
+                "score": round(score, 4),
+            })
+
+    scored.sort(key=lambda x: (-x["score"], x["name"]))
+    return scored[:limit]
+

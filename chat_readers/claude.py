@@ -131,6 +131,15 @@ def claude_parse_lines(lines: List[str], is_subagent: bool = False) -> List[Dict
                     txt = content
                 turns.append({"role": "summary", "text": txt, "ts": ts})
                 continue
+            if o.get("isMeta") and isinstance(content, list):
+                # Pasted images: the human turn holds base64 blocks; a meta line right after names their files.
+                paths = [str(b.get("text", "")).lstrip()[len("[Image: source:"):].split(",", 1)[0].split("]", 1)[0].strip()
+                         for b in content if isinstance(b, dict) and b.get("type") == "text"
+                         and str(b.get("text", "")).lstrip().startswith("[Image: source:")]
+                last = next((t for t in reversed(turns) if t.get("role") == "user"), None)
+                if paths and last is not None:
+                    last.setdefault("images", []).extend(x for x in paths if x and x not in last.get("images", []))
+                    continue
             if not _claude_is_human(o, is_subagent=is_subagent):
                 # Hook/Subway event injections end the agent's reply and start a new one; tool results don't.
                 if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
@@ -158,20 +167,42 @@ def claude_parse_lines(lines: List[str], is_subagent: bool = False) -> List[Dict
                         turns.append({"role": "assistant", "text": "", "boundary": True, "ts": ts})
                 continue
             txt_parts = []
+            images = []
             if isinstance(content, str):
                 txt_parts.append(content)
             elif isinstance(content, list):
                 for b in content:
-                    if isinstance(b, dict) and b.get("type") == "text":
+                    if not isinstance(b, dict):
+                        continue
+                    bt = b.get("type")
+                    if bt == "text":
                         t = b.get("text", "")
-                        if not t.lstrip().startswith(("<ide_", "<system-reminder>", "[Image: source:")):
+                        stripped = t.lstrip()
+                        if stripped.startswith("[Image: source:"):
+                            after = stripped[len("[Image: source:"):]
+                            path = after.split(",", 1)[0].split("]", 1)[0].strip()
+                            if path:
+                                images.append(path)
+                        elif not stripped.startswith(("<ide_", "<system-reminder>")):
                             txt_parts.append(t)
+                    elif bt == "image":
+                        src = b.get("source")
+                        if isinstance(src, dict) and src.get("type") != "base64":
+                            p = src.get("path") or src.get("url")
+                            if isinstance(p, str):
+                                p = p.strip()
+                                if p and not p.startswith("data:"):
+                                    images.append(p)
             user_text = "\n".join(txt_parts).strip()
-            if user_text:
-                continued = _subway_continued_user_text(user_text)
-                if continued is not None:
-                    user_text = continued
-                turns.append({"role": "user", "text": user_text, "ts": ts})
+            if user_text or images:
+                if user_text:
+                    continued = _subway_continued_user_text(user_text)
+                    if continued is not None:
+                        user_text = continued
+                turn: Dict[str, Any] = {"role": "user", "text": user_text, "ts": ts}
+                if images:
+                    turn["images"] = images
+                turns.append(turn)
 
         elif typ == "assistant":
             ast_text = []

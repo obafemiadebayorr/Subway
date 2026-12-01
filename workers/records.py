@@ -81,6 +81,11 @@ def _load_worker(worker_id: str) -> Optional[Dict[str, Any]]:
 
 def _save_worker(meta: Dict[str, Any]) -> None:
     _s._write_json_atomic(_s._worker_file(meta["id"]), meta)
+    try:
+        from .outcomes import _emit_worker_manifest
+        _emit_worker_manifest(meta)
+    except Exception:
+        pass
 
 def _strftime(dt: _dt.datetime, fmt: str) -> str:
     """Format datetime handling Windows vs Unix non-padded flags (%-d, %-I vs %#d, %#I)."""

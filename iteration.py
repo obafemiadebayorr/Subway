@@ -501,6 +501,8 @@ def _spin_phase_worker(state: Dict[str, Any], pid: str, phase: str, bypass_appro
     else:
         kwargs["isolate"] = False
         kwargs["capabilities"] = ["files:read"]
+    if state.get("code") and phase == "work":
+        kwargs["code"] = list(state["code"])
     res = _s.t_spin_worker(**kwargs)
     match = _WORKER_ID_RE.search(res or "")
     if not match:
@@ -667,6 +669,32 @@ def _finish_iteration(state: Dict[str, Any], status: str) -> None:
     _spin_overseer(state)
 
 
+def _emit_iteration_manifest(entity_id: Any, round_num: Any, max_rounds: Any, score_pct: Any, threshold_pct: Any, status: str, thread_id: str = "main") -> None:
+    try:
+        from manifest import envelope, store
+        block = {
+            "type": "iteration",
+            "entity_id": str(entity_id),
+            "round": int(round_num),
+            "max_rounds": int(max_rounds),
+            "score_pct": float(score_pct),
+            "threshold_pct": float(threshold_pct),
+            "status": str(status),
+        }
+        ev = envelope.make_envelope(
+            thread=str(thread_id or "main"),
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block=block,
+            actor={"kind": "station", "id": str(entity_id or "subway"), "verified": True},
+        )
+        base_dir = getattr(_s, "SUBWAY_DIR", None)
+        store.append_event(str(thread_id or "main"), ev, base_dir=base_dir)
+    except Exception:
+        pass
+
+
 def t_stop_iteration(iteration_id: str) -> str:
     """Stop an ongoing iteration, halting pending workers, setting status to stopped without spinning overseer."""
     iteration_id = (iteration_id or "").strip()
@@ -700,6 +728,15 @@ def t_stop_iteration(iteration_id: str) -> str:
         state["final_report"] = f"Iteration `{iteration_id}` stopped by user.\n" + _build_final_report(state)
         _save_state(state)
         _broadcast(state, f"[ITERATION] `{iteration_id}` stopped by user.")
+        _emit_iteration_manifest(
+            entity_id=iteration_id,
+            round_num=state.get("current_round", 1),
+            max_rounds=state.get("max_rounds", 0),
+            score_pct=float(state.get("latest_score", 0.0) or 0.0) * 100.0,
+            threshold_pct=float(state.get("goal_threshold", 0.0) or 0.0) * 100.0,
+            status="stopped",
+            thread_id=state.get("track") or "main",
+        )
         return f"[ITERATION STOPPED] `{iteration_id}` stopped."
 
 
@@ -726,9 +763,10 @@ def restart_iteration(iteration_id: str, **overrides) -> Dict[str, Any]:
 def _iteration_settings(threshold, max_rounds, stall_rounds, round_seconds, round_tokens):
     """Fill omitted iteration knobs from Settings > Workers > Delegation. Returns (error, values)."""
     from hud_server import settings_api as _sa
+    from workers import shapes as _shp
     cfg = _sa.load_config()
-    if "mesh" not in (_sa.value("delegation.shapes", cfg) or []):
-        return "Error: iteration (mesh shape) is turned off in Settings > Workers > Delegation.", None
+    if not _shp.enabled("ring"):
+        return "Error: iteration (ring shape) is turned off in Settings > Workers > Delegation.", None
     if threshold is None:
         threshold = _sa.value("iteration.threshold_pct", cfg) / 100.0
 
@@ -744,7 +782,8 @@ def t_spin_iteration(task: str, participants: Any, threshold: Any = None, max_ro
                      project_dir: str = "", stall_rounds: Any = None,
                      round_seconds: Any = None, round_tokens: Any = None,
                      overseer: Any = None,
-                     overseer_provider: str = "", overseer_model: str = "", overseer_effort: str = "") -> str:
+                     overseer_provider: str = "", overseer_model: str = "", overseer_effort: str = "",
+                     code: Any = None) -> str:
     """Run the same task across 2-4 participants who critique and improve on one another's work."""
     err, vals = _iteration_settings(threshold, max_rounds, stall_rounds, round_seconds, round_tokens)
     if err:
@@ -848,6 +887,7 @@ def t_spin_iteration(task: str, participants: Any, threshold: Any = None, max_ro
         "mode": "ping_pong" if len(pids) == 2 else "iteration",
         "task": task,
         "rubric": rubric or "",
+        "code": [str(c) for c in code] if isinstance(code, list) else ([str(code)] if code else []),
         "project_dir": cwd,
         "goal_threshold": threshold,
         "max_rounds": max_rounds,
@@ -890,6 +930,15 @@ def t_spin_iteration(task: str, participants: Any, threshold: Any = None, max_ro
     _save_state(state)
     _broadcast(state, f"[ITERATION] `{iteration_id}` round 1 work phase queued for "
                        f"{len(launched)} participant(s): {', '.join(launched)}.")
+    _emit_iteration_manifest(
+        entity_id=iteration_id,
+        round_num=state.get("current_round", 1),
+        max_rounds=state.get("max_rounds", 0),
+        score_pct=float(state.get("latest_score", 0.0) or 0.0) * 100.0,
+        threshold_pct=float(state.get("goal_threshold", 0.0) or 0.0) * 100.0,
+        status="running",
+        thread_id=state.get("track") or "main",
+    )
     mr = str(max_rounds) if max_rounds > 0 else "∞"
     return (f"[ITERATION STARTED] `{iteration_id}` round 1/{mr}, {len(launched)} participant(s) "
             f"queued for your approval: {', '.join(launched)}. Later rounds launch without re-approval.")

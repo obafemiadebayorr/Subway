@@ -7,7 +7,7 @@ import secrets
 import socket
 import threading
 import time
-from typing import Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 
 try:
     import subway_globals as _s
@@ -27,9 +27,13 @@ _runs: Dict[str, dict] = {}
 _cond = threading.Condition(_lock)
 
 _CHUNK = 8 * 1024
+_MAX_LINE = 64 * 1024
 _CAP = 256 * 1024
 _OOO_MAX = 64
 _IDLE_EVICT = 30 * 60
+
+# Per-thread seq cursor: every Manifest entry after this has been published.
+_THREAD_CURSOR: Dict[str, int] = {}
 
 
 def _subway_dir() -> str:
@@ -110,6 +114,79 @@ def _apply_locked(r: dict, seq: int, delta: str, done: bool, now: float) -> bool
     return changed
 
 
+def _thread_key_for(key: str, msg: Mapping[str, Any]) -> str:
+    """Resolve the thread a relay frame belongs to (same rules as the text path)."""
+    parts = key.split("-", 1)
+    sid = parts[1] if len(parts) == 2 and parts[1] else key
+    if isinstance(msg.get("t"), str) and msg.get("t"):
+        return str(msg["t"])
+    if isinstance(msg.get("thread"), str) and msg.get("thread"):
+        return str(msg["thread"])
+    thread_key = sid
+    try:
+        from transplant import engine as _eng
+        root, _rec = _eng.conversation_for(sid)
+        if root:
+            thread_key = root
+    except Exception:
+        pass
+    return str(thread_key)
+
+
+def _publish_replace(key: str, msg: Mapping[str, Any], final_id: str, delta_id: str) -> None:
+    """Tell the HUD that a committed final supersedes a streamed partial."""
+    thread_key = _thread_key_for(key, msg)
+    from manifest.sse import get_default_broker
+    get_default_broker().publish(
+        thread_key,
+        {
+            "event": "replace-partial",
+            "id": final_id,
+            "replace_id": delta_id,
+            "thread": thread_key,
+            "partial": True,
+        },
+    )
+
+
+def _handle_notice(thread: str) -> None:
+    """Publish every Manifest entry after the last seq published for thread.
+
+    A lost notice is covered by the next one: the per-thread cursor only
+    advances when entries are actually published.
+    """
+    if not thread:
+        return
+    try:
+        from manifest.sse import _extract_seq, get_default_broker, resume_from
+    except Exception:
+        return
+    with _lock:
+        cursor = int(_THREAD_CURSOR.get(thread, 0))
+    try:
+        events = resume_from(thread, cursor)
+    except Exception:
+        return
+    try:
+        broker = get_default_broker()
+    except Exception:
+        return
+    for ev in events:
+        seq = _extract_seq(ev)
+        if seq is None or seq <= cursor:
+            continue
+        try:
+            broker.publish(thread, ev)
+        except Exception:
+            # Do not advance cursor; next notice will replay.
+            continue
+        with _lock:
+            cur = int(_THREAD_CURSOR.get(thread, 0))
+            if seq > cur:
+                _THREAD_CURSOR[thread] = seq
+        cursor = seq
+
+
 def _recv_loop() -> None:
     global _sock
     while True:
@@ -132,6 +209,68 @@ def _recv_loop() -> None:
         key = msg.get("k")
         if not isinstance(key, str) or not key:
             continue
+
+        # Replace: a committed final supersedes a streamed partial.  Handled
+        # before the partial branch so the client drops the stale delta id.
+        replacement = msg.get("r")
+        delta_id = msg.get("i")
+        if isinstance(replacement, str) and replacement and isinstance(delta_id, str) and delta_id:
+            try:
+                _publish_replace(key, msg, replacement, delta_id)
+            except Exception:
+                pass
+            continue
+
+        # Per-event partial: text / thinking / tool_input keyed by event id.
+        ev_id = msg.get("i")
+        if isinstance(ev_id, str) and ev_id:
+            try:
+                parts = key.split("-", 1)
+                sid = parts[1] if len(parts) == 2 and parts[1] else key
+                if isinstance(msg.get("t"), str) and msg.get("t"):
+                    thread_key = msg["t"]
+                elif isinstance(msg.get("thread"), str) and msg.get("thread"):
+                    thread_key = msg["thread"]
+                else:
+                    thread_key = sid
+                    try:
+                        from transplant import engine as _eng
+                        root, _rec = _eng.conversation_for(sid)
+                        if root:
+                            thread_key = root
+                    except Exception:
+                        pass
+                delta = msg.get("d") or ""
+                if not isinstance(delta, str):
+                    delta = ""
+                kind = msg.get("x")
+                if not isinstance(kind, str) or not kind:
+                    kind = "text"
+                from manifest.sse import get_default_broker
+                get_default_broker().publish(
+                    thread_key,
+                    {
+                        "event": "patch-by-id",
+                        "id": ev_id,
+                        "thread": thread_key,
+                        "delta": delta,
+                        "kind": kind,
+                        "partial": True,
+                    },
+                )
+            except Exception:
+                pass
+            continue
+
+        # Notice: a finished entry was appended; replay after cursor.
+        notice_thread = msg.get("c")
+        if isinstance(notice_thread, str) and notice_thread:
+            try:
+                _handle_notice(notice_thread)
+            except Exception:
+                pass
+            continue
+
         try:
             seq = int(msg.get("s", 0))
         except Exception:
@@ -144,11 +283,79 @@ def _recv_loop() -> None:
         with _cond:
             _evict_locked(now)
             r = _get_run_locked(key, now)
-            if _apply_locked(r, seq, delta, done, now):
-                r["updated_at"] = now
+            changed = _apply_locked(r, seq, delta, done, now)
+            r["updated_at"] = now
+            if changed:
                 _cond.notify_all()
-            else:
-                r["updated_at"] = now
+        if changed:
+            try:
+                parts = key.split("-", 1)
+                prov = parts[0] if len(parts) == 2 and parts[0] else "subway"
+                sid = parts[1] if len(parts) == 2 and parts[1] else key
+                if isinstance(msg.get("thread"), str) and msg.get("thread"):
+                    thread_key = msg["thread"]
+                else:
+                    thread_key = sid
+                    try:
+                        from transplant import engine as _eng
+                        root, _rec = _eng.conversation_for(sid)
+                        if root:
+                            thread_key = root
+                    except Exception:
+                        pass
+
+                from manifest.bus import get_default_bus
+                from manifest.sse import get_default_broker
+
+                bus = get_default_bus()
+                broker = get_default_broker()
+                if delta:
+                    bus.publish_partial(
+                        thread_key,
+                        key,
+                        {"delta": delta, "text": r["text"], "role": "assistant"},
+                    )
+                    broker.publish(
+                        thread_key,
+                        {
+                            "event": "patch-by-id",
+                            "id": key,
+                            "thread": thread_key,
+                            "delta": delta,
+                            "text": r["text"],
+                        },
+                    )
+                if done:
+                    bus.publish_final(
+                        thread_key,
+                        {"id": key, "text": r["text"], "role": "assistant"},
+                    )
+                    final_text = r.get("text", "").strip()
+                    # A provider with a manifest reader stores its own reply (pushed when the run
+                    # ends); saving the streamed text too would show the reply twice.
+                    if final_text and not _has_reader(prov):
+                        try:
+                            from manifest.envelope import make_envelope
+                            from manifest.store import append_event
+                            ev = make_envelope(
+                                thread=thread_key,
+                                role="assistant",
+                                provider=prov,
+                                block={"type": "text", "text": final_text},
+                            )
+                            append_event(thread_key, ev)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+
+def _has_reader(provider: str) -> bool:
+    try:
+        from manifest.readers import SOURCES
+        return str(provider or "") in SOURCES
+    except Exception:
+        return False
 
 
 def start_receiver() -> None:
@@ -241,22 +448,37 @@ class Sender:
             return False
 
     def send(self, delta: str, done: bool = False) -> None:
+        """Send a text delta; kept for backwards compatibility."""
+        self.send_frame({"d": delta, "e": bool(done)})
+
+    def send_frame(self, frame: dict) -> None:
+        """Send an arbitrary relay frame; fire-and-forget.
+
+        ``frame`` is merged with ``k``/``s``/``m``. ``d`` is chunked into
+        <=_CHUNK byte pieces; lines over 64 KB are chunked. ``e`` is only set
+        on the last chunk. Extra fields (e.g. ``t``/``i``/``x``/``c``) are
+        passed through. Never raises; UDP frames may drop.
+        """
         try:
+            if not isinstance(frame, dict):
+                return
             now = time.monotonic()
             if not self._ensure(now):
-                # retry read on failure case? ensure already rate-limited; if failed we no-op
                 if self._port is None or self._secret is None:
-                    # try once more if files might have appeared and we were rate-limited earlier
                     self._last_read = 0.0
                     if not self._ensure(time.monotonic()):
                         return
-            chunks = []
-            if delta:
-                data = delta.encode("utf-8", "replace")
-                for i in range(0, len(data), _CHUNK):
-                    chunks.append(data[i:i + _CHUNK])
-            else:
+            delta = frame.get("d") or ""
+            if not isinstance(delta, str):
+                delta = "" if delta is None else str(delta)
+            data = delta.encode("utf-8", "replace")
+            chunks: list[bytes] = []
+            for i in range(0, len(data), _CHUNK):
+                chunks.append(data[i:i + _CHUNK])
+            if not chunks:
                 chunks.append(b"")
+            done = bool(frame.get("e"))
+            extras = {k: v for k, v in frame.items() if k not in ("k", "s", "m", "e", "d")}
             for idx, chunk in enumerate(chunks):
                 is_last = idx == len(chunks) - 1
                 msg = {
@@ -266,6 +488,7 @@ class Sender:
                     "e": bool(done and is_last),
                     "m": self._secret,
                 }
+                msg.update(extras)
                 self._seq += 1
                 payload = json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 try:

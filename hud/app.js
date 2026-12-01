@@ -1,7 +1,6 @@
 /* Shell, routing and polling. */
 import { api, duration, get, h, icon, listen, set, subscribe, tickAll, toast, tokens, trainMark } from "./lib.js";
 import { mountNotifications, notify } from "./notifications.js";
-import { mountSummon } from "./summon.js";
 import { mountTethers, unmountTethers } from "./tethers.js";
 import { mountTetherSheet, openTetherSheet } from "./tether-sheet.js";
 import { startPairingCard } from "./pairing.js";
@@ -104,7 +103,6 @@ function buildShell() {
   document.getElementById("root").append(h("div", { class: "shell" }, rail, railFloat, content));
   startPairingCard();
   mountNotifications(document.body);
-  mountSummon(document.body);
   mountTetherSheet(document.body);
 }
 

@@ -47,6 +47,32 @@
   "write": {
     "session_id": "uuid4",
     "dir_mode": 448,
+    "omit_empty": ["permissionMode"],
+    "tool": {
+      "id_spec": "prefix:toolu_",
+      "path": "message.content",
+      "call": {"type": "tool_use", "id": "{call_id}", "name": "{tool}", "input": "{input}"},
+      "result": {
+        "type": "user",
+        "parentUuid": "{parent_uuid}",
+        "isSidechain": false,
+        "message": {
+          "role": "user",
+          "content": [
+            {"type": "tool_result", "tool_use_id": "{call_id}", "content": "{output}", "is_error": "{is_error}"}
+          ]
+        },
+        "uuid": "{uuid}",
+        "timestamp": "{ts_iso}",
+        "userType": "external",
+        "entrypoint": "cli",
+        "cwd": "{cwd}",
+        "sessionId": "{session_id}",
+        "version": "{version}",
+        "gitBranch": "{git_branch}",
+        "permissionMode": "{permission_mode}"
+      }
+    },
     "header": [
       {
         "type": "ai-title",
@@ -70,7 +96,8 @@
         "cwd": "{cwd}",
         "sessionId": "{session_id}",
         "version": "{version}",
-        "gitBranch": "{git_branch}"
+        "gitBranch": "{git_branch}",
+        "permissionMode": "{permission_mode}"
       },
       "assistant": {
         "type": "assistant",

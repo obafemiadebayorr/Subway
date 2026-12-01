@@ -19,8 +19,8 @@ from typing import Any, Dict, List, Optional, Tuple
 WORKERS_DIR = os.path.join(subway_home.subway_dir(), "workers")
 CLAUDE_PROJECTS_DIR: Optional[str] = None
 RANGES = {"1h": 3600, "5h": 5 * 3600, "24h": 24 * 3600, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400}
-METRICS = {"tokens", "time", "speed", "work", "tool_calls", "thinking", "cache", "failures"}
-GROUPS = {"provider", "model", "hour"}
+METRICS = {"tokens", "time", "speed", "work", "tool_calls", "thinking", "cache", "cache_read", "cache_per_call", "code_mode", "tool_search", "failures"}
+GROUPS = {"provider", "model", "hour", "work_type"}
 FAIL_STATUSES = {"failed", "budget_stopped", "timed_out"}
 FINISHED = {"completed", "failed", "budget_stopped", "timed_out", "stopped", "rejected"}
 
@@ -157,6 +157,8 @@ def compute(range_key: str = "24h", metric: str = "tokens", group: str = "provid
         if metric == "work":
             if str(d.get("status") or "") not in FINISHED:
                 return 0.0, False
+            if isinstance(stats, dict) and ("lines_added" in stats or "lines_removed" in stats):
+                return float(int(stats.get("lines_added") or 0) + int(stats.get("lines_removed") or 0)), True
             edits = int(stats.get("edits") or 0) if isinstance(stats, dict) else 0
             files = int(stats.get("files_changed") or 0) if isinstance(stats, dict) else 0
             return float(1 + edits + files), True
@@ -174,6 +176,18 @@ def compute(range_key: str = "24h", metric: str = "tokens", group: str = "provid
         if metric == "cache":
             total = inp + out + cache
             return (float(cache) / total * 100.0, True) if total > 0 else (0.0, False)
+        if metric == "cache_read":
+            return float(cache), True
+        if metric == "cache_per_call":
+            calls = int(stats.get("tool_calls") or 0) if isinstance(stats, dict) else 0
+            return (float(cache) / calls, True) if calls > 0 and cache > 0 else (0.0, False)
+        if metric == "code_mode":
+            rs = int(stats.get("subway_run_script") or 0) if isinstance(stats, dict) else 0
+            dr = int(stats.get("subway_direct") or 0) if isinstance(stats, dict) else 0
+            return (rs / (rs + dr) * 100.0, True) if (rs + dr) > 0 else (0.0, False)
+        if metric == "tool_search":
+            n = int(stats.get("tool_search_calls") or 0) if isinstance(stats, dict) else 0
+            return (float(n), True) if "tool_search_calls" in (stats or {}) else (0.0, False)
         if metric == "failures":
             return (1.0, True) if str(d.get("status") or "") in FAIL_STATUSES else (0.0, False)
         return 0.0, False
@@ -205,7 +219,7 @@ def compute(range_key: str = "24h", metric: str = "tokens", group: str = "provid
                 continue
         if metric == "failures" and val == 0:
             pass
-        elif metric == "cache" and not ok:
+        elif metric in ("cache", "cache_per_call") and not ok:
             continue
         else:
             if not (metric == "failures" and val == 0):
@@ -219,7 +233,12 @@ def compute(range_key: str = "24h", metric: str = "tokens", group: str = "provid
             bidx = buckets.index(b)
         except ValueError:
             bidx = min(range(len(buckets)), key=lambda i: abs(buckets[i] - b)) if buckets else -1
-        sid = provider if group == "provider" else model if group == "model" else _hour_label(b)
+        sid = (
+            provider if group == "provider"
+            else model if group == "model"
+            else str(d.get("work_type") or "unknown") if group == "work_type"
+            else _hour_label(b)
+        )
         sname = sid
         add_series(sid, sname, bidx, val)
 
@@ -290,8 +309,10 @@ def _hour_label(ts: int) -> str:
 def _unit(metric: str) -> str:
     return {
         "tokens": "tokens", "time": "seconds", "speed": "tokens/sec",
-        "work": "units", "tool_calls": "calls", "thinking": "tokens",
-        "cache": "percent", "failures": "workers",
+        "work": "lines", "tool_calls": "calls", "thinking": "tokens",
+        "cache": "percent", "cache_read": "tokens", "cache_per_call": "tokens/call",
+        "code_mode": "%", "tool_search": "calls",
+        "failures": "workers",
     }.get(metric, "")
 
 

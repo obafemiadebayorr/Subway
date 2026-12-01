@@ -7,7 +7,8 @@
     "antigravity": [],
     "copilot": [],
     "codex": [],
-    "cursor": ["--output-format", "stream-json", "--stream-partial-output"]
+    "cursor": ["--output-format", "stream-json", "--stream-partial-output"],
+    "devin": []
   },
   "stream_kind": {
     "pi": "event_delta",
@@ -17,14 +18,19 @@
     "antigravity": "step_delta",
     "copilot": "message_delta",
     "codex": "item_text",
-    "cursor": "partial_messages"
+    "cursor": "partial_messages",
+    "devin": "plain_text"
   },
   "db_sig": {
     "opencode": {
-      "dir": ["~", ".local", "share", "opencode"],
+      "dir": ["{xdg_data}", "opencode"],
       "names": ["opencode.db", "opencode.sqlite", "opencode.sqlite3", "db.sqlite", "opencode"]
     }
   },
   "streaming_ids": ["pi", "claude", "opencode", "local"],
-  "cli_noise_re": "^(pi-deep: using subway config\\b.*|Warning: No project session found with id .*)$"
+  "cli_noise_re": "^(pi-deep: using subway config\\b.*|Warning: No project session found with id .*)$",
+  "live_adapter": {
+    "cursor": "tool_call_events",
+    "codex": "item_events"
+  }
 }

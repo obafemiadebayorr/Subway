@@ -354,9 +354,11 @@ def _migrate_thread_file_leases(base_dir: str, thread_id: str, old_principal: st
             h_id = str(info.get("holder_id") or "")
             holder = str(info.get("holder") or "")
             w_thread = str(info.get("thread_id") or "")
-            is_match = (
-                (old_principal and (h_id == old_principal or holder == old_principal))
-                or (w_thread and w_thread == thread_id)
+            # Only this thread's leases move: one tagged for another thread stays with its holder,
+            # and clearing the principal (no new holder) leaves every lease where it is.
+            is_match = bool(new_principal) and (
+                (w_thread == thread_id) if w_thread
+                else bool(old_principal and (h_id == old_principal or holder == old_principal))
             )
             if is_match:
                 info["holder"] = short_new
@@ -519,6 +521,43 @@ def _send_principal_delta_briefing(
             return False
 
 
+def _emit_principal_manifest(
+    bdir: str,
+    tid: str,
+    old_principal: str,
+    pid: str,
+    reason: str,
+    to_provider: str = "",
+    to_model: str = "",
+    moves: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Emit a manifest principal event for an assignment or baton transfer."""
+    try:
+        from manifest.envelope import make_envelope
+        from manifest.store import append_event
+
+        block = {
+            "type": "principal",
+            "from_id": (old_principal or None),
+            "to_id": str(pid),
+            "to_provider": str(to_provider or ""),
+            "to_model": str(to_model or ""),
+            "reason": str(reason or ""),
+            "moves": dict(moves or {"spools_rebound": 0, "permissions_rerouted": 0, "leases_migrated": 0}),
+        }
+        ev = make_envelope(
+            thread=str(tid),
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block=block,
+            actor={"kind": "thread", "id": str(tid), "verified": True},
+        )
+        append_event(tid, ev, base_dir=bdir)
+    except Exception:
+        pass
+
+
 def set_principal(
     thread_id: str,
     principal_id: str,
@@ -577,6 +616,19 @@ def set_principal(
         bdir, tid, old_principal, pid, note=note,
         workers=rebound_workers, leases=migrated_leases, permissions=rerouted_perms,
         since=since,
+    )
+
+    _emit_principal_manifest(
+        bdir,
+        tid,
+        old_principal,
+        pid,
+        str(note or ("Manual transfer" if old_principal else "Initial assignment")),
+        moves={
+            "spools_rebound": len(rebound_workers),
+            "permissions_rerouted": len(rerouted_perms),
+            "leases_migrated": len(migrated_leases),
+        },
     )
 
     result = f"Principal set to {pid}" if pid else "Principal cleared"
@@ -911,6 +963,18 @@ def queue_thread_message(base_dir: str, thread_id: str, text: str, sender: str =
             node='thread_queue',
             peer=str(sender or ''),
             data={'message_id': msg_id, 'text': text[:500], 'sender': str(sender or '')},
+        )
+    except Exception:
+        pass
+
+    try:
+        from wake_driver import _emit_wake_manifest
+        _emit_wake_manifest(
+            kind='thread_message',
+            worker_id=str(sender or ''),
+            text=str(text),
+            thread_id=tid,
+            delivered=False,
         )
     except Exception:
         pass

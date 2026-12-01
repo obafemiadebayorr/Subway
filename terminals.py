@@ -537,6 +537,17 @@ PROTECTED_DEFAULTS = [
     "mkfs", "diskutil", "chmod -R", "chown -R", "sudo", "su", "doas", "launchctl",
     "crontab", "security", "defaults write", "osascript", "curl", "wget", "ssh", "scp",
     "rsync", "kill", "killall", "pkill", "shutdown", "reboot",
+    # Windows
+    "reg add", "reg delete", "schtasks /create", "schtasks /delete",
+    "powercfg", "netsh", "bcdedit", "cipher /w", "format",
+    "diskpart", "vssadmin delete", "wevtutil cl", "Set-ExecutionPolicy",
+    "powershell -EncodedCommand", "powershell -enc",
+    "pwsh -EncodedCommand", "pwsh -enc",
+    "Remove-Item -Recurse -Force",
+    # Linux
+    "systemctl disable", "systemctl mask", "systemctl stop",
+    "fdisk", "parted", "wipefs", "iptables -F", "iptables --flush", "nft flush",
+    "chpasswd", "passwd", "usermod", "crontab -r",
 ]
 PROTECTED_EXCEPTIONS_DEFAULTS = ["npm stage publish"]
 
@@ -546,6 +557,8 @@ LONG_FLAGS = {"-r": "--recursive", "-f": "--force"}
 _PROTECTED_PATHS = [
     "~/.ssh", "~/.npmrc", "~/.aws", "~/.config/gh", "~/.subway", "~/.subway-context", "~/.zshrc",
     "~/.bashrc", "~/.zprofile", "~/.bash_profile", "~/.gitconfig", "~/Library/Keychains",
+    "%APPDATA%\\Microsoft\\Credentials", "%LOCALAPPDATA%\\Microsoft\\Credentials",
+    "C:\\Windows\\System32", "/etc/shadow", "/etc/sudoers", "~/.local/share/keyrings",
 ]
 _SEGMENT_SEPARATORS = {";", "&&", "||", "|", "|&", "&", "(", ")", ";;", ";&"}
 _PIPES = {"|", "|&"}
@@ -612,6 +625,39 @@ _PROTECTED_REASONS = {
     "pkill": "stops processes",
     "shutdown": "shuts down the machine",
     "reboot": "reboots the machine",
+    # Windows
+    "reg add": "modifies the Windows registry",
+    "reg delete": "deletes from the Windows registry",
+    "schtasks /create": "creates a scheduled task",
+    "schtasks /delete": "deletes a scheduled task",
+    "powercfg": "changes Windows power configuration",
+    "netsh": "changes Windows network configuration",
+    "bcdedit": "modifies Windows boot configuration",
+    "cipher /w": "wipes free disk space",
+    "format": "formats a disk drive",
+    "diskpart": "partitions a disk",
+    "vssadmin delete": "deletes volume shadow copies",
+    "wevtutil cl": "clears Windows event logs",
+    "Set-ExecutionPolicy": "changes PowerShell execution policy",
+    "powershell -EncodedCommand": "runs encoded PowerShell",
+    "powershell -enc": "runs encoded PowerShell",
+    "pwsh -EncodedCommand": "runs encoded PowerShell",
+    "pwsh -enc": "runs encoded PowerShell",
+    "Remove-Item -Recurse -Force": "recursively deletes a drive root",
+    # Linux
+    "systemctl disable": "disables a system service",
+    "systemctl mask": "masks a system service",
+    "systemctl stop": "stops a system service",
+    "fdisk": "partitions a disk",
+    "parted": "partitions a disk",
+    "wipefs": "wipes filesystem signatures",
+    "iptables -F": "flushes firewall rules",
+    "iptables --flush": "flushes firewall rules",
+    "nft flush": "flushes firewall rules",
+    "chpasswd": "changes user passwords",
+    "passwd": "changes a user password",
+    "usermod": "modifies a user account",
+    "crontab -r": "removes scheduled jobs",
 }
 
 
@@ -764,7 +810,7 @@ def _glob_could_match(pattern: str, marker: str) -> bool:
     Every part of a multi-part name has to be matched in order, so `ls *` from ~ doesn't count as
     touching Library/Keychains while `ls ~/Library/*` does."""
     import fnmatch
-    names = [n for n in marker.split("/") if n]
+    names = [n for n in marker.replace("\\", "/").split("/") if n]
     parts = [p for p in pattern.replace("\\", "/").split("/") if p]
     for i in range(len(parts) - len(names) + 1):
         window = parts[i:i + len(names)]
@@ -861,20 +907,53 @@ def _flag_matches(flag: str, token: str) -> bool:
     return token.startswith("-") and not token.startswith("--") and flag[1] in token[1:]
 
 
+_WINDOWS_CASE_INSENSITIVE_PROGRAMS = {
+    "reg", "schtasks", "powercfg", "netsh", "bcdedit", "cipher", "format",
+    "diskpart", "vssadmin", "wevtutil", "set-executionpolicy", "powershell",
+    "pwsh", "remove-item",
+}
+_DRIVE_ARG_RE = re.compile(r"^[A-Za-z]:")
+_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:[/\\]?$")
+
+
 def _entry_matches(entry_words: List[str], program: str, args: List[str]) -> bool:
     if not entry_words:
         return False
-    if os.path.basename(entry_words[0]) != program:
+    entry_prog = os.path.basename(entry_words[0])
+    ci = entry_prog.lower() in _WINDOWS_CASE_INSENSITIVE_PROGRAMS
+    if ci:
+        if entry_prog.lower() != program.lower():
+            return False
+    elif entry_prog == "mkfs" and program.startswith("mkfs."):
+        pass
+    elif entry_prog != program:
         return False
+
+    if ci and entry_prog.lower() == "format" and len(entry_words) == 1:
+        if not any(_DRIVE_ARG_RE.match(a) for a in args):
+            return False
+    if ci and entry_prog.lower() == "remove-item":
+        if not any(_DRIVE_ROOT_RE.match(a) for a in args):
+            return False
+
     position = 0
     for word in entry_words[1:]:
         if word.startswith("-"):
-            if not any(_flag_matches(word, token) for token in args):
+            if ci:
+                if not any(token.lower() == word.lower() for token in args):
+                    return False
+            elif not any(_flag_matches(word, token) for token in args):
                 return False
             continue
         found = False
         for i in range(position, len(args)):
-            if args[i] == word:
+            if ci:
+                arg_l = args[i].lower()
+                word_l = word.lower()
+                matched = arg_l == word_l or (word_l.startswith("/") and arg_l.startswith(word_l + ":"))
+            else:
+                matched = args[i] == word
+            if matched:
                 position = i + 1
                 found = True
                 break
@@ -1366,7 +1445,7 @@ def install_hook(shell: str = "", server_url: str = "", token: str = "") -> str:
         return f"Could not write {rc_path}: {e}"
     return (f"Installed the {name} hook in {rc_path} (backed up the original to {backup_path}). "
             f"Open a new {name} session, or run `source {rc_path}`, for it to take effect. "
-            f"It will report to whatever HUD is running on {server_url} at the time each command finishes.")
+            f"It will report to whatever HUD is running {('on ' + server_url) if server_url else 'on this machine'} at the time each command finishes.")
 
 
 def uninstall_hook(shell: str = "") -> str:

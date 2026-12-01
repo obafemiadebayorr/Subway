@@ -246,6 +246,8 @@ export function createStation({ secret, port, noiseStatic, fetchImpl = fetch, se
     try { m = JSON.parse(str); } catch { return; }
     if (!m || typeof m.ch !== 'number') return;
     if (m.t === 'open') {
+      // The relay re-announces live channels when it wakes from hibernation; keep their Noise session.
+      if (channels.get(m.ch)?.hs.complete) return;
       closeChannel(m.ch, false);
       channels.set(m.ch, {
         hs: new Handshake({ initiator: false, s: noiseStatic, prologue: PROLOGUE }),

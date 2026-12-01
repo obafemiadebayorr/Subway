@@ -40,7 +40,7 @@
       "--model",
       "{model}"
     ],
-    "effort_flag": [],
+    "effort_flag": ["--thinking", "{effort}"],
     "ref": "path"
   },
   "context_tokens": {
@@ -49,6 +49,25 @@
   "write": {
     "session_id": "uuid7",
     "record_id": "hex8",
+    "tool": {
+      "id_spec": "prefix:call_",
+      "path": "message.content",
+      "call": {"type": "toolCall", "id": "{call_id}", "name": "{tool}", "arguments": "{input}"},
+      "result": {
+        "type": "message",
+        "id": "{uuid}",
+        "parentId": "{parent_uuid}",
+        "timestamp": "{ts_iso}",
+        "message": {
+          "role": "toolResult",
+          "toolCallId": "{call_id}",
+          "toolName": "{tool}",
+          "content": [{"type": "text", "text": "{output}"}],
+          "isError": "{is_error}",
+          "timestamp": "{ts_ms}"
+        }
+      }
+    },
     "header": [
       {
         "type": "session",

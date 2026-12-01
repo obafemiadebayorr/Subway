@@ -9,7 +9,9 @@ Object.assign(CI,{
  "calendar":_S('<rect x="2.5" y="3.5" width="11" height="10" rx="2"/><path d="M2.5 6.5h11M5.5 2v3M10.5 2v3"/>'),
  "file-change":_S('<path d="M9 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6z"/><path d="M9 2v4h4M6 10l1.5 1.5L10.5 8.5"/>'),
  "gauge":_S('<path d="M2.5 11a5.5 5.5 0 1 1 11 0"/><path d="M8 11l2.5-3"/>'),
- "globe":_S('<circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5c1.6 1.6 2.3 3.6 2.3 5.5S9.6 11.9 8 13.5C6.4 11.9 5.7 9.9 5.7 8S6.4 4.1 8 2.5z"/>')});
+ "globe":_S('<circle cx="8" cy="8" r="5.5"/><path d="M2.5 8h11M8 2.5c1.6 1.6 2.3 3.6 2.3 5.5S9.6 11.9 8 13.5C6.4 11.9 5.7 9.9 5.7 8S6.4 4.1 8 2.5z"/>'),
+ "terminal":_S('<rect x="2" y="3" width="12" height="10" rx="1.8"/><path d="M4.8 6.5L7.3 8.5 4.8 10.5M8.5 10.5h2.7"/>'),
+ "arrow-square-out":_S('<path d="M9.5 3h3.5v3.5M13 3L7.5 8.5M12.5 9v3a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 12V5A1.5 1.5 0 0 1 4 3.5h3"/>')});
 /* Composer prototype: every accessory of hud/ai-prompt.js (repo), restyled.
    Provider and model are two pickers: providers only, then the selected provider's models. */
 (function(){
@@ -20,7 +22,12 @@ const PSTYLE={
  local:{label:"Local",c:"#E0B000",src:"icons/ollama_light.svg"},
  copilot:{label:"Copilot",c:"#5E7275",tag:"rate-limited",src:"icons/copilot.svg"},
  claude:{label:"Claude Code",c:"#F08A24",src:"icons/claude-ai-icon.svg"},
- pi:{label:"Pi",c:"#8E4A9E",tag:"scarce",src:"icons/pi.png"}};
+ pi:{label:"Pi",c:"#8E4A9E",tag:"scarce",src:"icons/pi.png"},
+ devin:{label:"Devin",c:"#4B5563",src:"icons/devin.svg"},
+ cursor:{label:"Cursor",c:"#111111",src:"icons/cursor_light.svg"},
+ codex:{label:"Codex",c:"#10A37F",src:"icons/codex.svg"},
+ apple:{label:"Apple (on-device)",c:"#6E6E73",src:"icons/apple.svg"}};
+window.SubwayProviderStyle=PSTYLE; /* chat avatars and spawn badges read the same logos */
 let PROVIDERS=[];
 let LADDER=["none","minimal","low","medium","high","xhigh","max"];
 const rank=e=>e==="off"?0:LADDER.indexOf(e);
@@ -80,7 +87,7 @@ function h(tag,attrs,...kids){const e=document.createElement(tag);
 function ico(n,cls){const s=document.createElement("span");s.className="cmp-ic"+(cls?" "+cls:"");s.innerHTML=CI[n]||"";s.setAttribute("aria-hidden","true");return s;}
 const dot=c=>h("i",{class:"bul",style:`background:${c}`});
 /* Real provider marks (vendored in icons/); falls back to the colour dot. */
-const PICON={opencode:"icons/opencode.svg",antigravity:"icons/antigravity.svg",local:"icons/ollama_light.svg",copilot:"icons/copilot.svg",claude:"icons/claude-ai-icon.svg",pi:"icons/pi.png"};
+const PICON={opencode:"icons/opencode.svg",antigravity:"icons/antigravity.svg",local:"icons/ollama_light.svg",copilot:"icons/copilot.svg",claude:"icons/claude-ai-icon.svg",pi:"icons/pi.png",devin:"icons/devin.svg",cursor:"icons/cursor_light.svg",codex:"icons/codex.svg",apple:"icons/apple.svg"};
 const pmark=p=>PICON[p.id]?h("img",{class:"cmp-pic",src:PICON[p.id],alt:"",width:16,height:16,draggable:"false"}):dot(p.c);
 CI.plug='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2v5M15 2v5M6 7h12v4a6 6 0 0 1-12 0zM12 17v5"/></svg>';
 let APPS=[],SKILLS=[];
@@ -92,17 +99,18 @@ function loadApps(force){
     appsIcs.replaceChildren(...APPS.filter(a=>a&&a.icon).slice(0,6).map(a=>h("img",{src:a.icon,alt:a.name||a.id,title:`${a.name||a.id}: ${(a.status||"").replace(/_/g," ")}`,width:18,height:18,draggable:"false"})));
     if(typeof renderAll==="function")renderAll();
   }).catch(()=>{});}
-function loadSkills(){window.SubwayChat?.skills?.().then(r=>{SKILLS=((r&&r.ok&&r.data&&r.data.skills)||[]).filter(k=>k&&k.name&&k.installed!==false);}).catch(()=>{});}
+function loadSkills(){window.SubwayChat?.skills?.().then(r=>{SKILLS=((r&&r.ok&&r.data&&r.data.skills)||[]).filter(k=>k&&k.name&&k.installed!==false&&!k.subway);}).catch(()=>{});}
 function bars(n,lvl){return h("span",{class:"cmp-bars"+(n>4?" dense":""),"aria-hidden":"true"},...Array.from({length:n},(_,i)=>h("i",{class:i<=lvl?"on":"",style:`height:${n>1?Math.round(4+8*i/(n-1)):12}px`})));}
 
 /* ---------- state ---------- */
 const st={station:"here",stationPicked:false,peers:[],command:null,target:null,steer:"stack",mode:"auto",clock:{kind:"now"},prov:"claude",model:"sonnet",effort:"medium",effortNote:"",
-  files:[],skills:[],needs:[],apps:[],principal:null,handoff:true,responding:false,queue:[],menuIdx:0,menuDismissed:false};
+  files:[],skills:[],needs:[],apps:[],principal:null,handoff:true,responding:false,queue:[],menuIdx:0,menuDismissed:false,provPicks:{},provFor:null};
 const prov=()=>PROVIDERS.find(p=>p.id===st.prov)||PROVIDERS[0]||{id:st.prov||"",label:st.prov||"Provider",c:"#6c757d",models:[]};
 const model=()=>prov().models.find(m=>m.id===st.model)||prov().models[0]||{id:st.model||"",name:st.model||"Loading…",efforts:[]};
 /* Port of local_models.resolve_effort: keep the level if offered, else the nearest by ladder index (ties go up). */
-function startEffort(m){const l=m.efforts||[];return !l.length?null:l.includes("medium")?"medium":l[l.length-1];}
-function carryEffort(to,e){const l=to.efforts;st.effortNote="";if(!l||!l.length)return null;if(!e)return startEffort(to);if(l.includes(e))return e;
+function isFusionPairKey(e){return typeof e==="string"&&e.split("|").length===4;}
+function startEffort(m){if(m&&m.fusion){const d=fusionDefault(m.fusion);return fusionHas(m.fusion,d)?fusionPairKey(d):(Object.keys(m.fusion.pairs||{})[0]||null);}const l=m.efforts||[];return !l.length?null:m.default_effort&&l.includes(m.default_effort)?m.default_effort:l.includes("medium")?"medium":l[l.length-1];}
+function carryEffort(to,e){const l=to.efforts;st.effortNote="";if(to&&to.fusion){if(isFusionPairKey(e)&&fusionHas(to.fusion,parseFusionPair(e)))return e;return startEffort(to);}if(isFusionPairKey(e))return startEffort(to);if(!l||!l.length)return null;if(!e)return startEffort(to);if(l.includes(e))return e;
   const r=rank(e);const pick=[...l].sort((a,b)=>Math.abs(rank(a)-r)-Math.abs(rank(b)-r)||rank(b)-rank(a))[0];
   st.effortNote=`${elabel(e)} → ${elabel(pick)} (${to.name} offers ${l.map(x=>elabel(x)).join(", ")})`;return pick;}
 
@@ -130,8 +138,8 @@ function pop(trigger,build,{align="start",wide=false}={}){
     else if(e.key==="Tab"){close();}});
   const api={el:wrap,close,open,rebuild(){if(!panel.hidden)open();}};return api;}
 function item({icon,mark,title,hint,checked,tag,disabled,onSelect,close,role="menuitemradio"}){
-  return h("button",{type:"button",class:"cmp-item",role,"data-item":"","aria-checked":checked==null?null:String(!!checked),disabled,
-    on:{click:()=>{if(close)close();onSelect&&onSelect();}}},
+  return h("button",{type:"button",class:"cmp-item"+(disabled?" cmp-item-muted":""),role,"data-item":"","aria-checked":checked==null?null:String(!!checked),"aria-disabled":disabled?"true":null,
+    on:{click:()=>{if(disabled)return;if(close)close();onSelect&&onSelect();}}},
     mark||(icon?ico(icon):null),
     h("span",{class:"cmp-item-txt"},h("span",{class:"cmp-item-title"},title,tag?h("span",{class:`cmp-tag ${tag}`},tag):null),hint?h("span",{class:"cmp-item-hint"},hint):null),
     checked?ico("check","cmp-check"):h("span",{class:"cmp-check"}));}
@@ -166,7 +174,7 @@ const modelBtn=h("button",{class:"cmp-chipbtn",type:"button"});const modelDd=pop
 const effortBtn=h("button",{class:"cmp-chipbtn",type:"button"});const effortDd=pop(effortBtn,buildEffort);
 const clockBtn=h("button",{class:"cmp-chipbtn",type:"button",title:"When it runs: a time or a trigger"});const clockDd=pop(clockBtn,buildClock,{align:"end"});clockDd.el.querySelector(".cmp-pmenu").classList.add("sched");
 const modeBtn=h("button",{class:"cmp-chipbtn",type:"button",title:"Delegation mode"});const modeDd=pop(modeBtn,buildMode,{align:"end"});
-const sendBtn=h("button",{class:"cmp-send",type:"button",on:{click:()=>st.responding&&!canSend()?stop():submit(false)}});
+const sendBtn=h("button",{class:"cmp-send",type:"button",on:{click:()=>(st.responding||busy(laneOf()))&&!canSend()?stop():submit(false)}});
 const bar=h("div",{class:"cmp-bar"},plusDd.el,fileIn,stDd.el,laneDd.el,provDd.el,modelDd.el,effortDd.el,h("span",{class:"cmp-grow"}),clockDd.el,modeDd.el,sendBtn);
 const drop=h("div",{class:"cmp-drop","aria-hidden":"true"},"Drop files to attach");
 const appsBtn=h("button",{type:"button",class:"cmp-apps-go"},ico("plug"),"Connect apps");
@@ -214,7 +222,7 @@ function buildApps(close){
       renderAll();
     };
     items.push(item({title:name,hint:attached?"Remove from brief":"Attach to brief",checked:attached,close,onSelect:toggle}));
-    if(status==="connected"&&(a.id==="reminders"||a.id==="calendar"||(window.SubwayChat&&window.SubwayChat.disconnectApp))){
+    if(status==="connected"&&(window.SubwayChat&&window.SubwayChat.disconnectApp)){
       items.push(item({title:`Disconnect ${name}`,hint:"Disconnect from Subway",close,onSelect:()=>{const idx=st.apps.findIndex(x=>x.id===a.id);if(idx>=0){st.apps.splice(idx,1);renderAll();}window.SubwayChat.disconnectApp(a.id).then(()=>{loadApps(true);}).catch(()=>loadApps(true));}}));
     }
   }
@@ -233,20 +241,45 @@ function buildPlus(close){const ins=s=>{ta.value+=(ta.value&&!ta.value.endsWith(
    item({icon:"plug",title:"MCP servers",hint:"Type + to pick servers the worker needs",close,onSelect:()=>ins("+")})];}
 function buildProviders(close){return[label("Provider"),...PROVIDERS.map(p=>item({mark:pmark(p),title:p.label,tag:p.tag,
   hint:`${p.models.length} model${p.models.length>1?"s":""}${p.id===st.prov?` · ${model().name}`:""}`,checked:p.id===st.prov,close,
-  onSelect:()=>{st.provPicked=true;if(p.id!==st.prov){st.prov=p.id;const m=p.models.find(x=>!x.tag)||p.models[0];st.model=m.id;if(st.effort)st.lastEffort=st.effort;st.effort=carryEffort(m,st.lastEffort);}saveSel();renderAll();modelDd.open();}}))];}
+  onSelect:()=>{st.provPicked=true;if(p.id!==st.prov){st.prov=p.id;const m=p.models.find(x=>!x.tag)||p.models[0];st.model=m.id;if(st.effort)st.lastEffort=st.effort;st.effort=carryEffort(m,st.lastEffort);}try{rememberProvPick(st.chat&&st.chat.id,st.prov,st.model,st.effort);}catch{}saveSel();renderAll();modelDd.open();}}))];}
 function buildModels(close){const p=prov();const list=h("div",{class:"cmp-pop-scroll"});
   const filter=p.models.length>4?h("input",{class:"cmp-filter",type:"search",placeholder:`Filter ${p.label} models`,"aria-label":"Filter models",autocomplete:"off"}):null;
   const fill=()=>{const q=filter?filter.value.trim().toLowerCase():"";const rows=p.models.filter(m=>!q||m.name.toLowerCase().includes(q)).map(m=>item({title:m.name,tag:m.tag,
     hint:[m.hint,effortSummary(m)].filter(Boolean).join(" · "),checked:m.id===st.model,close,
-    onSelect:()=>{if(st.effort)st.lastEffort=st.effort;st.effort=carryEffort(m,st.lastEffort);st.model=m.id;saveSel();renderAll();ta.focus();}}));
+    onSelect:()=>{if(st.effort)st.lastEffort=st.effort;st.effort=carryEffort(m,st.lastEffort);st.model=m.id;try{if(st.provPicked)rememberProvPick(st.chat&&st.chat.id,st.prov,st.model,st.effort);}catch{}saveSel();renderAll();ta.focus();}}));
     list.replaceChildren(...(rows.length?rows:[h("div",{class:"cmp-pop-empty"},"No model matches.")]));};
   if(filter){filter.addEventListener("input",fill);filter.addEventListener("keydown",e=>{if(e.key==="ArrowDown"){e.preventDefault();list.querySelector("[data-item]")?.focus();}});}
   fill();return[h("div",{class:"cmp-mlabel row"},pmark(p),p.label),filter,list];}
-function effortSummary(m){return m.efforts===null?"effort unknown, none sent":!m.efforts.length?"no effort setting":m.efforts.map(x=>elabel(x)).join(" · ");}
+function effortSummary(m){return m.fusion?"fusion":m.efforts===null?"effort unknown, none sent":!m.efforts.length?"no effort setting":m.efforts.map(x=>elabel(x)).join(" · ");}
+function fusionPairKey(s){return [s.lead,s.leadEffort,s.sidekick,s.sidekickEffort].join("|");}
+function parseFusionPair(k){if(typeof k!=="string")return null;const p=k.split("|");return p.length===4?{lead:p[0],leadEffort:p[1],sidekick:p[2],sidekickEffort:p[3]}:null;}
+function fusionDefault(f){const d=f&&f.default||{};return {lead:d.lead||"",leadEffort:d.leadEffort||"",sidekick:d.sidekick||"",sidekickEffort:d.sidekickEffort||""};}
+function fusionHas(f,sel){return !!(f&&f.pairs&&f.pairs[fusionPairKey(sel)]);}
+function fusionFirstForLead(f,lead,cur){
+  const pairs=f&&f.pairs||{},c=cur||{},keys=Object.keys(pairs);
+  const keep={lead,leadEffort:c.leadEffort,sidekick:c.sidekick,sidekickEffort:c.sidekickEffort};
+  if(fusionHas(f,keep))return keep;
+  for(const k of keys){const s=parseFusionPair(k);if(s&&s.lead===lead&&s.sidekick===c.sidekick&&s.sidekickEffort===c.sidekickEffort&&s.leadEffort===c.leadEffort)return s;}
+  for(const k of keys){const s=parseFusionPair(k);if(s&&s.lead===lead&&s.sidekick===c.sidekick&&s.sidekickEffort===c.sidekickEffort)return s;}
+  for(const k of keys){const s=parseFusionPair(k);if(s&&s.lead===lead)return s;}
+  const d=fusionDefault(f);return d.lead===lead?d:{lead,leadEffort:"",sidekick:"",sidekickEffort:""};
+}
+function fusionSel(m){const f=m&&m.fusion;if(!f)return null;const cur=parseFusionPair(st.effort);if(cur&&fusionHas(f,cur))return cur;const d=fusionDefault(f);return fusionHas(f,d)?d:(parseFusionPair(Object.keys(f.pairs||{})[0])||d);}
+function fusionLabel(m){const f=m&&m.fusion,s=fusionSel(m);if(!f||!s)return m?m.name:"Fusion";const ln=(f.leads||[]).find(x=>x.id===s.lead);const sn=(f.sidekicks||[]).find(x=>x.id===s.sidekick);return `Fusion · ${(ln&&ln.name)||s.lead} + ${(sn&&sn.name)||s.sidekick}`;}
 function buildEffort(close){const m=model(),p=prov();
+  if(m.fusion){const f=m.fusion,sel=fusionSel(m)||fusionDefault(f);
+    const setSel=(next)=>{const k=fusionPairKey(next);st.effort=k;st.lastEffort=k;st.effortNote="";try{if(st.provPicked)rememberProvPick(st.chat&&st.chat.id,st.prov,st.model,st.effort);}catch{}saveSel();renderAll();ta.focus();};
+    const leadOpts=(f.leads||[]).map(l=>{const valid=fusionHas(f,{...sel,lead:l.id})||Object.keys(f.pairs||{}).some(k=>k.startsWith(l.id+"|"));const next=valid?fusionFirstForLead(f,l.id,sel):null;return item({title:l.name,hint:valid?"":"Not offered with this lead",checked:sel.lead===l.id,disabled:!valid,close,onSelect:()=>{if(next)setSel(next);}});});
+    const leadObj=(f.leads||[]).find(x=>x.id===sel.lead)||(f.leads||[])[0];
+    const leadEffOpts=((leadObj&&leadObj.efforts)||[]).map(e=>{const next={...sel,leadEffort:e};const valid=fusionHas(f,next);return item({mark:bars((leadObj.efforts||[]).length,(leadObj.efforts||[]).indexOf(e)),title:elabel(e),hint:valid?((leadObj.effort_hints&&leadObj.effort_hints[e])||EFFORT_HINTS[e]):"Not offered with this lead",checked:sel.leadEffort===e,disabled:!valid,close,onSelect:()=>{if(valid)setSel(next);}});});
+    const skOpts=(f.sidekicks||[]).map(sk=>{let pick={...sel,sidekick:sk.id};if(!fusionHas(f,pick)){const k=Object.keys(f.pairs||[]).find(k=>{const s=parseFusionPair(k);return s&&s.lead===sel.lead&&s.leadEffort===sel.leadEffort&&s.sidekick===sk.id;});pick=k?parseFusionPair(k):pick;}const ok=fusionHas(f,pick);const priceHint=ok&&f.prices&&f.prices[(f.pairs||{})[fusionPairKey(pick)]];return item({title:sk.name,hint:ok?(priceHint||""):"Not offered with this lead",checked:sel.sidekick===sk.id,disabled:!ok,close,onSelect:()=>{if(ok)setSel(pick);}});});
+    const skObj=(f.sidekicks||[]).find(x=>x.id===sel.sidekick)||(f.sidekicks||[])[0];
+    const skEffOpts=((skObj&&skObj.efforts)||[]).map(e=>{const next={...sel,sidekickEffort:e};const valid=fusionHas(f,next);const pairId=valid?(f.pairs||{})[fusionPairKey(next)]:"";const priceHint=valid&&f.prices&&f.prices[pairId];return item({mark:bars((skObj.efforts||[]).length,(skObj.efforts||[]).indexOf(e)),title:elabel(e),hint:valid?(priceHint||((skObj.effort_hints&&skObj.effort_hints[e])||EFFORT_HINTS[e])):"Not offered with this lead",checked:sel.sidekickEffort===e,disabled:!valid,close,onSelect:()=>{if(valid)setSel(next);}});});
+    return [h("div",{class:"cmp-mlabel"},"Lead"),...leadOpts,h("div",{class:"cmp-mlabel"},"Lead effort"),...leadEffOpts,h("div",{class:"cmp-mlabel"},"Sidekick"),...skOpts,h("div",{class:"cmp-mlabel"},"Sidekick effort"),...skEffOpts,h("div",{class:"cmp-mfoot"},`From ${p.src}`)];
+  }
   if(m.efforts===null)return[label("Effort"),h("div",{class:"cmp-pop-empty"},`${p.label} hasn't reported effort levels for ${m.name}, so Subway sends none rather than guess (OpenCode rejects a level its model lacks).`)];
-  return[h("div",{class:"cmp-mlabel"},`Effort · ${m.name}`),...[...m.efforts].reverse().map(e=>item({mark:bars(m.efforts.length,m.efforts.indexOf(e)),title:elabel(e),hint:EFFORT_HINTS[e],checked:e===st.effort,close,
-    onSelect:()=>{st.effort=e;st.lastEffort=e;st.effortNote="";saveSel();renderAll();ta.focus();}})),
+  return[h("div",{class:"cmp-mlabel"},`Effort · ${m.name}`),...[...m.efforts].reverse().map(e=>item({mark:bars(m.efforts.length,m.efforts.indexOf(e)),title:elabel(e),hint:(m.effort_hints&&m.effort_hints[e])||EFFORT_HINTS[e],checked:e===st.effort,close,
+    onSelect:()=>{st.effort=e;st.lastEffort=e;st.effortNote="";try{if(st.provPicked)rememberProvPick(st.chat&&st.chat.id,st.prov,st.model,st.effort);}catch{}saveSel();renderAll();ta.focus();}})),
     h("div",{class:"cmp-mfoot"},`From ${p.src}`)];}
 function buildClock(close){return[schedulePanel(st.clock,w=>{st.clock=w;renderAll();ta.focus();},close)];}
 function buildMode(close){return[label("Delegation"),...MODES.map(m=>item({icon:m.i,title:m.label,hint:m.d,checked:st.mode===m.id,close,onSelect:()=>{st.mode=m.id;renderAll();ta.focus();}}))];}
@@ -407,7 +440,10 @@ function migrateQ(){let old=[];try{old=JSON.parse(localStorage.getItem(QKEY)||"[
 /* Steer a running worker: stacked for its next tool call, or recalled and redirected (POST /api/worker/instruct). */
 function instructWorker(t,text){const mode=st.steer==="recall"?"recall":"stack";live.textContent="Sending to "+t.id+".";
   fetch("/api/worker/instruct",{method:"POST",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify({worker_id:t.id,text,mode})})
-    .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);return d;})
+    .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);
+      const targetId=d.handoff_chat_id||d.chat_id||c.id;
+      if(window.SubwayChat && typeof window.SubwayChat.openManifestWindow==="function" && targetId) window.SubwayChat.openManifestWindow(targetId).catch(()=>{});
+      return d;})
     .then(()=>{const msg=mode==="recall"?`Recalled ${t.id} and redirected it.`:`Stacked for ${t.id}: delivered at its next tool call.`;showResult(msg);live.textContent=msg;})
     .catch(e=>{const msg=`Couldn't reach ${t.id}: ${e.message}`;showResult(msg);live.textContent=msg;});}
 SCq?.queue?.subscribe?.("*",setQueue);SCq?.subscribeList?.(nameLanes);
@@ -570,27 +606,48 @@ const dollarQ=()=>{const m=caretText().match(/(?:^|\s)\$([\w.:-]*)$/);return m?m
 const plusQ=()=>{const m=caretText().match(/(?:^|\s)\+([\w.:-]*)$/);return m?m[1].toLowerCase():null;};
 const MCPS=[];
 function loadMcps(){fetch("/api/mcp/hub/servers",{cache:"no-store"}).then(r=>r.ok?r.json():null).then(d=>{if(!d)return;MCPS.splice(0,MCPS.length,...(d.servers||[]).filter(x=>x&&x.key&&x.supported!==false));}).catch(()=>{});}
+const provCmds={key:null,list:[],provider:""};
+function provCmdChatId(){return(st.target&&st.target.kind==="chat"&&st.target.id)||(st.chat&&st.chat.id)||"";}
+function loadProvCmds(){const chat=provCmdChatId(),provId=st.prov||"",dir=(st.chat&&st.chat.project_dir)||"",key=`${chat}|${provId}|${dir}`;
+  if(provCmds.key===key)return;provCmds.key=key;provCmds.list=[];provCmds.provider=provId;
+  const qs=new URLSearchParams({chat});if(!chat&&provId)qs.set("provider",provId);if(!chat&&dir)qs.set("project",dir);
+  fetch(`/api/slash_commands?${qs}`,{cache:"no-store"}).then(r=>r.ok?r.json():null).then(d=>{if(!d||provCmds.key!==key)return;
+    provCmds.provider=String(d.provider||provId||"");provCmds.list=Array.isArray(d.commands)?d.commands.filter(c=>c&&c.name):[];
+    if(slashQ()!==null&&typeof renderMenu==="function")renderMenu();}).catch(()=>{});}
 const hashQ=()=>{const m=caretText().match(/(?:^|\s)#([\w./-]*)$/);return m?m[1].toLowerCase():null;};
-function suggestions(){const sq=slashQ();if(sq!==null)return COMMANDS.filter(c=>c.label.toLowerCase().includes(sq)).map(c=>({kind:"command",c,label:c.label,sub:c.d,i:c.i}));
-  const dq=dollarQ();if(dq!==null)return SKILLS.filter(k=>k.name.toLowerCase().includes(dq)&&!st.skills.includes(k.name)).slice(0,20).map(k=>({kind:"skill",label:k.name,sub:k.description||"Skill",i:"magic-wand"}));
+function suggestions(){const sq=slashQ();if(sq!==null){loadProvCmds();return[...COMMANDS.filter(c=>c.label.toLowerCase().includes(sq)).map(c=>({kind:"command",c,label:c.label,sub:c.d,i:c.i})),...(provCmds.list||[]).filter(c=>String(c.name||"").toLowerCase().includes(sq)).map(c=>({kind:"pcmd",label:c.name,sub:c.description||"",i:c.route?"arrow-square-out":"terminal",c}))];}
+  const dq=dollarQ();if(dq!==null)return SKILLS.filter(k=>k.name.toLowerCase().includes(dq)&&!st.skills.includes(k.name)).map(k=>({kind:"skill",label:k.name,sub:k.description||"Skill",i:"magic-wand"}));
   const pq=plusQ();if(pq!==null)return MCPS.filter(x=>`${x.key} ${x.name||""}`.toLowerCase().includes(pq)&&!st.needs.includes(x.key)).slice(0,20).map(x=>({kind:"mcp",id:x.key,label:x.name||x.key,sub:[x.transport,(x.owners||[]).join(", ")].filter(Boolean).join(" · ")||"MCP server",i:"plug"}));
   const hq=hashQ();if(hq!==null)wantFiles(hq);if(hq!==null)return FILES.filter(f=>f.path.includes(hq)).map(f=>({kind:"file",label:f.path,sub:`${f.lines} lines${f.locked?` · locked by ${f.locked}`:""}`,i:f.locked?"lock-simple":"file",f}));
   const aq=atQ();if(aq===null)return[];
   return[...WORKERS.filter(w=>`${w.id} ${w.role}`.toLowerCase().includes(aq)).map(w=>({kind:"worker",id:w.id,label:w.role,sub:`${w.id} · ${w.sub}`,i:"robot"})),
     ...chatList().filter(c=>`${c.id} ${c.title}`.toLowerCase().includes(aq)).map(c=>({kind:"chat",id:c.id,label:c.title,sub:`${c.id} · ${c.sub}`,i:"chat-circle"}))];}
 let sugs=[];
+const capWord=s=>{const t=String(s||"provider");return t.charAt(0).toUpperCase()+t.slice(1);};
 function renderMenu(){sugs=suggestions();const open=sugs.length>0&&!st.menuDismissed;cmdMenu.hidden=!open;ta.setAttribute("aria-expanded",String(open));
   if(!open){ta.removeAttribute("aria-activedescendant");return;}st.menuIdx=Math.min(st.menuIdx,sugs.length-1);
-  const group=sugs[0].kind==="command"?"Commands":sugs[0].kind==="file"?"Code packets":"Targets";
-  listbox.replaceChildren(label(group),...sugs.map((s,i)=>h("div",{class:"cmp-opt",role:"option",id:`cmpSug${i}`,"aria-selected":String(i===st.menuIdx),
-    on:{pointerenter:()=>{st.menuIdx=i;renderMenu();},pointerdown:e=>{e.preventDefault();pickSug(s);}}},
-    ico(s.i),h("span",{class:"cmp-item-txt"},h("span",{class:"cmp-item-title"},s.kind==="command"?h("span",{class:"cmp-slash"},"/"):null,s.label),h("span",{class:"cmp-item-hint"},s.sub)),
-    s.kind==="worker"?h("span",{class:"cmp-tag"},"steer"):s.kind==="chat"?h("span",{class:"cmp-tag"},"mail"):null)));
+  const pGroup=`${capWord(provCmds.provider||st.prov)} commands`;
+  const group=sugs[0].kind==="command"?"Commands":sugs[0].kind==="pcmd"?pGroup:sugs[0].kind==="file"?"Code packets":sugs[0].kind==="skill"?"Skills":sugs[0].kind==="mcp"?"MCP":"Targets";
+  const rows=[label(group)];let pcmdHeaded=sugs[0].kind==="pcmd";
+  sugs.forEach((s,i)=>{if(s.kind==="pcmd"&&!pcmdHeaded){rows.push(label(pGroup));pcmdHeaded=true;}
+    const hint=s.kind==="pcmd"&&s.c&&s.c.route?(s.sub?`${s.sub} · opens in HUD`:"opens in HUD"):s.sub;
+    rows.push(h("div",{class:"cmp-opt",role:"option",id:`cmpSug${i}`,"aria-selected":String(i===st.menuIdx),
+      on:{pointerenter:()=>{st.menuIdx=i;renderMenu();},pointerdown:e=>{e.preventDefault();pickSug(s);}}},
+      ico(s.i),h("span",{class:"cmp-item-txt"},h("span",{class:"cmp-item-title"},(s.kind==="command"||s.kind==="pcmd")?h("span",{class:"cmp-slash"},"/"):null,s.label),h("span",{class:"cmp-item-hint"},hint)),
+      s.kind==="worker"?h("span",{class:"cmp-tag"},"steer"):s.kind==="chat"?h("span",{class:"cmp-tag"},"mail"):null));});
+  listbox.replaceChildren(...rows);
   ta.setAttribute("aria-activedescendant",`cmpSug${st.menuIdx}`);}
 function cut(re,rep=""){const at=ta.selectionStart??ta.value.length;const before=ta.value.slice(0,at).replace(re,m=>(/^\s/.test(m)?m[0]:"")+rep);ta.value=before+ta.value.slice(at);ta.setSelectionRange(before.length,before.length);}
+const PCMD_HASH={mcp:"#settings/mcp",models:"#settings",settings:"#settings",providers:"#settings/providers"};
 function pickSug(s){if(s.kind==="skill"){cut(/(?:^|\s)\$[\w.:-]*$/);if(!st.skills.includes(s.label))st.skills.push(s.label);st.menuIdx=0;autosize();renderAll();ta.focus();return;}
   if(s.kind==="mcp"){cut(/(?:^|\s)\+[\w.:-]*$/);if(!st.needs.includes(s.id))st.needs.push(s.id);st.menuIdx=0;autosize();renderAll();ta.focus();return;}
   if(s.kind==="command"){ta.value="";setCommand(s.c.id);return;}
+  if(s.kind==="pcmd"){const c=s.c||{};st.menuIdx=0;
+    if(c.route){ta.value="";st.menuDismissed=true;autosize();renderAll();
+      if(c.route==="chat-settings")window.dispatchEvent(new CustomEvent("subway:open-sheet",{detail:{kind:"settings"}}));
+      else if(PCMD_HASH[c.route])location.hash=PCMD_HASH[c.route];
+      return;}
+    ta.value="/"+c.name+" ";ta.setSelectionRange(ta.value.length,ta.value.length);st.menuDismissed=true;autosize();renderAll();ta.focus();return;}
   if(s.kind==="file"){cut(/(?:^|\s)#[\w./-]*$/,`#${s.f.path}:1-40 `);}
   else{cut(/(?:^|\s)@[\w.-]*$/);setTarget({kind:s.kind,id:s.id,label:s.label});}
   st.menuIdx=0;autosize();renderAll();ta.focus();}
@@ -631,21 +688,23 @@ function renderTray(){const kids=[];
   st.needs.forEach((k,i)=>kids.push(h("li",{class:"cmp-chip cmd"},h("span",{class:"cmp-slash"},"+"),k,h("button",{type:"button",class:"cmp-chip-x","aria-label":`Remove MCP server ${k}`,on:{click:()=>{st.needs.splice(i,1);renderAll();ta.focus();}}},ico("x")))));
   st.apps.forEach((a,i)=>kids.push(h("li",{class:"cmp-chip cmd"},h("span",{class:"cmp-slash"},"@"),a.name,h("button",{type:"button",class:"cmp-chip-x","aria-label":`Remove app ${a.name}`,on:{click:()=>{st.apps.splice(i,1);renderAll();ta.focus();}}},ico("x")))));
   st.files.forEach((f,i)=>{const thumb=h("span",{class:"cmp-thumb"});
-    if(f.preview)thumb.append(h("img",{alt:"",src:f.preview,width:"32",height:"32"}));else thumb.append(ico("file"));
+    if(f.preview){const openPreview=e=>{e.stopPropagation();const imgs=st.files.filter(x=>x.preview);const idx=imgs.indexOf(f);if(window.SubwayLightbox&&idx!==-1)window.SubwayLightbox.open(imgs.map(x=>({src:x.preview,name:x.name})),idx);};
+      thumb.append(h("img",{alt:"",src:f.preview,width:"32",height:"32",role:"button",tabindex:"0","aria-label":`Preview ${f.name}`,style:"cursor:pointer",on:{click:openPreview,keydown:e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();openPreview(e);}}}}));}else thumb.append(ico("file"));
     kids.push(h("li",{class:"cmp-chip file"+(f.uploading?" cmp-chip-up":"")+(f.err?" cmp-chip-err":""),title:f.err||""},thumb,h("span",{class:"cmp-chip-txt"},h("span",{class:"cmp-chip-name"},f.name),h("span",{class:"cmp-chip-sub"},f.uploading?"Uploading…":f.err?size(f.size):size(f.size))),
       h("button",{type:"button",class:"cmp-chip-x","aria-label":`Remove ${f.name}`,on:{click:()=>{if(f.preview)URL.revokeObjectURL(f.preview);st.files.splice(i,1);renderAll();ta.focus();}}},ico("x"))));});
   trayList.replaceChildren(...kids);trayList.hidden=!kids.length;}
-function renderBar(){const p=prov(),m=model(),hide=!!st.target;
+function renderBar(){const p=prov(),m=model(),hide=!!st.target;const fname=m.fusion?fusionLabel(m):m.name;
   provBtn.replaceChildren(pmark(p),h("span",{class:"cmp-lbl"},p.label),ico("caret-down","cmp-chev"));provBtn.setAttribute("aria-label",`Provider: ${p.label}. Change`);
-  modelBtn.replaceChildren(h("span",{class:"cmp-lbl"},m.name),ico("caret-down","cmp-chev"));modelBtn.setAttribute("aria-label",`Model: ${m.name}. Change`);
+  modelBtn.replaceChildren(h("span",{class:"cmp-lbl"},fname),ico("caret-down","cmp-chev"));modelBtn.setAttribute("aria-label",`Model: ${fname}. Change`);
   provDd.el.hidden=modelDd.el.hidden=hide;
-  effortDd.el.hidden=hide||(Array.isArray(m.efforts)&&!m.efforts.length);
-  if(!effortDd.el.hidden){if(m.efforts===null){effortBtn.replaceChildren(ico("lightning"),h("span",{class:"cmp-lbl"},"Effort not sent"));effortBtn.classList.add("muted");effortBtn.setAttribute("aria-label",`Effort: not sent, ${m.name} levels unknown`);}
+  effortDd.el.hidden=hide||(!m.fusion&&(Array.isArray(m.efforts)&&!m.efforts.length));
+  if(!effortDd.el.hidden){if(m.fusion){const s=parseFusionPair(st.effort)||fusionDefault(m.fusion);effortBtn.classList.remove("muted");effortBtn.replaceChildren(h("span",{class:"cmp-lbl"},`Lead ${s.leadEffort||""} + Sidekick ${s.sidekickEffort||""}`.trim()));effortBtn.setAttribute("aria-label",`Fusion: lead ${s.leadEffort||""} + sidekick ${s.sidekickEffort||""}. Change`.replace(/\s+\./g,"."));}
+    else if(m.efforts===null){effortBtn.replaceChildren(ico("lightning"),h("span",{class:"cmp-lbl"},"Effort not sent"));effortBtn.classList.add("muted");effortBtn.setAttribute("aria-label",`Effort: not sent, ${m.name} levels unknown`);}
     else{effortBtn.classList.remove("muted");effortBtn.replaceChildren(bars(m.efforts.length,m.efforts.indexOf(st.effort)),h("span",{class:"cmp-lbl"},elabel(st.effort)));effortBtn.setAttribute("aria-label",`Effort: ${elabel(st.effort)}. Change`);}}
   const cl=st.clock.kind==="now"?"Now":whenLabel(st.clock);
   clockBtn.replaceChildren(ico(st.clock.kind==="now"?"clock":whenIcon(st.clock)),h("span",{class:"cmp-lbl"},cl));clockBtn.setAttribute("aria-label",`Runs: ${cl}. Change`);clockDd.el.hidden=hide;
   const md=MODES.find(x=>x.id===st.mode);modeBtn.replaceChildren(ico(md.i),h("span",{class:"cmp-lbl"},md.label));modeBtn.setAttribute("aria-label",`Mode: ${md.label}. Change`);modeDd.el.hidden=hide;
-  const can=canSend(),worker=st.target&&st.target.kind==="worker",penWait=can&&!worker&&st.penHeldElsewhere,sched=can&&st.clock.kind!=="now"&&!worker&&!penWait,queueing=can&&!sched&&!worker&&!penWait&&busy(laneOf()),stopping=st.responding&&!can;
+  const can=canSend(),worker=st.target&&st.target.kind==="worker",penWait=can&&!worker&&st.penHeldElsewhere,sched=can&&st.clock.kind!=="now"&&!worker&&!penWait,queueing=can&&!sched&&!worker&&!penWait&&busy(laneOf()),stopping=(st.responding||busy(laneOf()))&&!can;
   sendBtn.dataset.state=stopping?"stop":penWait?"waiting":can?"ready":"idle";sendBtn.disabled=!(stopping||can);sendBtn.classList.toggle("wide",sched||queueing||penWait);
   sendBtn.replaceChildren(...(stopping?[h("span",{class:"cmp-stop-sq"})]:penWait?[ico("hourglass"),"waiting for pen"]:sched?[ico("calendar"),"Schedule"]:queueing?[ico("list-plus"),"Queue"]:[ico("arrow-up")]));
   const penLbl=`Waiting for pen (${st.penHolder||"other device"})`;
@@ -675,7 +734,8 @@ function showResult(t){resSum.textContent=t.split("\n")[0];resBody.textContent=t
 /* ---------- send (demo) ---------- */
 function submit(now){if(!canSend())return;const t=st.target,c=st.command,p=prov(),m=model(),n=lines(),lane=laneOf(),worker=t&&t.kind==="worker";
   const text=ta.value.trim()||(c?`/${c.id}`:`${st.files.length} attachment${st.files.length>1?"s":""}`);
-  const clear=()=>{ta.value="";st.files=[];st.skills=[];st.needs=[];st.apps=[];st.command=null;autosize();};
+  const clear=()=>{histPush(ta.value);ta.value="";st.files=[];st.skills=[];st.needs=[];st.apps=[];st.command=null;autosize();undoReset();};
+  if(!c&&st.mode!=="dry"){const pd=parseDirectives(ta.value);if(pd.directives.length){sendDirectives(pd.directives,ok=>{if(ok){ta.value=pd.rest;autosize();if(pd.rest)submit(now);else clear();}});return;}}
   if(c&&(c.id==="principal"||c.id==="initiator")){const arg=(ta.value.trim().replace(/^\/(principal|initiator)\s*/,"")||(c.id==="principal"&&st.principal?st.principal.id:"")).trim();const th=threadId();
     if(!arg||!th){window.toast?.(!th?"Pick a chat first":`Usage: /${c.id} <chat>`);return;}
     const body=c.id==="principal"?{thread:th,principal_id:arg}:{thread:th,initiator_id:arg};
@@ -684,7 +744,11 @@ function submit(now){if(!canSend())return;const t=st.target,c=st.command,p=prov(
   /* Scheduled, or the chat is mid-turn: it waits on the server instead (⌘↵ sends now). */
   if(!worker&&!c&&st.mode!=="dry"&&!(st.chat&&st.chat.fresh)){const ql=st.chat?st.chat.id:lane;
     if(st.clock.kind!=="now"){enqueue(text,ql,st.clock);st.clock={kind:"now"};clear();renderAll();return;}
-    if(ql!=="here"&&busy(ql)&&!now){enqueue(text,ql);clear();renderAll();return;}}
+    if(ql!=="here"&&busy(ql)&&!now){enqueue(text,ql);clear();renderAll();return;}
+    /* ⌘↵ while it is mid-turn: end that turn first, then send. A turn Subway cannot end says why and the note still goes. */
+    if(ql!=="here"&&busy(ql)&&now&&!st.cutting){st.cutting=true;live.textContent="Stopping the current run…";
+      endTurn(ql).then(d=>{if(!d.stopped&&d.reason&&d.reason!=="nothing running")showResult(d.reason);},e=>showResult(`Stop failed: ${e.message}`))
+        .finally(()=>{try{submit(true);}finally{st.cutting=false;}});return;}}
   if(!worker&&st.penHeldElsewhere&&!now){st.queue.push({id:"pen-"+Date.now(),text,lane,when:{kind:"next"},penQueued:true});clear();renderAll();return;}
   if(st.chat&&!c&&st.mode!=="dry"){
     if(st.chat.fresh){
@@ -693,7 +757,10 @@ function submit(now){if(!canSend())return;const t=st.target,c=st.command,p=prov(
       const label=st.chat.srcLabel||st.chat.source||"chat";
       st.responding=true;live.textContent="Starting new "+label+" chat.";renderAll();
       fetch("/api/chat/new",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({provider:st.prov,model:st.model||"",effort:st.effort||"",text:t2,project_dir:(st.chat&&st.chat.project_dir)||"",no_folder:!(st.chat&&st.chat.project_dir)})})
-        .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);return d;})
+        .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);
+      const targetId=d.handoff_chat_id||d.chat_id||c.id;
+      if(window.SubwayChat && typeof window.SubwayChat.openManifestWindow==="function" && targetId) window.SubwayChat.openManifestWindow(targetId).catch(()=>{});
+      return d;})
         .then(d=>{const chatId=d.chat_id||d.session_id||d.sid||"";
           showResult(`Started new ${label} chat.`);live.textContent="New "+label+" chat.";
           document.dispatchEvent(new CustomEvent("composer:sent",{detail:{chat:chatId,chat_id:chatId,method:"new",provider:st.prov||"",model:st.model||""}}));
@@ -719,6 +786,7 @@ function cmdResult(label,r){const ok=r&&r.ok!==false&&!r.error;const msg=ok?`${l
 function cmdPost(path,body){return fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})
   .then(async r=>{const d=await r.json().catch(()=>({}));return r.ok?{ok:true,...(typeof d==="object"&&d?d:{result:String(d)})}:{ok:false,error:d.error||d.message||`HTTP ${r.status}`};})
   .catch(e=>({ok:false,error:String(e&&e.message||e)}));}
+let rewinding=false;
 function runCommand(c,text){const arg=String(text||"").replace(new RegExp(`^/${c.id}\\s*`),"").trim();
   const chat=(st.target&&st.target.kind==="chat")?{id:st.target.id,source:st.target.source||laneSrc[st.target.id]||""}:(st.chat?{id:st.chat.id,source:st.chat.source||""}:null);
   const needChat=()=>{if(!chat){showResult(`Pick a chat with @ (or open one) for /${c.id}.`);return false;}return true;};
@@ -731,30 +799,172 @@ function runCommand(c,text){const arg=String(text||"").replace(new RegExp(`^/${c
       SCq.queue.add(chat.id,{text:arg,source:chat.source}).then(r=>cmdResult(`Mail to ${laneLabel(chat.id)}`,r&&r.ok?{ok:true,result:"queued for delivery"}:r));return;}
     case"claim":{const [fp,...rest]=arg.split(/\s+/);if(!fp){showResult("Usage: /claim <path> <why>");return;}
       cmdPost("/api/claim",{filepath:fp,purpose:rest.join(" ")||"Composer claim",duration:300}).then(r=>cmdResult(`Claim ${fp}`,r));return;}
-    case"rewind":{if(!needChat())return;const tid=arg||turnId();if(!tid){showResult("No checkpoint found in this chat yet.");return;}
-      SCq.fork(chat.id,tid,"","").then(r=>{const d=(r&&r.data)||{};cmdResult("Rewind",r&&r.ok?{ok:true,result:`forked at ${tid}${d.id||d.chat_id?` → ${d.id||d.chat_id}`:""}`}:r);});return;}
+    case"rewind":{if(!needChat())return;
+      /* /rewind [turn id] [first message]: forks onto the composer's picked provider (the chat's own when Auto),
+         sending the rest of the line as the fork's first message, like the message menu's Fork. */
+      const x=SCq.get(chat.id)||{},known=new Set((x.turns||(x.d&&x.d.turns)||[]).map(t=>String((t&&(t.tid||t.id||t.uuid))||"")).filter(Boolean));
+      const [first,...rest]=arg.split(/\s+/);const hasTid=!!first&&known.has(first);const tid=hasTid?first:turnId();
+      if(!tid){showResult("No checkpoint found in this chat yet.");return;}
+      const msg=(hasTid?rest.join(" "):arg).trim()||"Continue from here.";const prov=st.prov&&st.prov!=="auto"?st.prov:(chat.source||"");
+      if(rewinding){showResult("A rewind is already running…");return;}rewinding=true;
+      Promise.resolve().then(()=>SCq.fork(chat.id,tid,prov,msg)).catch(e=>({ok:false,error:String(e&&e.message||e)})).then(r=>{rewinding=false;const d=(r&&r.data)||{};
+        cmdResult("Rewind",r&&r.ok?{ok:true,result:`forked at ${tid}${d.provider?` on ${d.provider}`:""}${d.method?` (${d.method})`:""}${d.id||d.chat_id?` → ${d.id||d.chat_id}`:""}`}:r);});return;}
     case"compact":{if(!needChat())return;SCq.compact(chat.id).then(r=>cmdResult("Compact",r&&r.ok?{ok:true,result:"thread folded into highlights"}:r));return;}
     case"export":{const th=threadId();if(!th){showResult("Open a chat to export its thread.");return;}const fmt=["md","json","patch"].includes(arg)?arg:"md";
       fetch(`/api/composer/thread_export?thread=${encodeURIComponent(th)}&format=${fmt}`,{cache:"no-store"}).then(async r=>{if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error(d.error||`HTTP ${r.status}`);}return r.blob();})
         .then(b=>{const a=h("a",{href:URL.createObjectURL(b),download:`thread-${String(th).slice(0,8)}.${fmt}`});document.body.append(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},0);cmdResult("Export",{ok:true,result:`${fmt} downloaded`});})
         .catch(e=>cmdResult("Export",{ok:false,error:e.message}));return;}
     default:showResult(`/${c.id} has no handler.`);}}
-function stop(){st.responding=false;showResult("Stopped waiting here. Anything already sent keeps running; stop a worker from its card.");
-  live.textContent="Stopped.";renderAll();ta.focus();}
+/* Stop ends the turn Subway started for this chat (headless run). Turns in the provider's own app are stopped there. */
+function endTurn(lane){return fetch("/api/chat/stop",{method:"POST",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:lane})})
+    .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||`HTTP ${r.status}`);return d;});}
+function stop(){const lane=laneOf();st.responding=false;
+  if(lane==="here"){showResult("Stopped waiting here. Stop a worker from its card.");live.textContent="Stopped.";renderAll();ta.focus();return;}
+  st.paused.add(lane);live.textContent="Stopping…";renderAll();
+  endTurn(lane)
+    .then(d=>{const msg=d.stopped?`Stopped ${laneLabel(lane)}. Queued notes are paused.`:(d.reason||"Nothing was running.");showResult(msg);live.textContent=d.stopped?"Stopped.":msg;})
+    .catch(e=>{showResult(`Stop failed: ${e.message}`);live.textContent="Stop failed.";})
+    .finally(()=>{renderAll();ta.focus();});}
 
+/* ---------- sent-message history ----------
+   Up on the first line recalls earlier sent messages, Down on the last line walks forward and
+   finally restores the draft, like a terminal. Kept per browser (a convenience, may be empty). */
+const HIST_KEY="subway.composer.history",HIST_MAX=50;
+const hist={list:(()=>{try{const v=JSON.parse(localStorage.getItem(HIST_KEY)||"[]");return Array.isArray(v)?v.filter(x=>typeof x==="string"):[];}catch{return[];}})(),at:-1,draft:""};
+function histPush(text){const t=String(text||"").trim();hist.at=-1;hist.draft="";if(!t)return;
+  hist.list=hist.list.filter(x=>x!==t);hist.list.push(t);if(hist.list.length>HIST_MAX)hist.list=hist.list.slice(-HIST_MAX);
+  try{localStorage.setItem(HIST_KEY,JSON.stringify(hist.list));}catch{}}
+function histKey(e){if(e.key!=="ArrowUp"&&e.key!=="ArrowDown")return false;
+  if(e.metaKey||e.ctrlKey||e.altKey||e.shiftKey||!hist.list.length)return false;
+  const a=ta.selectionStart,b=ta.selectionEnd;if(a==null||a!==b)return false;
+  const up=e.key==="ArrowUp";
+  if(up&&ta.value.slice(0,a).includes("\n"))return false;       // not on the first line: move the caret
+  if(!up&&(hist.at<0||ta.value.slice(a).includes("\n")))return false; // not browsing, or not on the last line
+  if(up&&hist.at<0)hist.draft=ta.value;
+  const n=hist.list.length,next=up?(hist.at<0?n-1:Math.max(0,hist.at-1)):hist.at+1;
+  e.preventDefault();e.stopImmediatePropagation();
+  if(!up&&next>=n){hist.at=-1;ta.value=hist.draft;}else{hist.at=next;ta.value=hist.list[next];}
+  const end=up?0:ta.value.length;ta.setSelectionRange(end,end);autosize();pillIn.value=ta.value;renderAll();return true;}
 /* ---------- input ---------- */
-ta.addEventListener("input",()=>{st.menuDismissed=false;st.menuIdx=0;autosize();renderAll();pillIn.value=ta.value;});
+ta.addEventListener("input",()=>{hist.at=-1;st.menuDismissed=false;st.menuIdx=0;autosize();renderAll();pillIn.value=ta.value;});
 ta.addEventListener("click",()=>renderMenu());
 ta.addEventListener("keydown",e=>{if(e.isComposing)return;
   if(!cmdMenu.hidden&&sugs.length){
     if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();st.menuIdx=(st.menuIdx+(e.key==="ArrowDown"?1:-1)+sugs.length)%sugs.length;renderMenu();return;}
     if(e.key==="Enter"||e.key==="Tab"){e.preventDefault();pickSug(sugs[st.menuIdx]);return;}
     if(e.key==="Escape"){e.preventDefault();st.menuDismissed=true;renderMenu();return;}}
+  if(histKey(e))return;
   if(e.key==="Enter"&&(e.metaKey||e.ctrlKey)&&st.target&&st.target.kind==="worker"){e.preventDefault();st.steer="recall";submit();return;}
   if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();submit(e.metaKey||e.ctrlKey);}
-  else if(e.key==="Escape"){e.preventDefault();st.responding?stop():close();}
+  else if(e.key==="Escape"){e.preventDefault();(st.responding||busy(laneOf()))?stop():close();}
   else if(e.key==="Backspace"&&!ta.value&&ta.selectionStart===0){if(st.command){e.preventDefault();st.command=null;renderAll();}else if(st.target){e.preventDefault();setTarget(null);}}});
-ta.addEventListener("paste",e=>{const cf=e.clipboardData.files;
+/* VS Code webview: the HUD is an iframe inside the extension's webview, and VS Code's Cmd/Ctrl+V never
+   reaches it, so no paste event fires. When the shortcut gives no paste event, read the clipboard
+   directly (images and text), else ask the extension host for its clipboard text. */
+const inWebview=(()=>{try{const a=location.ancestorOrigins;return window.top!==window&&!!a&&[...a].some(o=>String(o).startsWith("vscode-webview"));}catch(_){return false;}})();
+let pasteSeen=false;const clipAsks=new Map();
+function insertPlain(text){if(!text)return;const v=String(text);
+  const s0=ta.selectionStart??ta.value.length,s1=ta.selectionEnd??s0;
+  try{ta.focus();ta.setSelectionRange(s0,s1);}catch(_){}
+  let ok=false;try{ok=typeof document.execCommand==="function"&&document.execCommand("insertText",false,v);}catch(_){ok=false;}
+  if(!ok){ta.setRangeText(v,s0,s1,"end");}
+  ta.dispatchEvent(new Event("input",{bubbles:true}));}
+function askClipboard(image,win){try{const id=Math.random().toString(36).slice(2);clipAsks.set(id,typeof win==="function"?win:null);
+  window.parent.postMessage({type:"subway-clipboard-read",id,image:!!image},(location.ancestorOrigins&&location.ancestorOrigins[0])||"*");}catch(_){}}
+function clipboardImageFile(d){try{const bin=atob(String(d.data||""));if(!bin)return null;
+  const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);
+  return new File([u],String(d.name||"pasted.png"),{type:String(d.mime||"image/png")});}catch(_){return null;}}
+function fallbackPaste(){
+  /* Race the in-webview navigator clipboard (can hang on a permission prompt) against the extension
+     host's OS clipboard read. First image wins; a second result is ignored by the shared done flag and
+     clipAsks ids. Host text is only inserted when neither path produced an image or text. */
+  let done=false;const win=()=>{if(done)return false;done=true;win._done=true;return true;};win._done=false;
+  askClipboard(true,win);  /* ask host at the same time as the local read */
+  const local=(async()=>{try{if(!navigator.clipboard||!navigator.clipboard.read)return null;
+    const read=Promise.race([navigator.clipboard.read(),new Promise(r=>setTimeout(()=>r(null),150))]);
+    const items=await read;if(!items)return null;
+    const files=[];let text="";
+    for(const it of items){const img=(it.types||[]).find(t=>t.startsWith("image/"));
+      if(img){const b=await it.getType(img);files.push(new File([b],"pasted."+(img.split("/")[1]||"png"),{type:img}));}
+      else if(!text&&(it.types||[]).includes("text/plain"))text=await(await it.getType("text/plain")).text();}
+    return{files,text};}catch(_){return null;}})();
+  local.then(r=>{if(!r||done)return;
+    if(r.files.length){if(win())addFiles(r.files);}
+    else if(r.text){if(win())insertPlain(r.text);}});}  /* the webview clipboard is text-only, so the host reads OS images first */
+/* Copy/cut in the webview: Cmd/Ctrl+C anywhere on the page (and Cmd/Ctrl+X in a text field) never reach the
+   iframe, so when no native copy/cut event follows, write the selection ourselves, else through the extension. */
+if(inWebview){
+  let copySeen=false;
+  const selText=()=>{const a=document.activeElement;
+    if(a&&(a.tagName==="TEXTAREA"||(a.tagName==="INPUT"&&/^(text|search|url|email|tel|)$/i.test(a.type||"")))&&a.selectionStart!=null)
+      return{el:a,text:a.value.slice(a.selectionStart,a.selectionEnd)};
+    return{el:null,text:String(window.getSelection?window.getSelection():"")};};
+  const writeClip=text=>{const viaHost=()=>{try{window.parent.postMessage({type:"subway-clipboard-write",text},(location.ancestorOrigins&&location.ancestorOrigins[0])||"*");}catch(_){}};
+    try{navigator.clipboard.writeText(text).catch(viaHost);}catch(_){viaHost();}};
+  document.addEventListener("copy",()=>{copySeen=true;},true);
+  document.addEventListener("cut",()=>{copySeen=true;},true);
+  document.addEventListener("keydown",e=>{const k=String(e.key).toLowerCase();
+    if(!(e.metaKey||e.ctrlKey)||e.altKey||(k!=="c"&&k!=="x"))return;
+    const sel=selText();if(!sel.text)return;if(k==="x"&&!sel.el)return;
+    copySeen=false;setTimeout(()=>{if(copySeen)return;writeClip(sel.text);
+      if(k==="x"&&sel.el){sel.el.focus();if(!document.execCommand("delete")){sel.el.setRangeText("",sel.el.selectionStart,sel.el.selectionEnd,"end");sel.el.dispatchEvent(new Event("input",{bubbles:true}));}}},80);},true);
+}
+if(inWebview){
+  window.addEventListener("message",e=>{const d=e.data||{};
+    if(e.source!==window.parent||!clipAsks.has(d.id))return;
+    const win=clipAsks.get(d.id);clipAsks.delete(d.id);
+    const claim=()=>!win||win();
+    if(d.type==="subway-clipboard-image"){
+      const f=d.data?clipboardImageFile(d):null;
+      if(f){if(claim())addFiles([f]);return;}
+      if(!win||!win._done)askClipboard(false,win);return;}
+    if(d.type!=="subway-clipboard-text")return;
+    if(d.text&&claim())insertPlain(d.text);});
+  ta.addEventListener("keydown",e=>{if((e.metaKey||e.ctrlKey)&&!e.altKey&&String(e.key).toLowerCase()==="v"){
+    pasteSeen=false;setTimeout(()=>{if(!pasteSeen)fallbackPaste();},80);}});
+  /* Arrow keys: the suggestion menu only owns them while it is visible with items. Otherwise, if the
+     host swallowed the key (no caret change), move one line ourselves. */
+  ta.addEventListener("keydown",e=>{if(e.key!=="ArrowUp"&&e.key!=="ArrowDown")return;
+    if(e.metaKey||e.ctrlKey||e.altKey||e.shiftKey)return;
+    if(!cmdMenu.hidden&&sugs.length)return;
+    const pos=ta.selectionStart;if(pos==null||pos!==ta.selectionEnd)return;
+    const dir=e.key==="ArrowUp"?-1:1;
+    setTimeout(()=>{if(ta.selectionStart!==pos||ta.selectionEnd!==pos)return;
+      const lines=ta.value.split("\n");let row=-1,rowStart=0;
+      for(let i=0,at=0;i<lines.length;i++){if(pos<=at+lines[i].length){row=i;rowStart=at;break;}at+=lines[i].length+1;}
+      if(row<0)return;const nr=row+dir;if(nr<0||nr>=lines.length)return;
+      let off=0;for(let i=0;i<nr;i++)off+=lines[i].length+1;
+      const np=off+Math.max(0,Math.min(pos-rowStart,lines[nr].length));
+      ta.setSelectionRange(np,np);},60);});}
+/* Grouped undo: the composer keeps its own undo stack so Cmd/Ctrl+Z steps back a word, a paste or a
+   replaced selection at a time rather than one character (the webview host can also swallow the keys, and
+   programmatic value changes break the browser's own stack). A new group starts after a pause, on a
+   whitespace boundary, when typing switches between inserting and deleting, or when a selection is replaced. */
+const undoSt={stack:[{v:ta.value,a:0,b:0}],i:0,t:0,kind:"",applying:false,pre:null};
+function undoSnap(){return{v:ta.value,a:ta.selectionStart??ta.value.length,b:ta.selectionEnd??ta.value.length};}
+function undoReset(){undoSt.stack=[undoSnap()];undoSt.i=0;undoSt.kind="";undoSt.t=0;}
+ta.addEventListener("beforeinput",e=>{if(undoSt.applying)return;
+  undoSt.pre={v:ta.value,a:ta.selectionStart??0,b:ta.selectionEnd??0,type:e.inputType||"",data:e.data||""};});
+ta.addEventListener("input",e=>{if(undoSt.applying)return;const pre=undoSt.pre;undoSt.pre=null;
+  const S=undoSt,now=Date.now(),type=(e&&e.inputType)||(pre&&pre.type)||"";
+  if(type==="historyUndo"||type==="historyRedo")return;
+  S.stack.length=S.i+1;
+  if(pre&&pre.v!==S.stack[S.i].v){S.stack.push({v:pre.v,a:pre.a,b:pre.b});S.i++;S.kind="";}
+  const kind=type.startsWith("delete")?"del":"ins",data=(pre&&pre.data)||"";
+  const fresh=!pre||!type||now-S.t>800||kind!==S.kind||(pre&&pre.a!==pre.b)||/^insertFrom/.test(type)||(kind==="ins"&&/\s/.test(data))||S.i===0;
+  const snap=undoSnap();
+  if(fresh){S.stack.push(snap);S.i++;if(S.stack.length>200){S.stack.shift();S.i--;}}else S.stack[S.i]=snap;
+  S.t=now;S.kind=kind;});
+function undoApply(step){const S=undoSt;
+  if(S.stack[S.i].v!==ta.value){S.stack.length=S.i+1;S.stack.push(undoSnap());S.i++;}
+  const j=S.i+step;if(j<0||j>=S.stack.length)return;S.i=j;S.kind="";S.t=0;
+  const sn=S.stack[j];
+  S.applying=true;try{ta.value=sn.v;const c=Math.min(sn.v.length,sn.b);ta.setSelectionRange(c,c);
+    ta.dispatchEvent(new Event("input",{bubbles:true}));}finally{S.applying=false;}}
+ta.addEventListener("keydown",e=>{if(!(e.metaKey||e.ctrlKey)||e.altKey||e.isComposing)return;
+  const k=String(e.key).toLowerCase();if(k!=="z"&&k!=="y")return;if(k==="y"&&e.metaKey)return;
+  e.preventDefault();undoApply(((k==="z"&&e.shiftKey)||k==="y")?1:-1);});
+ta.addEventListener("paste",e=>{pasteSeen=true;const cf=e.clipboardData.files;
   let list=cf.length?[...cf]:[...(e.clipboardData.items||[])].filter(i=>i.kind==="file").map(i=>i.getAsFile()).filter(Boolean);
   if(list.length){e.preventDefault();addFiles(list);}});
 const hasFiles=e=>[...(e.dataTransfer?.types||[])].includes("Files");
@@ -817,7 +1027,10 @@ function spawnConcurrent(prompts,p,m){const extra={};if(st.skills.length)extra.s
   const tasks=prompts.map((pr,i)=>{const code=codePackets(pr);return{role:roleOf(pr),prompt:pr,provider:p.id,model:m.id,effort:st.effort||"auto",isolate:st.mode==="isolate"||(st.mode==="auto"&&i>0),...extra,...(code.length?{code}:{})};});
   st.responding=true;live.textContent=`Sending ${tasks.length} workers.`;renderAll();
   fetch("/api/run_concurrent",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({tasks,track:"main"})})
-    .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);return d;})
+    .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);
+      const targetId=d.handoff_chat_id||d.chat_id||c.id;
+      if(window.SubwayChat && typeof window.SubwayChat.openManifestWindow==="function" && targetId) window.SubwayChat.openManifestWindow(targetId).catch(()=>{});
+      return d;})
     .then(d=>{const x=d.data||d;const ws=(x.workers||[]).map(w=>w.id||w.worker_id).filter(Boolean);showResult([x.result||`${tasks.length} workers queued`,x.group_id?`Group ${x.group_id}`:"",ws.join(", ")].filter(Boolean).join("\n"));live.textContent=`${tasks.length} workers queued.`;})
     .catch(e=>{showResult("Couldn't queue the workers: "+e.message);live.textContent="Send failed.";})
     .finally(()=>{st.responding=false;renderAll();});}
@@ -835,7 +1048,10 @@ function spawnReal(prompt,p,m){const peer=st.peers.find(x=>x.peer_id===st.statio
   st.responding=true;live.textContent="Sending.";renderAll();
   const selLane=pickedLane();if(selLane&&selLane.role!=="main"&&selLane.name)body.lane=selLane.name;
   fetch("/api/spawn",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})
-    .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);return d;})
+    .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);
+      const targetId=d.handoff_chat_id||d.chat_id||c.id;
+      if(window.SubwayChat && typeof window.SubwayChat.openManifestWindow==="function" && targetId) window.SubwayChat.openManifestWindow(targetId).catch(()=>{});
+      return d;})
     .then(d=>{const out=typeof d==="string"?d:typeof d.result==="string"?d.result:JSON.stringify(d);
       showResult(out.split("\n").filter(Boolean).slice(0,6).join("\n"));live.textContent=peer?`Sent to ${peerLabel(peer)}.`:"Worker queued.";})
     .catch(e=>{showResult("Couldn't queue the worker: "+e.message);live.textContent="Send failed.";})
@@ -846,14 +1062,38 @@ function renderChatTo(){const c=st.chat;chatTo.hidden=!c;if(!c)return;
   const diff=!!(st.prov&&(c.current||c.source)&&st.prov!==(c.current||c.source));
   chatTo.replaceChildren(...(diff?[h("span",{class:"cmp-chatto-swap cmp-chatto-l"},"Continue"),h("b",{},c.label),h("span",{class:"cmp-chatto-swap"},"on"),h("b",{},prov().label)]:[h("span",{class:"cmp-chatto-l"},"To"),h("b",{},c.label),h("span",{class:"cmp-chatto-src"},c.conv?prov().label:(c.srcLabel||c.source))]),
     h("button",{type:"button",class:"cmp-chatto-x",on:{click:()=>{st.chat=null;document.dispatchEvent(new CustomEvent("composer:chat-cleared"));renderAll();ta.focus();}}},"New worker instead"));}
+function parseDirectives(text){const rest=[],dirs=[];let cur=null;
+  String(text).split("\n").forEach(l=>{const m=l.match(/^\s*@([\w.:-]+)\s*:\s*(.*)$/);
+    if(m){const id=m[1];cur=dirs.find(d=>d.target===id)||null;if(!cur){cur={target:id,text:""};dirs.push(cur);}cur.text+=(cur.text?"\n":"")+m[2];}
+    else if(cur&&!/^\s*&/.test(l)&&l.trim()){cur.text+="\n"+l;}
+    else{cur=null;rest.push(l);}});
+  return{rest:rest.join("\n").trim(),directives:dirs.filter(d=>d.text.trim())};}
+function chatBody(chatId,source,text){const atts=st.files.map(f=>f.path).filter(Boolean);const apps=st.apps.length?st.apps.map(a=>({id:a.id,name:a.name,station:a.station||st.station})):undefined;const code=codePackets(text);
+  return{chat_id:chatId,provider:st.prov||"",source:source||"",model:st.model||"",effort:st.effort||"",text,attachments:atts,...(apps?{apps}:{}),...(st.skills.length?{skills:[...st.skills]}:{}),...(st.needs.length?{needs:[...st.needs]}:{}),...(code.length?{code}:{})};}
+function postManifestAction(action, payload){ return fetch("/api/manifest/action", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({action, ...(payload||{})})}); }
+window.SubwayComposerManifestAction = postManifestAction;
+function postToChat(chatId,source,text){return fetch("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(chatBody(chatId,source,text))})
+  .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);
+    const targetId=d.handoff_chat_id||d.chat_id||chatId;
+    if(window.SubwayChat && typeof window.SubwayChat.openManifestWindow==="function" && targetId) window.SubwayChat.openManifestWindow(targetId).catch(()=>{});
+    return d;});}
+/* "@new: text" starts a new chat on the picked provider; "@new-pi: text" (or -claude, -opencode, -antigravity…) picks the provider. */
+function sendDirective(target,text){const nm=String(target).replace(/^@/,"").match(/^new(?:-([\w.]+))?$/i);
+  if(!nm)return postToChat("@"+String(target).replace(/^@/,""),"",text);
+  const prov=(nm[1]||st.prov||"").toLowerCase(),same=prov===String(st.prov||"").toLowerCase(),pd=(st.chat&&st.chat.project_dir)||"";
+  return fetch("/api/chat/new",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({provider:prov,model:same?(st.model||""):"",effort:same?(st.effort||""):"",text,project_dir:pd,no_folder:!pd})})
+    .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);return{...d,method:"new"};});}
+function sendDirectives(dirs,done){const rows=dirs.map(d=>({d,state:"sending"}));
+  const paint=()=>showResult(rows.map(r=>`@${r.d.target}: ${r.state}`).join("\n"));paint();
+  Promise.all(rows.map(r=>sendDirective(r.d.target,r.d.text)
+    .then(x=>{r.state=x&&x.method==="queued"?"queued":x&&x.method==="new"?"new chat started":"delivered";},e=>{r.state="failed: "+e.message;}).finally(paint)))
+    .then(()=>done(rows.every(r=>!r.state.startsWith("failed"))));}
 function sendToChat(text,onOk){const c=st.chat;
   const atts=st.files.map(f=>f.path).filter(Boolean);
   /* POST /api/chat: your text straight into that chat as your message (Claude push, Antigravity panel, OpenCode session, Pi). No worker, no mail framing. */
   st.responding=true;live.textContent="Sending to "+c.label+".";renderAll();
   document.dispatchEvent(new CustomEvent("composer:sending",{detail:{chat:c.id,text,attachments:atts,label:c.label}}));
-  const apps=st.apps.length?st.apps.map(a=>({id:a.id,name:a.name,station:a.station||st.station})):undefined;
-  fetch("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:c.id,provider:st.prov||"",source:c.source||"",model:st.model||"",effort:st.effort||"",text,attachments:atts,...(apps?{apps}:{})})})
-    .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);return d;})
+  postToChat(c.id,c.source,text)
     .then(d=>{onOk&&onOk();const nextId=d.handoff_chat_id||d.chat_id||c.id;
       const handedOff=d.handoff_chat_id||(d.chat_id&&d.chat_id!==c.id);
       if(handedOff){showResult(`Handed off to ${d.provider||st.prov||"provider"} (${d.model||st.model||"model"}).`);live.textContent="Handed off.";}
@@ -869,8 +1109,11 @@ function swapChat(text,onOk){const c=st.chat,p=prov();if(!c||!p.id||(!c.conv&&p.
   document.dispatchEvent(new CustomEvent("composer:sending",{detail:{chat:c.id,text,attachments:atts,label:`${p.label} (handoff)`}}));
   const apps=st.apps.length?st.apps.map(a=>({id:a.id,name:a.name,station:a.station||st.station})):undefined;
   fetch("/api/conversation/swap",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:c.id,to_provider:p.id,model:st.model||"",effort:st.effort||"",text:text||"",attachments:atts,...(apps?{apps}:{})})})
-    .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);return d;})
-    .then(d=>{onOk?onOk():(ta.value="",autosize());const hs=d.handoff_stats;
+    .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);
+      const targetId=d.handoff_chat_id||d.chat_id||c.id;
+      if(window.SubwayChat && typeof window.SubwayChat.openManifestWindow==="function" && targetId) window.SubwayChat.openManifestWindow(targetId).catch(()=>{});
+      return d;})
+    .then(d=>{st.provPicked=true;if(st.chat){st.chat.current=(d&&d.provider)||p.id;st.chat.conv=true;try{rememberProvPick(st.chat.id,p.id,st.model,st.effort);}catch{}}onOk?onOk():(ta.value="",autosize());const hs=d.handoff_stats;
       const sum=hs?` (${hs.full?"full":`k=${hs.k}`}, ${hs.raw_tokens||0}→${hs.normalized_tokens||0} tok, -${hs.reduction_pct||0}%)`:"";
       showResult(`Switched to ${p.label}${d.model?` (${d.model})`:""}${sum}.`);live.textContent="Switched.";
       document.dispatchEvent(new CustomEvent("composer:sent",{detail:{chat:c.id,handoff_chat_id:d.handoff_chat_id,chat_id:d.chat_id,method:d.method||"swap",provider:d.provider||p.id,model:d.model||st.model||"",handoff_stats:hs||null}}));})
@@ -919,8 +1162,10 @@ function ensureSelection(){
     const m=ms.find(x=>!x.tag)||ms[0];
     if(m){st.model=m.id;st.effort=carryEffort(m,st.effort||st.lastEffort||"medium");}
     else{st.model=st.model||"";st.effort=null;}
-  }else if(st.effort && !(model().efforts||[]).includes(st.effort)){
-    st.effort=carryEffort(model(),st.effort);
+  }else{
+    const m=model();
+    if(m.fusion){if(!isFusionPairKey(st.effort)||!fusionHas(m.fusion,parseFusionPair(st.effort)))st.effort=startEffort(m);}
+    else if(st.effort && !(m.efforts||[]).includes(st.effort)){st.effort=carryEffort(m,st.effort);}
   }
 }
 function hydrateModels(data){
@@ -930,25 +1175,28 @@ function hydrateModels(data){
   let plist=Array.isArray(data.providers)?data.providers:[];
   if(!plist.length&&Array.isArray(data.models)){
     const by={}; for(const m of data.models)(by[m.provider||"unknown"]||(by[m.provider||"unknown"]=[])).push(m);
-    plist=Object.keys(by).map(pid=>({id:pid,label:pid.replace(/-/g," ").replace(/\b\w/g,c=>c.toUpperCase()),models:by[pid].map(m=>({id:m.model,name:m.name||m.model,efforts:m.efforts,hint:m.hint||"",tag:m.tag||""}))}));
+    plist=Object.keys(by).map(pid=>({id:pid,label:pid.replace(/-/g," ").replace(/\b\w/g,c=>c.toUpperCase()),models:by[pid].map(m=>({id:m.model,name:m.name||m.model,efforts:m.efforts,hint:m.hint||"",tag:m.tag||"",fusion:m.fusion||null,variants:m.variants||null}))}));
   }
   PROVIDERS.length=0;
   for(const p of plist){
     const meta=PSTYLE[p.id]||{};
-    PROVIDERS.push({id:p.id,label:meta.label||p.label||p.id,c:meta.c||"#6c757d",tag:p.tag||meta.tag||"",src:meta.src||"",models:(p.models||[]).map(m=>({id:m.id,name:m.name||m.id,efforts:m.efforts,hint:m.hint||"",tag:m.tag||""}))});
+    PROVIDERS.push({id:p.id,label:meta.label||p.label||p.id,c:meta.c||"#6c757d",tag:p.tag||meta.tag||"",src:meta.src||"",models:(p.models||[]).map(m=>({id:m.id,name:m.name||m.id,efforts:m.efforts,hint:m.hint||"",tag:m.tag||"",effort_hints:m.effort_hints||null,default_effort:m.default_effort||"",fusion:m.fusion||null,variants:m.variants||null}))});
   }
   const sel=loadSel();
   const curId=(st.chat&&st.chat.id)||"";
+  try{if(sel&&sel.picks&&typeof sel.picks==="object")Object.assign(st.provPicks,sel.picks);}catch{}
+  if(sel&&sel.chatId&&sel.prov)rememberProvPick(sel.chatId,sel.prov,sel.model,sel.effort);
   // F1: a persisted pick belongs to the chat it was made in — restoring it for every
   // other chat made one chat's model the silent default everywhere (swapChat and the
   // pen queue then propagate it). Only restore when the chat matches, and treat it as
   // an explicit pick so passive provider follow doesn't override it.
-  if(sel&&sel.prov&&sel.chatId&&sel.chatId===curId){
-    const fp=PROVIDERS.find(x=>x.id===sel.prov);
+  const pick=(curId&&st.provPicks[curId])||null;
+  if(pick&&pick.prov){
+    const fp=PROVIDERS.find(x=>x.id===pick.prov);
     if(fp){
       st.prov=fp.id;st.provPicked=true;
-      const fm=(fp.models||[]).find(x=>x.id===sel.model);
-      if(fm){st.model=fm.id;st.effort=sel.effort||null;}
+      const fm=(fp.models||[]).find(x=>x.id===pick.model);
+      if(fm){st.model=fm.id;st.effort=pick.effort||null;}
       else if(fp.models&&fp.models.length){st.model=fp.models[0].id;st.effort=null;}
     }
   }
@@ -956,7 +1204,8 @@ function hydrateModels(data){
   followChat();
   renderAll();
 }
-function saveSel(){try{localStorage["subway:composer-sel"]=JSON.stringify({prov:st.prov,model:st.model,effort:st.effort,chatId:(st.chat&&st.chat.id)||""});}catch{}}
+function rememberProvPick(chatId,provId,modelId,effort){if(!chatId)return;try{delete st.provPicks[chatId];st.provPicks[chatId]={prov:provId,model:modelId||"",effort:effort||null};const ks=Object.keys(st.provPicks);for(const k of ks.slice(0,Math.max(0,ks.length-50)))delete st.provPicks[k];}catch{}}
+function saveSel(){try{localStorage["subway:composer-sel"]=JSON.stringify({prov:st.prov,model:st.model,effort:st.effort,chatId:(st.chat&&st.chat.id)||"",picks:st.provPicks||{}});}catch{}}
 function loadSel(){try{const v=localStorage["subway:composer-sel"];return v?JSON.parse(v):null;}catch{return null;}}
 fetch("/api/models",{cache:"no-store"}).then(r=>r.ok?r.json():{}).then(hydrateModels).catch(()=>{});
 /* Home panel (homepanel.js) reads and sets the provider through this. */
@@ -990,11 +1239,23 @@ function applyPenState(arg,holderArg){
 }
 document.addEventListener("pen:state",e=>applyPenState(e.detail||{}));
 document.addEventListener("pen:acquired",()=>applyPenState({heldElsewhere:false}));
-window.SubwayComposer={PROVIDERS,setChat(c){const nid=c&&c.id||null;if(nid!==st.provFor){st.provFor=nid;st.provPicked=false;}st.chat=c||null;thAt=0;loadPicker();followChat();renderAll();},newChat({source,label,project_dir}){const dir=String(project_dir||"");st.chat={id:"",fresh:true,source,srcLabel:label,project_dir:dir,label:"New "+label+" chat"+(dir?" in "+dir.split("/").filter(Boolean).pop():" · no folder")};st.prov=source;st.provPicked=true;const p=PROVIDERS.find(x=>x.id===source),m=p&&((p.models||[]).find(x=>!x.tag)||(p.models||[])[0]);st.model=m?m.id:"";loadPicker();renderAll();},followProvider(id,p){if(st.chat&&st.chat.id===id){st.chat.current=p;st.chat.conv=true;if(!st.provPicked){if(p&&PROVIDERS.some(x=>x.id===p))window.SubwayComposer.setProv(p);else followChat(p);}renderAll();}},setPrincipal(p){st.principal=p||null;renderAll();},get prov(){return st.prov;},get isOpen(){return state==="open";},open,close,
+window.SubwayComposer={PROVIDERS,setTarget,setChat(c){const nid=c&&c.id||null;const same=Boolean(nid&&st.chat&&st.chat.id===nid);if(same&&c){if(!c.current&&st.chat.current)c.current=st.chat.current;if(!c.conv&&st.chat.conv)c.conv=st.chat.conv;}if(nid!==st.provFor){try{if(st.chat&&st.chat.id&&st.provPicked)rememberProvPick(st.chat.id,st.prov,st.model,st.effort);}catch{}st.provFor=nid;st.provPicked=false;if(nid){try{const pick=st.provPicks[nid];if(pick&&pick.prov){st.prov=pick.prov;st.model=pick.model||st.model;st.effort=pick.effort||null;st.provPicked=true;}}catch{}}}st.chat=c||null;thAt=0;loadPicker();if(!st.provPicked)followChat();renderAll();},newChat({source,label,project_dir}){const dir=String(project_dir||"");st.chat={id:"",fresh:true,source,srcLabel:label,project_dir:dir,label:"New "+label+" chat"+(dir?" in "+dir.split("/").filter(Boolean).pop():" · no folder")};st.prov=source;st.provPicked=true;const p=PROVIDERS.find(x=>x.id===source),m=p&&((p.models||[]).find(x=>!x.tag)||(p.models||[])[0]);st.model=m?m.id:"";loadPicker();renderAll();},followProvider(id,p){if(st.chat&&st.chat.id===id){st.chat.current=p;st.chat.conv=true;if(!st.provPicked){if(p&&PROVIDERS.some(x=>x.id===p))window.SubwayComposer.setProv(p);else followChat(p);}renderAll();}},setPrincipal(p){st.principal=p||null;renderAll();},get prov(){return st.prov;},get isOpen(){return state==="open";},open,close,
   setProv(id){const p=PROVIDERS.find(x=>x.id===id);if(!p||p.id===st.prov)return;st.prov=p.id;const m=(p.models||[]).find(x=>!x.tag)||(p.models||[])[0];if(m){st.model=m.id;if(st.effort)st.lastEffort=st.effort;st.effort=carryEffort(m,st.lastEffort);}else{st.model="";st.effort=null;}saveSel();renderAll();},setPenState:applyPenState};
 /* CSS injected for principal switching chip */
 (()=>{const s=document.createElement("style");s.textContent=`.cmp-head-btn:hover{}
 .cmp-chip-pending{margin-left:6px;padding:1px 6px;border-radius:6px;background:rgba(212,166,74,.16);color:#8A5A0B;font-size:11px;font-weight:600;animation:cmpPulse 1.2s ease-in-out infinite}@keyframes cmpPulse{50%{opacity:.55}}@media (prefers-reduced-motion:reduce){.cmp-chip-pending{animation:none}}`;document.head.appendChild(s);})();
+function takeComposeSkills(names){
+  for(const name of (Array.isArray(names)?names:[])){
+    if(name&&!st.skills.includes(name))st.skills.push(name);
+  }
+  renderAll();
+  ta.focus();
+}
+window.addEventListener("subway:compose",e=>takeComposeSkills((e.detail||{}).skills||[]));
+if(Array.isArray(window.__subwayComposeSkills)){
+  takeComposeSkills(window.__subwayComposeSkills);
+  delete window.__subwayComposeSkills;
+}
 renderAll();
 loadMcps();
 })();

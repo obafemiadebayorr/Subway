@@ -167,6 +167,10 @@ class Adapter:
     def resume_argv(self, binary, session_id, text, model="", effort=""):
         """Render the resume argv; flags only appear when requested."""
         resume = self._data["resume"]
+        if model and "/" not in model:
+            prefix = (resume or {}).get("model_prefix") or ""
+            if prefix:
+                model = prefix + model
         ctx = path_vars()
         ctx.update(
             {
@@ -193,6 +197,35 @@ class Adapter:
 
     def context_tokens(self, model=""):
         """Default context window from data, else 128000."""
+        if model:
+            try:
+                cat = []
+                try:
+                    import server as _server
+                    cat = _server.model_catalog() or []
+                except Exception:
+                    try:
+                        import local_models as _local_models
+                        cat = _local_models.model_catalog() or []
+                    except Exception:
+                        cat = []
+                for entry in cat:
+                    if not isinstance(entry, dict):
+                        continue
+                    prov = entry.get("provider")
+                    mid = entry.get("model") or entry.get("id") or entry.get("model_id")
+                    if prov == self.id and mid == model:
+                        val = entry.get("context_window")
+                        if val is None:
+                            val = entry.get("context_tokens")
+                        try:
+                            ival = int(val)
+                            if ival > 0:
+                                return ival
+                        except (TypeError, ValueError):
+                            pass
+            except Exception:
+                pass
         ct = self._data.get("context_tokens")
         if isinstance(ct, dict):
             per_model = ct.get("per_model")

@@ -53,6 +53,44 @@ def _wk(w: Dict[str, Any]) -> Dict[str, Any]:
     bs = w.get("borrowed_skills") or sa.get("skills") or []
     if isinstance(bs, list) and bs:
         o["skills"] = [str(x.get("name") if isinstance(x, dict) else x)[:80] for x in bs][:8]
+    wp = w.get("workflow_pattern")
+    pname = (wp.get("name") if wp.get("applied", True) else "") if isinstance(wp, dict) else wp
+    if pname:
+        o["pattern"] = str(pname)[:40]
+    if w.get("verdict") in ("approve", "reject"):
+        o["verdict"] = w["verdict"]
+        o["verdict_reason"] = str(w.get("verdict_reason") or "")[:300]
+        o["verdict_model"] = str(w.get("verdict_model") or "")[:60]
+    if w.get("land_after_review"):
+        o["awaiting_review"] = True
+    fz = w.get("falsifier")
+    if isinstance(fz, dict) and fz.get("ran") and fz.get("old_tests_pass") is False:
+        o["falsifier"] = "Old versions of " + ", ".join(str(x) for x in (fz.get("files") or [])[:6]) + " fail on this change"
+    tg = w.get("test_guard")
+    if isinstance(tg, list) and tg:
+        o["test_guard"] = "; ".join(str(x) for x in tg[:3])[:300]
+    for key in ("topology", "dag", "shape"):
+        if w.get(key):
+            o[key] = str(w[key])[:40]
+    if str(w.get("code_mode_calls") or "").isdigit() and int(w["code_mode_calls"]) > 0:
+        o["code_mode_calls"] = int(w["code_mode_calls"])
+    fc = w.get("failure_class")
+    if isinstance(fc, dict) and (fc.get("failure_class") or fc.get("label")):
+        o["failure_class"] = str(fc.get("label") or fc.get("failure_class"))[:60]
+    if w.get("heal_suggestion"):
+        o["heal_suggestion"] = str(w["heal_suggestion"])[:300]
+    if w.get("heal_parent"):
+        o["heal_parent"] = str(w["heal_parent"])[:40]
+        o["heal_attempt"] = int(w.get("heal_attempt") or 1)
+    if w.get("steps_total"):
+        o["steps_total"] = int(w["steps_total"])
+        try:
+            from workers.steps import load as _load_steps
+            _st = _load_steps(str(w.get("id") or ""))
+            _steps = _st.get("steps") if isinstance(_st, dict) else None
+            o["steps_done"] = sum(1 for s in (_steps or []) if isinstance(s, dict) and s.get("status") in ("ok", "skipped"))
+        except Exception:
+            o["steps_done"] = 0
     nd = sa.get("needs") or w.get("needs") or []
     if isinstance(nd, list) and nd:
         o["mcp"] = [str(x)[:60] for x in nd][:8]

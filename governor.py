@@ -21,7 +21,7 @@ ALWAYS_ALLOWED = {  # bare tool names (strip any "mcp__<server>__" prefix first)
     "collect_reports", "on_worker_done", "instruct_worker", "escalate_worker",
     "hud_status", "check_notes", "send_note", "broadcast_track", "join_track",
     "read_track", "answer_permission", "permission_requests", "watch_workers",
-    "whoami", "quota_status", "list_locks",
+    "whoami", "quota_status", "list_locks", "track", "lock", "task",
     "reply_note", "fastmail_status", "ask_room", "list_mail", "mail_list",
     "AskUserQuestion", "TodoWrite", "ToolSearch", "Skill", "ExitPlanMode", "EnterPlanMode",
 }
@@ -191,6 +191,11 @@ def _write_state(data: dict) -> None:
 def turn(provider, session_id, turn_key="") -> None:
     """New user turn: count back to 0."""
     try:
+        import guard
+        guard.reset_principal_turn_edits(session_id)
+    except Exception:
+        pass
+    try:
         with _state_lock():
             st = _read_state()
             sessions = st.setdefault("sessions", {})
@@ -210,6 +215,85 @@ def turn(provider, session_id, turn_key="") -> None:
         pass
 
 
+def emit_guard_manifest(
+    thread_id: str,
+    kind: str,
+    tool: str,
+    reason: str,
+    *,
+    limit: int | None = None,
+    used: int | None = None,
+    enforced: bool = True,
+    actor_id: str = "",
+) -> None:
+    try:
+        from manifest.envelope import make_envelope
+        from manifest.store import append_event
+        tid = str(thread_id or "main")
+        ev = make_envelope(
+            thread=tid,
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block={
+                "type": "guard",
+                "kind": str(kind or "governor"),
+                "tool": str(tool or ""),
+                "reason": str(reason or ""),
+                "limit": int(limit) if limit is not None else None,
+                "used": int(used) if used is not None else None,
+                "enforced": bool(enforced),
+            },
+            actor={"kind": "station", "id": str(actor_id or tid), "verified": True},
+        )
+        append_event(tid, ev)
+    except Exception:
+        pass
+
+
+def emit_budget_manifest(
+    thread_id,
+    scope="chat",
+    tokens_in=0,
+    tokens_out=0,
+    cost_usd=0.0,
+    elapsed_s=0.0,
+    limit_tokens=None,
+    limit_seconds=None,
+    governor_action=None,
+    reason="",
+) -> None:
+    """Emit a best-effort budget_mark entry to the manifest (never raises)."""
+    try:
+        from manifest.envelope import make_envelope
+        from manifest.store import append_event
+
+        tid = str(thread_id or "main")
+        block = {
+            "type": "budget_mark",
+            "scope": str(scope),
+            "tokens_in": int(tokens_in),
+            "tokens_out": int(tokens_out),
+            "cost_usd": float(cost_usd),
+            "elapsed_s": float(elapsed_s),
+            "limit_tokens": limit_tokens,
+            "limit_seconds": limit_seconds,
+            "governor_action": governor_action,
+            "reason": str(reason or ""),
+        }
+        ev = make_envelope(
+            thread=tid,
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block=block,
+            actor={"kind": "station", "id": tid, "verified": True},
+        )
+        append_event(tid, ev)
+    except Exception:
+        pass
+
+
 def check(provider, session_id, tool_name, tool_input=None, turn_key="", idle_reset_seconds=0) -> dict:
     """Check if tool call is allowed for this provider turn."""
     cfg = settings()
@@ -224,6 +308,9 @@ def check(provider, session_id, tool_name, tool_input=None, turn_key="", idle_re
 
         key = f"{provider}:{session_id}"
         probe = is_probe(tool_name, tool_input)
+        blocked = False
+        reason = ""
+        used = 0
 
         with _state_lock():
             st = _read_state()
@@ -260,6 +347,23 @@ def check(provider, session_id, tool_name, tool_input=None, turn_key="", idle_re
             _write_state(st)
 
             if used <= limit:
+                try:
+                    warn_at = max(1, (int(limit) * 4 + 4) // 5)  # ceil(80% of limit)
+                    if used == warn_at:
+                        emit_budget_manifest(
+                            thread_id=f"{provider}-{session_id}" if session_id else str(provider or "main"),
+                            scope="chat",
+                            tokens_in=used,
+                            tokens_out=0,
+                            limit_tokens=limit,
+                            governor_action="warning",
+                            reason=(
+                                f"[GOVERNOR] {used}/{limit} probe calls used this turn "
+                                f"(>=80% of limit). Delegate remaining work to a worker."
+                            ),
+                        )
+                except Exception:
+                    pass
                 return {"allow": True, "used": used, "limit": limit, "reason": ""}
             else:
                 reason = (
@@ -268,7 +372,29 @@ def check(provider, session_id, tool_name, tool_input=None, turn_key="", idle_re
                     f"Still allowed: spin/approve/status/notes, and landing "
                     f"(git apply, git status, git diff --stat, subway run)."
                 )
-                return {"allow": False, "used": used, "limit": limit, "reason": reason}
+                blocked = True
+
+        if blocked:
+            emit_guard_manifest(
+                thread_id=f"{provider}-{session_id}" if session_id else str(provider or "main"),
+                kind="governor",
+                tool=str(tool_name or ""),
+                reason=reason,
+                limit=limit,
+                used=used,
+                enforced=True,
+                actor_id=key,
+            )
+            emit_budget_manifest(
+                thread_id=f"{provider}-{session_id}" if session_id else str(provider or "main"),
+                scope="chat",
+                tokens_in=used,
+                tokens_out=0,
+                limit_tokens=limit,
+                governor_action="block",
+                reason=reason,
+            )
+            return {"allow": False, "used": used, "limit": limit, "reason": reason}
     except Exception:
         return {"allow": True, "used": 0, "limit": limit, "reason": ""}
 

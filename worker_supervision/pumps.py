@@ -65,6 +65,17 @@ def _cache_weight() -> float:
     return 0.25
 
 
+def _is_principal_class_thread(meta: dict) -> bool:
+    if meta.get("principal_class") is True:
+        return True
+    thread_kind = str(meta.get("thread_kind") or "")
+    if thread_kind == "independent":
+        return True
+    if thread_kind == "fork" and not (meta.get("thread_parent") or meta.get("parent") or meta.get("parent_thread_id")):
+        return True
+    return False
+
+
 def _is_terminal_tool(tool_name: str) -> bool:
     return re.sub(r"[\s_-]+", "", str(tool_name or "").lower()) in _TERMINAL_TOOLS
 
@@ -110,7 +121,7 @@ def _lent_mcp_inner_tool(tool_name, params):
 DEFAULT_COORDINATION_TOOLS = [
     "spin_worker", "spin_batch", "run_concurrent", "await_worker",
     "on_worker_done", "instruct_worker", "approve_worker", "reject_worker",
-    "answer_permission", "broadcast_track", "send_note",
+    "answer_permission", "broadcast_track", "track", "send_note",
     "spin_swarm", "spin_iteration", "escalate_worker", "stop_worker",
     "worker_status", "collect_reports", "hud_status", "permission_requests",
     "watch_workers", "check_notes"
@@ -120,9 +131,9 @@ DEFAULT_COUNTED_READ_TOOLS = [
     "read_symbol", "context_slice", "project_files", "search"
 ]
 DEFAULT_TEST_COMMANDS = ["pytest", "node --check", "npm test"]
-DEFAULT_NO_EDIT_TOOL_CALLS = 12
+DEFAULT_NO_EDIT_TOOL_CALLS = 24  # was 12: killed 3 of 4 builders on 2026-11-23 while they were still reading their brief
 DEFAULT_CALLS_SINCE_EDIT = 25
-DEFAULT_NO_EDIT_WARN = 8
+DEFAULT_NO_EDIT_WARN = 18
 DEFAULT_CALLS_SINCE_EDIT_WARN = 20
 
 
@@ -154,7 +165,7 @@ _MCP_PREFIX_RE = re.compile(r"^(?:mcp__)?subway(?:[-_]context)?(?:__|_|\.)")
 def _role_kind(role: Any = "", caps: Any = None) -> str:
     """Classify worker role into orchestrator, research, reviewer, or builder."""
     r = str(role or "").lower()
-    if bool(re.search(r"orchestrat|lead|coordinator", r)):
+    if bool(re.search(r"orchestrat|lead|coordinator|\boverseer\b|\bwatcher\b|\bshadow thread\b|\bsupervisor\b", r)):
         return "orchestrator"
     # B3c: match spawn.py's research pattern for auditor-flavored roles, and audit for
     # reviewers (drift: spawn had audit in reviewer, this copy did not).
@@ -215,6 +226,116 @@ def _bare_tool_name(tool_name: Any) -> str:
     return name.rsplit("__", 1)[-1]
 
 
+def _subway_calls(tool_name: Any, params: Any) -> List[str]:
+    """Bare Subway tool names a call runs: mcp__subway__x, antigravity call_mcp_tool(ServerName=subway), opencode execute code with tools.subway.x(."""
+    name = str(tool_name or "")
+    p = params if isinstance(params, dict) else {}
+    if _MCP_PREFIX_RE.match(name):
+        return [_bare_tool_name(name)]
+    if name == "call_mcp_tool" and str(p.get("ServerName") or "").lower().replace("-", "_").startswith("subway"):
+        return [str(p.get("ToolName") or "")] if p.get("ToolName") else []
+    code = p.get("code")
+    if isinstance(code, str) and "tools.subway." in code:
+        return re.findall(r"tools\.subway\.(\w+)\s*\(", code)
+    return []
+
+
+_BRIEF_PATH_TOKEN_RE = re.compile(
+    r"([\w./-]+\.(?:py|js|tsx|ts|md|json|sh|css|html))\b", re.IGNORECASE
+)
+_READ_TOOLS = frozenset({
+    "read", "readfile", "grep", "sed", "cat", "readsymbol", "contextslice",
+    "projectfiles", "search",
+    # Antigravity / Gemini and OpenCode spellings, so their reads are counted and named too.
+    "viewfile", "viewcodeitem", "grepsearch", "findbyname", "listdir", "codebasesearch",
+    "readoutline", "readtextfile", "glob", "list",
+})
+
+
+def _is_read_call(tool_name: str, kind: str = "") -> bool:
+    """True for a read/search tool call: the calls that otherwise look like stalling."""
+    k = re.sub(r"[\s_-]+", "", str(kind or "").lower())
+    if k in _READ_TOOLS:
+        return True
+    bare = re.sub(r"[\s_-]+", "", str(_bare_tool_name(tool_name)).lower())
+    return bare in _READ_TOOLS
+
+
+def _read_target_paths(tool_name: str, params: Any, kind: str = "") -> Set[str]:
+    """Repo-relative paths a read/grep call targets, normalised like brief_paths."""
+    if not _is_read_call(tool_name, kind):
+        return set()
+    candidates: List[str] = []
+
+    def walk(v: Any, depth: int = 0) -> None:
+        # Every string in the arguments, nested ones too: providers name the path key differently
+        # (AbsolutePath, TargetFile, file_path...) and Code Mode nests it under Arguments.code.
+        if depth > 4:
+            return
+        if isinstance(v, str):
+            candidates.append(v)
+        elif isinstance(v, dict):
+            for x in v.values():
+                walk(x, depth + 1)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(x, depth + 1)
+
+    walk(params)
+    out = set()
+    for text in candidates:
+        for m in _BRIEF_PATH_TOKEN_RE.finditer(text):
+            path = re.sub(r"^\./", "", m.group(1).replace("\\", "/"))
+            if path:
+                out.add(path)
+    return out
+
+
+def _read_summary(files: Dict[str, int]) -> str:
+    """`a.py, b.py ×3` for the no-edit stop reason; `none` when no file was read."""
+    if not files:
+        return "none"
+    return ", ".join(
+        f"{path} ×{n}" if n > 1 else path
+        for path, n in sorted(files.items(), key=lambda kv: (-kv[1], kv[0]))
+    )
+
+
+def _brief_key(path: str, brief: Set[str]) -> str:
+    """The brief path a read targets: exact, or an absolute/longer path ending in it."""
+    norm = str(path or "").replace("\\", "/")
+    if norm in brief:
+        return norm
+    for b in brief:
+        if b and norm.endswith("/" + b):
+            return b
+    return ""
+
+
+def note_read_args(
+    run: Dict[str, Any],
+    tool_name: str,
+    params: Any,
+    kind: str = "",
+) -> None:
+    """Record files read from late-arriving tool args and apply the brief-read exemption."""
+    read_paths = _read_target_paths(tool_name, params, kind)
+    if not read_paths:
+        return
+    seen = run.setdefault("files_read", {})
+    for path in sorted(read_paths):
+        seen[path] = int(seen.get(path, 0) or 0) + 1
+
+    brief = set(run.get("brief_paths") or ())
+    reads = run.setdefault("brief_reads", {})
+    keys = [_brief_key(p, brief) for p in sorted(read_paths)]
+    if brief and all(k and int(reads.get(k, 0) or 0) < 2 for k in keys):
+        for k in keys:
+            reads[k] = int(reads.get(k, 0) or 0) + 1
+        run["tool_calls"] = max(0, int(run.get("tool_calls", 0) or 0) - 1)
+        run["calls_since_edit"] = max(0, int(run.get("calls_since_edit", 0) or 0) - 1)
+
+
 def _progress_guard_note_tool(
     run: Dict[str, Any],
     write: Callable[[str], None],
@@ -230,6 +351,16 @@ def _progress_guard_note_tool(
     A test run (pytest/node --check/npm test) after at least one edit doesn't advance
     the since-last-edit counter -- it's verifying the edit, not stalling on reads.
     """
+    _sc = _subway_calls(tool_name, params)
+    if _sc or _bare_tool_name(tool_name) in ("ToolSearch", "tool_search"):
+        _ad = run.setdefault("adoption", {"direct": 0, "run_script": 0, "tool_search": 0})
+        for _bn in (_sc or ["tool_search"]):
+            if _bn in ("run_script", "run_concurrent"):
+                _ad["run_script"] += 1
+            elif _bn == "tool_search":
+                _ad["tool_search"] += 1
+            else:
+                _ad["direct"] += 1
     settings = _progress_guard_settings()
     k = str(kind or "").lower()
     if _bare_tool_name(tool_name) in settings["coordination_tools"]:
@@ -249,12 +380,12 @@ def _progress_guard_note_tool(
         run["tool_calls"] = run.get("tool_calls", 0) + 1
         return
 
-    run["tool_calls"] = run.get("tool_calls", 0) + 1
-
     counts_as_edit = k == "edit"
     if not counts_as_edit:
         _inner = _lent_mcp_inner_tool(tool_name, params)
-        if _inner and classify_mcp_tool(_inner) in ("write", "publish_delete"):
+        if _sc:  # Subway's own tools: only apply_edits writes files
+            counts_as_edit = "apply_edits" in _sc
+        elif _inner and classify_mcp_tool(_inner) in ("write", "publish_delete"):
             counts_as_edit = True
     tn = re.sub(r"[\s_-]+", "", str(tool_name or "").lower())
     is_term = _is_terminal_tool(tool_name) or k in ("execute", "terminal", "bash", "shell", "command") or tn in {
@@ -266,13 +397,13 @@ def _progress_guard_note_tool(
         try:
             from permissions import _terminal_command, _command_writes
             cmd = _terminal_command(params)
-            if not counts_as_edit and cmd and _command_writes(cmd):
+            if not _sc and not counts_as_edit and cmd and _command_writes(cmd):
                 counts_as_edit = True
         except Exception:
             pass
 
     names = edit_tool_names if edit_tool_names is not None else _EDIT_TOOLS
-    if not counts_as_edit:
+    if not _sc and not counts_as_edit:
         counts_as_edit = (tool_name in names) or _shell_write_counts_as_edit(tool_name, params)
 
     is_test_run = (not counts_as_edit) and run.get("edits") and (
@@ -280,35 +411,92 @@ def _progress_guard_note_tool(
         or (is_term and cmd and any(t in cmd for t in settings["test_commands"]))
     )
 
+    # Reading a file the brief names is directed work, not stalling. Record every
+    # file read for the stop reason; exempt at most two reads per named file from
+    # the guard's counters so a worker can re-check the brief but cannot loop on it.
+    read_paths = _read_target_paths(tool_name, params, k)
+    if read_paths:
+        seen = run.setdefault("files_read", {})
+        for path in sorted(read_paths):
+            seen[path] = int(seen.get(path, 0) or 0) + 1
+        if not counts_as_edit and not is_test_run:
+            brief = set(run.get("brief_paths") or ())
+            reads = run.setdefault("brief_reads", {})
+            for path in sorted(read_paths):
+                key = _brief_key(path, brief)
+                if key and int(reads.get(key, 0) or 0) < 2:
+                    reads[key] = int(reads.get(key, 0) or 0) + 1
+                    return
+
+    run["tool_calls"] = run.get("tool_calls", 0) + 1
+    if is_test_run:
+        run["last_test_call"] = run["tool_calls"]
+
     if counts_as_edit:
         run["edits"] = run.get("edits", 0) + 1
         run["calls_since_edit"] = 0
     elif not is_test_run:
         run["calls_since_edit"] = run.get("calls_since_edit", 0) + 1
 
-    kind_name = run.get("role_kind")
+    meta = run.get("meta") if isinstance(run.get("meta"), dict) else {}
+    # The worker's kind is decided once at spawn (meta["role_kind"]). Without it every
+    # worker read as a builder, so planners, researchers and reviewers got the no-edit stop.
+    kind_name = run.get("role_kind") or meta.get("role_kind")
     if not kind_name:
         kind_name = _role_kind(
-            run.get("role") or run.get("role_name") or "",
-            run.get("capabilities") or run.get("caps"),
+            run.get("role") or run.get("role_name") or meta.get("role") or "",
+            run.get("capabilities") or run.get("caps") or meta.get("capabilities"),
         )
     if run.get("orchestrating"):
         kind_name = "orchestrator"
+    if _is_principal_class_thread(meta) or _is_principal_class_thread(run):
+        kind_name = "orchestrator"  # principal-equal: no no-edit nudge or stop (caps still apply)
+
+    def _check_principal_allowance(meta, run, write):
+        left = meta.get("provider_left_pct")
+        if left is None:
+            left = run.get("provider_left_pct")
+        if left is not None:
+            left_f = float(left)
+            if left_f <= 4.0 and not run.get("allowance_floor_stopped"):
+                run["allowance_floor_stopped"] = True
+                if run.get("on_cap"):
+                    run["on_cap"]("Stopped at provider 4%-left allowance floor.")
+            elif left_f <= 20.0 and not run.get("allowance_warned"):
+                run["allowance_warned"] = True
+                write("Principal budget warning: 80% of provider allowance used.")
 
     # Hard total tool-call cap (max_tool_calls): warn near it, stop exactly once at it.
+    # A worker that just edited or ran tests is still progressing, so give it room
+    # instead of cutting it off mid-task (twice, at most). Token/time caps stay hard.
+    if _is_principal_class_thread(meta) or _is_principal_class_thread(run):
+        _check_principal_allowance(meta, run, write)
+        return
     cap = int(run.get("max_tool_calls") or 0)
     if cap and run["tool_calls"] >= cap and not run.get("call_cap_stopped"):
-        run["call_cap_stopped"] = True
-        write(f"[call cap] {run['tool_calls']} tool calls")
-        if run.get("on_cap"):
-            run["on_cap"](f"Stopped at its tool-call cap of {cap}.")
-        return
+        cfg = _s._load_json("config.json") or {}
+        from hud_server import settings_api as _settings_api
+        extend_ok = bool(_settings_api.value("call_cap_extend", cfg))
+        recent_edit = bool(run.get("edits")) and run.get("calls_since_edit", 0) < 10
+        recent_test = run["tool_calls"] - int(run.get("last_test_call", -999)) < 5
+        n_ext = int(run.get("cap_extensions", 0) or 0)
+        if extend_ok and (recent_edit or recent_test) and n_ext < 2:
+            extra = max(5, cap // 2)
+            run["cap_extensions"] = n_ext + 1
+            run["max_tool_calls"] = cap + extra
+            write(f"[call cap] extended by {extra}: the worker is making progress (edit/test in the last calls)")
+        else:
+            run["call_cap_stopped"] = True
+            write(f"[call cap] {run['tool_calls']} tool calls")
+            if run.get("on_cap"):
+                run["on_cap"](f"Stopped at its tool-call cap of {cap}.")
+            return
     elif cap and run["tool_calls"] >= cap - 3 and not run.get("call_cap_warned"):
         run["call_cap_warned"] = True
         write("3 tool calls left before your cap: commit what you have now and report.")
 
     # EXEMPT research and orchestrator kinds from the nudge AND from the hard stop.
-    if kind_name in ("research", "orchestrator"):
+    if kind_name in ("research", "orchestrator") or _is_principal_class_thread(meta) or _is_principal_class_thread(run):
         return
 
     # Nudges (fire once when no edits):
@@ -329,7 +517,7 @@ def _progress_guard_note_tool(
                 write(f"{o} read/search calls without an edit. Apply your first change now, or say what blocks you.")
 
     # Reviewers get the nudge at 7 but no hard stop (they never edit).
-    # Keep the existing hard stop at 12 (no edit) / 25 (since last edit) for builders only.
+    # Keep the existing hard stop at DEFAULT_NO_EDIT_TOOL_CALLS (no edit) / 25 (since last edit) for builders only.
     if kind_name != "builder":
         return
 
@@ -347,8 +535,9 @@ def _progress_guard_note_tool(
         run["no_edit_stopped"] = True
         write(f"[progress guard] {run['tool_calls']} tool calls and no edits")
         if run.get("on_cap"):
-            run["on_cap"](f"Stopped after {run['tool_calls']} tool calls without an edit: "
-                          "rebrief it with the exact code it has to change.")
+            read_desc = _read_summary(run.get("files_read") or {})
+            run["on_cap"](f"Stopped after {run['tool_calls']} tool calls without an edit "
+                          f"(read: {read_desc}): rebrief it with the exact code it has to change.")
     elif limit and not run.get("edits") and settings["no_edit_warn"] and run["tool_calls"] >= settings["no_edit_warn"] and not run.get("no_edit_warned"):
         run["no_edit_warned"] = True
         write(f"You have {limit - run['tool_calls']} calls left before the progress guard stops you: make your edit now, or write your findings into your final report.")
@@ -447,6 +636,39 @@ def _pump_plain(proc: subprocess.Popen, out: Any, quota_handler: Callable[[str, 
         quota_handler(line, "stdout")
 
 
+_PI_TIME_LIMIT_RE = re.compile(r"This call reached its time limit", re.IGNORECASE)
+
+
+def _live_writer_for_run(run: Dict[str, Any], provider: str):
+    """Build a manifest.live.LiveWriter for a worker run, or None."""
+    try:
+        from manifest.live import LiveWriter
+    except Exception:
+        return None
+    meta = run.get("meta") or {}
+    if not isinstance(meta, dict):
+        meta = {}
+    thread = ""
+    try:
+        thread = _s._thread_root(meta)
+    except Exception:
+        thread = ""
+    if not thread:
+        thread = str(
+            meta.get("thread_root")
+            or meta.get("thread_id")
+            or meta.get("thread")
+            or meta.get("id")
+            or run.get("worker_id")
+            or ""
+        )
+    # The thread root above is the initiator's chat; the worker's own thread is its session id, adopted from the stream.
+    try:
+        return LiveWriter(thread="", provider=provider, key=f"{provider}-{run.get('worker_id') or thread or 'run'}")
+    except Exception:
+        return None
+
+
 def _pump_pi(
     proc: subprocess.Popen, out: Any, run: Dict[str, Any],
     quota_handler: Optional[Callable[[str, str], None]] = None,
@@ -456,14 +678,23 @@ def _pump_pi(
         out.write((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
         out.flush()
 
+    live_writer = _live_writer_for_run(run, "pi")
+
     for raw in proc.stdout:  # type: ignore[union-attr]
         line = raw.decode("utf-8", "replace").rstrip("\r\n")
         if not line:
             continue
         out.write((line + "\n").encode("utf-8", "replace"))
         out.flush()
+        if live_writer is not None:
+            try:
+                live_writer.feed_line(line)
+            except Exception:
+                pass
         if quota_handler:
             quota_handler(line, "stdout")
+        if _PI_TIME_LIMIT_RE.search(line) and not run.get("time_limit_hit"):
+            run["time_limit_hit"] = (_PI_TIME_LIMIT_RE.search(line).group(0))
         if not line.startswith("{"):
             continue
         try:
@@ -471,6 +702,8 @@ def _pump_pi(
         except ValueError:
             continue
         ev_type = ev.get("type")
+        if ev_type == "session" and ev.get("id"):
+            run["conversation"] = ev["id"]  # pi's session header: lets the HUD map a thread run to its chat.
         if ev_type in ("tool_call", "tool_execution_start", "tool_use"):
             tid = ev.get("id") or ev.get("toolCallId") or ev.get("call_id") or ""
             seen_tools = run.setdefault("seen_tool_ids", set())
@@ -566,6 +799,110 @@ def _pump_pi(
                 _s._check_cap(run)
 
 
+def _pump_cursor(
+    proc: subprocess.Popen, out: Any, run: Dict[str, Any],
+    quota_handler: Optional[Callable[[str, str], None]] = None,
+) -> None:
+    """Read Cursor stream-json output, track activity, final text and usage."""
+    def write(text: str) -> None:
+        out.write((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
+        out.flush()
+
+    for raw in proc.stdout:  # type: ignore[union-attr]
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if not line:
+            continue
+        out.write((line + "\n").encode("utf-8", "replace"))
+        out.flush()
+        if quota_handler:
+            quota_handler(line, "stdout")
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        # Any JSON line is activity.
+        run["last_activity"] = time.time()
+        run["conversation"] = ev.get("session_id") or run.get("conversation")  # resumed via --resume
+        kind = ev.get("type")
+        if kind == "assistant":
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else ev
+            text_parts = []
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                text_parts.append(content)
+            elif isinstance(content, list):
+                for item in content:
+                    if isinstance(item, dict):
+                        if item.get("type") == "text" and item.get("text"):
+                            text_parts.append(str(item.get("text")))
+                        elif item.get("text") and not item.get("type"):
+                            text_parts.append(str(item.get("text")))
+            elif msg.get("text"):
+                text_parts.append(str(msg.get("text")))
+            full_text = "\n".join([t for t in text_parts if t and str(t).strip()]).strip()
+            if full_text:
+                run["last_text"] = full_text
+                run["response"] = full_text
+        elif kind == "result":
+            result = ev.get("result")
+            if result is None:
+                result = ev.get("response")
+            if result is not None and str(result).strip():
+                run["last_text"] = str(result)
+                run["response"] = str(result)
+            usage = ev.get("usage")
+            if isinstance(usage, dict):
+                usage_out = run.setdefault("usage", {})
+                for k, alt in (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
+                               ("thinking_tokens", "reasoningTokens"), ("cache_read_tokens", "cacheReadTokens")):
+                    v = usage.get(k) if usage.get(k) is not None else usage.get(alt)  # cursor-agent sends camelCase
+                    if v is not None:
+                        try:
+                            usage_out[k] = int(v or 0)
+                        except Exception:
+                            pass
+                inp = int(usage_out.get("input_tokens") or 0)
+                outp = int(usage_out.get("output_tokens") or 0)
+                think = int(usage_out.get("thinking_tokens") or 0)
+                cache = int(usage_out.get("cache_read_tokens") or 0)
+                run["spent"] = run.get("spent", 0) + inp + outp + think + int(cache * _cache_weight())
+                run["last_step"] = (inp + outp) or run.get("last_step", 0)
+            if run.get("cap"):
+                spent = run.get("spent", 0)
+                if "cap_logged" not in run or run["cap_logged"] != spent:
+                    run["cap_logged"] = spent
+                    write(f"[cap] spent {spent} of {run['cap']}, soft {run.get('soft', 0)}")
+            _s._check_cap(run)
+
+
+def _pump_apple(
+    proc: subprocess.Popen, out: Any, run: Dict[str, Any],
+    quota_handler: Optional[Callable[[str, str], None]] = None,
+) -> None:
+    """Read apple_llm stdout as the final report; exit 2 means model not ready."""
+    def write(text: str) -> None:
+        out.write((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
+        out.flush()
+
+    chunks: List[str] = []
+    for raw in proc.stdout:  # type: ignore[union-attr]
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if not line:
+            continue
+        out.write((line + "\n").encode("utf-8", "replace"))
+        out.flush()
+        chunks.append(line)
+        run["last_activity"] = time.time()
+        if quota_handler:
+            quota_handler(line, "stdout")
+    text = "\n".join(chunks).strip()
+    if text:
+        run["last_text"] = text
+        run["response"] = text
+
+
 def _pump_claude(
     proc: subprocess.Popen, out: Any, run: Dict[str, Any],
     quota_handler: Optional[Callable[[str, str], None]] = None,
@@ -575,10 +912,17 @@ def _pump_claude(
         out.write((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
         out.flush()
 
+    live_writer = _live_writer_for_run(run, "claude")
+
     for raw in proc.stdout:  # type: ignore[union-attr]
         line = raw.decode("utf-8", "replace").strip()
         if not line:
             continue
+        if live_writer is not None:
+            try:
+                live_writer.feed_line(line)
+            except Exception:
+                pass
         try:
             ev = json.loads(line)
         except ValueError:
@@ -678,6 +1022,8 @@ def _check_lead_tool_gate(w_meta: Dict[str, Any], tool_name: str, params: Any = 
     """Hard tool-call gate on lead/overseer/orchestrator workers (Roadmap Item 17)."""
     if not isinstance(w_meta, dict):
         return None
+    if _is_principal_class_thread(w_meta):
+        return None
     is_lead = "subagents" in (w_meta.get("capabilities") or []) or bool(re.search(r"\b(?:lead|overseer|orchestrator)\b", str(w_meta.get("role") or "").lower()))
     if not is_lead:
         return None
@@ -694,10 +1040,16 @@ def _check_lead_tool_gate(w_meta: Dict[str, Any], tool_name: str, params: Any = 
                         _s._save_worker(cur)
         return None
 
+    if tl in ("locate", "read_outline", "read_symbol", "context_slice"):
+        return None
+
     read_tools = {"read_file", "read", "read_text_file", "grep", "search", "find", "search_chat", "read_chat"}
     is_read_tool = tl in read_tools or any(k in tl for k in ("read", "grep", "search"))
     if not is_read_tool:
         return None
+    _p = str(params.get("path") or params.get("file_path") or params.get("AbsolutePath") or "") if isinstance(params, dict) else ""
+    if any(s in _p.replace("\\", "/") for s in ("/antigravity-cli/mcp/", "/tool-results/")):
+        return None  # A spilled MCP result is the tool's own output, not a project read.
 
     w_meta["lead_read_calls"] = int(w_meta.get("lead_read_calls") or 0) + 1
     if w_meta.get("id"):
@@ -709,7 +1061,7 @@ def _check_lead_tool_gate(w_meta: Dict[str, Any], tool_name: str, params: Any = 
                     _s._save_worker(cur)
 
     if w_meta["lead_read_calls"] == 6:
-        return "[LEAD GATE BLOCKED] Lead/overseer tool budget reached (5 read/grep calls). You must now call spin_worker to delegate tasks to sub-workers or emit your blueprint."
+        return "[LEAD GATE BLOCKED] 5 read/grep calls used. Use locate(query) to get file:line coordinates without reading, then call spin_worker with code=[path:symbol] packets for a builder."
     elif w_meta["lead_read_calls"] > 6:
         return "[LEAD GATE HARD STOP] Lead worker continued reading after gate warning. Terminating runaway loop."
     return None
@@ -725,10 +1077,17 @@ def _pump_agy(
         out.write((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
         out.flush()
 
+    live_writer = _live_writer_for_run(run, "antigravity")
+
     for raw in proc.stdout:  # type: ignore[union-attr]
         line = raw.decode("utf-8", "replace").strip()
         if not line:
             continue
+        if live_writer is not None:
+            try:
+                live_writer.feed_line(line)
+            except Exception:
+                pass
         try:
             ev = json.loads(line)
         except ValueError:

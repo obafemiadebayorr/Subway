@@ -83,7 +83,7 @@ try:
 except ImportError:  # Windows: state stays atomic per write, but not serialized across processes.
     fcntl = None  # type: ignore[assignment]
 
-VERSION = "1.3.9"
+VERSION = "1.4.0"
 if os.environ.get("_SUBWAY_SANDBOX_INITIALIZED") == "1":
     os.environ.pop("SUBWAY_HUD_NO_OPEN", None)
 HOME = os.path.expanduser("~")
@@ -153,12 +153,14 @@ _ORCHESTRATOR_RULES = (
     "Subway orchestrator rules (apply to this lead task):\n"
     "- Your FIRST tool calls MUST be spin_worker calls to spawn sub-workers; you are an orchestrator and MUST NOT attempt to do the whole task or write final target files directly.\n"
     "- Delegate, don't do it all yourself: split analysis and investigation into parallel wave-1 sub-workers via spin_worker (passing capabilities=['files:read', 'terminal:safe', 'mcp'] or ['files:read', 'files:write', 'terminal:safe'] as needed).\n"
-    "- Multi-wave execution: wait for wave-1 reports with await_worker (or one watch_workers / collect_reports(wait=True) call), then spin wave-2 builder and reviewer sub-workers with exact file/line briefs from wave-1 findings. Never poll worker_status/hud_status/read_track/collect_reports in a loop.\n"
-    "- Use diverse models: route sub-workers across local (e.g. gemma4-32k:latest / gemma4-24k:latest), antigravity (gemini-3.8-flash-low/medium), and copilot_inline; never use pools below shed_at_pct (20%).\n"
+    "- Multi-wave execution: after launching wave 1, end your turn; you are woken with their reports. Then spin wave-2 builders and reviewers with exact file/line briefs from wave-1 findings. Never call await_worker, or poll worker_status/hud_status/read_track/collect_reports.\n"
+    "- Waves that depend on each other or merge results: launch them all at once with spin(topology=\"chain\"|\"bus\"|\"tree\"|\"hybrid\", nodes=[...], links=[{from, to}]); each node starts when its upstreams complete and gets their reports.\n"
+    "- Use diverse models: route sub-workers across antigravity (gemini-3.8-flash-low/medium), opencode and pi; never use pools below shed_at_pct (20%).\n"
+    "- Several reads or Subway calls in a row: do them in one run_script call (Code Mode) instead of many tool calls.\n"
     "- If a sub-worker or test fails, immediately spin a fixer sub-worker automatically without waiting for user input."
 )
 _WORKER_STANDING_RULES = """SUBWAY STANDING RULES
-Never read a file over 400 lines whole; grep for what you need, then read line ranges. For a Python symbol, read_symbol(file, symbol) first; claim_symbol(file, symbol) before editing it, and only fall back to claim_file when the change truly spans a whole file. Change only what the task asks.
+Never read a file over 400 lines whole; grep for what you need, then read line ranges. For a Python symbol, read_symbol(file, symbol) first; lock(action="claim_symbol", filepath=..., symbol=...) before editing it, and only fall back to lock(action="claim") when the change truly spans a whole file. Change only what the task asks.
 Handle applicable edge cases: missing/corrupt inputs; claude, antigravity, opencode, copilot, local, custom; ask, auto_safe, auto_approve; isolated and in-place workers; silent providers.
 On retry, reroute, or copy, preserve max_tokens, max_seconds, budgets, privacy, permissions, and launcher. Use the worker's own identity for its records.
 For concurrency, use existing atomic-write helpers and state locks. Never log or print secrets.
@@ -209,7 +211,7 @@ from chat_readers import (_sync_opencode_agent_stubs, save_alias, _checkpoint_ke
 from heuristics import DECISION_PATTERNS, DECISION_RE  # noqa: E402
 
 
-from chat_readers import (render_decisions, render_chat)
+from chat_readers import (render_decisions, extract_highlights, render_chat)
 
 
 # --------------------------------------------------------------------------
@@ -261,6 +263,7 @@ from chat_readers import _file_may_contain
 
 from agent_chat import t_agent_chat
 from cli_tools import (t_search_chat, t_tag_chat, t_read_chat, t_send_note, t_check_notes, t_whoami, t_reply_note, t_fastmail_status)
+from cli_tools.chats import t_split_compaction
 from fastmail_broadcast import t_ask_room
 from postmail import (t_mail_post, t_mail_list, t_mail_ack, t_mail_cancel, t_mail_edit, t_post_mail, t_list_mail, t_edit_mail, t_cancel_mail, list_mail_items, evaluate_mail_items, recover_interrupted_mail)
 
@@ -323,6 +326,33 @@ def t_list_lanes(project: str = "") -> str:
     return "\n".join(lines)
 
 
+def _emit_lane_ship_manifest(lane, action, gate_status="pass", version=None, thread_id="main"):
+    """Emit a lane/ship manifest event, never raising exceptions."""
+    try:
+        from manifest.envelope import make_envelope
+        from manifest.store import append_event
+
+        tid = str(thread_id or "main")
+        block = {
+            "type": "lane_ship",
+            "lane": str(lane),
+            "action": str(action),
+            "gate_status": str(gate_status),
+            "version": version,
+        }
+        ev = make_envelope(
+            thread=tid,
+            provider="subway",
+            origin="subway",
+            role="subway",
+            block=block,
+            actor={"kind": "station", "id": tid, "verified": True},
+        )
+        append_event(tid, ev, base_dir=SUBWAY_DIR)
+    except Exception:
+        pass
+
+
 def t_lane(
     action: str,
     name: str = "",
@@ -341,12 +371,19 @@ def t_lane(
     try:
         if act == "create":
             res = _lanes.create(p, name, branch=branch or None, base=base or None, role=role or "dev")
+            _emit_lane_ship_manifest(res.get("name") or name, "create", gate_status="pass")
             return f"Created lane '{res['name']}' on branch '{res['branch']}' at {res['worktree']}."
+        if act == "switch":
+            # Some callers/workflows use switch as an action
+            _emit_lane_ship_manifest(name, "switch", gate_status="pass")
+            return f"Switched to lane '{name}'."
         if act == "remove":
             res = _lanes.remove(p, name, force=bool(force))
             return f"Removed lane '{res['name']}' (branch '{res.get('branch', '')}' kept)."
         if act == "default":
             d = _lanes.set_default(p, name)
+            if d:
+                _emit_lane_ship_manifest(name, "switch", gate_status="pass")
             return f"Default lane set to '{d}'." if d else "Default lane cleared."
         if act == "freeze":
             res = _lanes.set_frozen(p, name, bool(frozen))
@@ -384,6 +421,10 @@ def t_ship_lane(lane: str, dry_run: bool = True, run_tests: bool = True) -> str:
     import ship_preflight as _preflight
 
     result = _preflight.run(worktree, run_tests=bool(run_tests))
+    ok = bool(result.get("ok", True))
+    gate_status = "pass" if ok else "fail"
+    _emit_lane_ship_manifest(name, "preflight", gate_status=gate_status)
+
     lines = []
     for c in result.get("checks", []):
         mark = "PASS" if c.get("ok") else "FAIL"
@@ -399,7 +440,7 @@ from worker_supervision.code_items import _extract_code_item, outline
 # --------------------------------------------------------------------------
 
 WORKER_ID_RE = re.compile(r"^worker_[0-9a-f]{6}$")
-VALID_CAPABILITIES = {"files:read", "files:write", "terminal:safe", "terminal:full", "browser", "mcp", "subagents", "desktop"}
+VALID_CAPABILITIES = {"files:read", "files:write", "terminal:safe", "terminal:full", "browser", "mcp", "subagents", "desktop", "stores:read"}
 from local_models import LADDER, effort_levels, resolve_effort, _claude_efforts  # noqa: E402
 VALID_EFFORTS = LADDER
 ACTIVE_WORKER_STATES = ("pending_approval", "launching", "running", "stopping")
@@ -407,6 +448,29 @@ DEFAULT_WORKER_TIMEOUT = 3600
 
 
 from workers import (_archive_dir, _worker_file, _exit_file, _log_file, _load_worker, _save_worker, _strftime, _pid_alive, _log_tail, _job_type, _is_read_only_prompt, _worker_expected_to_edit, _git_change_fingerprint, _git_status_entries, _git_dirty_paths)
+
+
+def live_worker_id() -> str:
+    """Return SUBWAY_WORKER_ID from os.environ only if that worker is active and its pid (if any) is alive."""
+    wid = os.environ.get("SUBWAY_WORKER_ID", "").strip()
+    if not wid:
+        return ""
+    meta = _load_worker(wid)
+    if not isinstance(meta, dict):
+        return ""
+    status = str(meta.get("status") or "").strip().lower()
+    active_states = set(ACTIVE_WORKER_STATES) | {"running", "starting", "claimed", "assigned", "active"}
+    if status not in active_states:
+        return ""
+    pid = meta.get("pid")
+    if pid not in (None, ""):
+        try:
+            pid_int = int(pid)
+        except (TypeError, ValueError):
+            return ""
+        if pid_int <= 0 or not _pid_alive(pid_int):
+            return ""
+    return wid
 
 
 _HEADLESS_DENIAL_RE = re.compile(r'required the "([\w:.\-]+)" permission that headless mode cannot prompt for')
@@ -441,7 +505,7 @@ from threadlog import (  # noqa: E402
 
 
 from local_models import load_custom_providers
-from model_benchmarks import benchmark_strengths, refresh_benchmarks
+from model_benchmarks import benchmark_axis_strengths, benchmark_costs, benchmark_strengths, refresh_benchmarks
 
 
 _discovery_lock = threading.Lock()
@@ -559,6 +623,7 @@ from workers import (_lineage_parent, _inherit_from_parent)
 from threadlog import _THREAD_PARENT, WORKER_RAM  # noqa: E402 — thread recording (section 4/7)
 
 from hub_tools import t_hub_servers, t_hub_tools, t_hub_call  # noqa: E402
+from code_mode import t_run_script, TOOL_SPEC as _RUN_SCRIPT_SPEC  # noqa: E402 — R29 Code Mode
 from workers import (_thread_parent, _thread_record, _thread_finished, _thread_root, _thread_root_for_caller, _settings_snapshot, t_spin_worker)  # noqa: E402
 from concurrency import (run_concurrent, t_run_concurrent)
 
@@ -647,7 +712,7 @@ from worker_supervision import (stream_activity, _agy_rules, _claude_resume, _ag
 from usage import (_add_usage, _copilot_fresh_input, _normalise_copilot_worker_record, _check_cap, _resume_reuses_cache, _quota_error_event_text)
 
 
-from worker_supervision import (_pump_plain, _pump_pi, _pump_claude, _pump_agy, _process_copilot_event)
+from worker_supervision import (_pump_plain, _pump_pi, _pump_cursor, _pump_apple, _pump_claude, _pump_agy, _process_copilot_event)
 
 
 from chat_readers import parse_copilot_jsonl
@@ -697,6 +762,7 @@ from chat_readers import _opencode_api
 from usage import _opencode_session_tokens
 
 
+from workers.topology import spin as t_spin
 from workers.acp_pump import _opencode_progress_guard, _pump_opencode  # noqa: F401
 
 
@@ -843,12 +909,23 @@ from hud_server.lifecycle import _hud_cache_lock, _hud_cache
 from hud_server import (mark_hud_cache_stale, _bg_refresh_hud, get_hud_data, t_hud_status)
 
 
-def t_app_action(app_id: str, action: str = "run", title: str = "", date: str = "", notes: str = "", list_name: str = "", script: str = "") -> str:
+def t_app_action(app_id: str, action: str = "run", title: str = "", date: str = "", notes: str = "", list_name: str = "", script: str = "", foreground: bool = False, uri: str = "", restart: bool = False) -> str:
     """Run a gated action on a connected/discovered local app via app_connectors.run_action."""
     from hud_server import app_connectors
-    return json.dumps(app_connectors.run_action(
-        app_id=app_id, action=action, script=script, title=title, date=date, notes=notes, list_name=list_name,
-    ))
+    res = app_connectors.run_action(
+        app_id=app_id, action=action, script=script, title=title, date=date, notes=notes, list_name=list_name, foreground=foreground,
+        uri=uri, restart=restart,
+    )
+    try:
+        __import__("workers.steps", fromlist=["audit"]).audit(
+            "app",
+            f"{app_id}/{action}",
+            ok=not (isinstance(res, dict) and res.get("error")),
+            note=str((res or {}).get("error") or "") if isinstance(res, dict) else "",
+        )
+    except Exception:
+        pass
+    return json.dumps(res)
 
 
 _POLL_GUARD_CACHE: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
@@ -924,6 +1001,7 @@ _ONBOARDING_USE_WHEN = {
     "project_files": "Find files in the project by name for the composer's @ mentions.",
     "context_slice": "Build a token-capped context slice of files and threads for a prompt.",
     "thread_export": "Export a whole thread (ledger, workers, patches) as Markdown or JSON.",
+    "split_compaction": "Show, propose, spin, park, or continue (as a live chat) compaction-split highlights for a chat.",
     "send_note": "Leave a dispatch/mailbox note for another agent window.",
     "reply_note": "Reply to a fast mail message; marks the original replied.",
     "fastmail_status": "Show fast mail outbox/inbox states.",
@@ -949,8 +1027,11 @@ def t_subway(tool: str, args: Optional[Dict[str, Any]] = None) -> str:
     """Stable dispatcher to call any Subway tool by name."""
     _s = _lr_server()
     if tool == "list":
+        _hidden = getattr(_s, "HIDDEN_TOOLS", ())
         tools = []
         for name, (_fn, spec) in _s.TOOLS.items():
+            if name in _hidden:
+                continue
             item = {"name": name, "inputSchema": spec.get("inputSchema", {})}
             if name in _ONBOARDING_USE_WHEN:
                 item["use_when"] = _ONBOARDING_USE_WHEN[name]
@@ -1060,7 +1141,37 @@ def t_remote_test(station: str, cmd: str = "pytest -q", cwd: str = "", timeout: 
     return remote_bridge.remote_test(station, cmd, cwd, timeout)
 
 
+def t_tool_search(query: str = "", select: str = "", limit: int = 8) -> str:
+    """Find Subway tools and return their full schemas (a Subway version of Claude Code's ToolSearch)."""
+    items = {n: spec for n, (_f, spec) in TOOLS.items() if n not in HIDDEN_TOOLS}
+    if select:
+        names = [s.strip() for s in select.split(",") if s.strip()]
+        hits = [n for n in names if n in items]
+    else:
+        q = [w for w in (query or "").lower().split() if w]
+        scored = []
+        for n, spec in items.items():
+            text = (n + " " + str(spec.get("description", ""))).lower()
+            s = sum(3 if w in n.lower() else 1 for w in q if w in text)
+            if s:
+                scored.append((-s, n))
+        hits = [n for _s2, n in sorted(scored)[:max(1, min(int(limit or 8), 20))]]
+    return json.dumps([{"name": n, "description": items[n].get("description", ""), "inputSchema": items[n].get("inputSchema", {})} for n in hits])
+
+
+# Tools still callable (tools/call and subway(tool=...)) but left out of tools/list, so each turn sends fewer schemas.
+HIDDEN_TOOLS = {"mail_post", "mail_list", "mail_edit", "mail_cancel"}
+# Code Mode lists only these with full schemas; every other tool runs through run_script (call('name', **args)).
+CORE_TOOLS = ("run_script", "subway", "tool_search", "approve_worker", "answer_permission", "check_notes")
+
 TOOLS = {
+    "spin": (t_spin, {"description": "Run a whole delegation graph in one call. topology: star (independent nodes), bus (every node feeds the last), chain/pipeline (in order), tree (first node, then the rest), ring (producer + critic rounds), mesh (peers share a track; with no nodes, action= post/claim/complete/release/items on the blackboard), hybrid (a node may hold its own topology/nodes/links). Empty topology lets the router pick. A node starts only when every upstream completed; a failed upstream skips what is below it.", "inputSchema": {"type": "object", "properties": {
+        "topology": {"type": "string", "enum": ["", "star", "bus", "chain", "pipeline", "tree", "ring", "mesh", "hybrid", "adaptive"]},
+        "nodes": {"type": "array", "items": {"type": "object"}, "description": "spin_worker arguments per node, plus a unique id."},
+        "links": {"type": "array", "items": {"type": "object"}, "description": "[{from, to}] by node id. Omit to use the topology's default wiring."},
+        "verify": {"type": "string", "description": "Check the last node(s) must run and report; the pass rule for a ring."},
+        "budget": {"type": "object", "description": "max_tokens, max_seconds, max_tool_calls per node; max_rounds for a ring; policy all_completed|allow_partial."},
+        "prompt": {"type": "string"}, "role": {"type": "string"}, "track": {"type": "string"}, "action": {"type": "string"}}}}),
     "subway": (t_subway, {
         "description": "Stable dispatcher to call any Subway tool (including newly reloaded tools) by name. tool='list' returns names, schemas, and use-when hints.",
         "inputSchema": {"type": "object", "required": ["tool"], "properties": {
@@ -1230,6 +1341,22 @@ TOOLS = {
             "line": {"type": "string", "description": "Pick this provider's copy when several have the name."},
         }},
     }),
+    "railyard": (lambda **kw: __import__("railyard_tools").t_railyard(**kw), {
+        "description": "Read-only view of the provider feature registry (skills, agents, commands, hooks, plugins, MCP) per provider; thin index.",
+        "inputSchema": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Filter by name, description, or portable_id substring."},
+            "kind": {"type": "string", "description": "Filter by feature kind (skill, agent, command, hook, plugin, mcp, ...)."},
+            "provider": {"type": "string", "description": "Filter by provider name."},
+            "limit": {"type": "integer", "description": "Max rows to return (default 50)."},
+        }},
+    }),
+    "use_feature": (lambda **kw: __import__("railyard_tools").t_use_feature(**kw), {
+        "description": "Describe how to use a registry feature. Returns native invoke text when feature_native, otherwise portable skill/description fallback.",
+        "inputSchema": {"type": "object", "required": ["name"], "properties": {
+            "name": {"type": "string", "description": "Feature id, portable_id, or name."},
+            "provider": {"type": "string", "description": "Optional provider filter."},
+        }},
+    }),
     "wake_status": (t_wake_status, {
         "description": "Report whether this Mac can be woken for network access (pmset womp/powernap), with the exact commands to enable it.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -1370,6 +1497,7 @@ TOOLS = {
             "fmt": {"type": "string", "default": "md", "description": "Export format: 'md', 'json', or 'patch'."},
         }},
     }),
+    "split_compaction": (t_split_compaction, {"description": "Show (status), propose (plan), spin, park, or continue compaction-split highlights for a chat. continue opens each chosen topic as a live chat in its provider's app, seeded with only that topic and linked back.", "inputSchema": {"type": "object", "required": ["chat_id"], "properties": {"chat_id": {"type": "string"}, "action": {"type": "string", "enum": ["status", "plan", "spin", "park", "continue"], "default": "status"}, "track": {"type": "string", "default": "main"}, "ids": {"type": "array", "items": {"type": "string"}}}}}),
     "signoff_file": (t_signoff_file, {
         "description": "Review and sign off on a completed file modification. The agent that changed a file can't approve it.",
         "inputSchema": {"type": "object", "required": ["filepath"], "properties": {
@@ -1482,6 +1610,7 @@ TOOLS = {
             "timeout": {"type": "integer", "default": 120},
         }},
     }),
+    "tool_search": (t_tool_search, {"description": "Find Subway tools by keywords (query) or exact names (select='a,b') and get their full argument schemas. Only a few tools are listed directly; call the rest through run_script: call('name', **args).", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "select": {"type": "string"}, "limit": {"type": "integer", "default": 8}}}}),
     "list_terminals": (t_list_terminals, {
         "description": "List terminals your user has opted in to sharing: name, folder, last command, failures.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -1514,7 +1643,8 @@ TOOLS = {
     }),
     "hub_servers": (t_hub_servers, {"description": "List every agent's MCP servers that Subway can lend (Claude, Antigravity, OpenCode, Claude Desktop, Gemini).", "inputSchema": {"type": "object", "properties": {"project": {"type": "string", "description": "Project dir for project-scoped servers."}}}}),
     "hub_tools": (t_hub_tools, {"description": "List one shared MCP server's tools and input schemas.", "inputSchema": {"type": "object", "required": ["server"], "properties": {"server": {"type": "string"}, "project": {"type": "string"}}}}),
-    "hub_call": (t_hub_call, {"description": "Call a tool on another agent's MCP server through Subway. Workers need it granted with spin_worker(needs=[...]).", "inputSchema": {"type": "object", "required": ["server", "tool"], "properties": {"server": {"type": "string"}, "tool": {"type": "string"}, "arguments": {"type": "object"}, "project": {"type": "string"}}}}),
+    "hub_call": (t_hub_call, {"description": "Call a tool on another agent's MCP server through Subway. Workers need it granted with spin_worker(needs=[...]).", "inputSchema": {"type": "object", "required": ["server", "tool"], "properties": {"server": {"type": "string"}, "tool": {"type": "string"}, "arguments": {"type": "object"}, "project": {"type": "string"}, "visible": {"type": "boolean", "description": "Show the lent browser window for this call (overrides the hub_browser_visible setting)."}}}}),
+    "run_script": (t_run_script, _RUN_SCRIPT_SPEC),
     "spin_worker": (t_spin_worker, {
         "description": "Queue an autonomous worker (Claude Code, OpenCode, or Antigravity) for your user's approval. "
                        "Before calling, ask your user whether they want a budget for it. Nothing runs until they approve. "
@@ -1523,6 +1653,8 @@ TOOLS = {
             "role": {"type": "string", "description": "Brief 2-5 word job title for the worker (e.g. 'Unit Tester')."},
             "prompt": {"type": "string", "description": "Clear actionable instruction for the subagent."},
             "code": {"type": "array", "items": {"type": "string"}, "description": "Deterministic code packet items to include with prompt."},
+            "pattern": {"type": "string", "default": "", "description": "Optional named workflow pattern (e.g. quick_fix, feature_build, critical_change, parallel_audit, review_only, boost)."},
+            "allowed_files": {"type": "array", "items": {"type": "string"}, "description": "Optional least-files allowlist enforced live by guard.py on edits."},
             "attachments": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths returned by /api/composer/upload."},
             "provider": {"type": "string", "default": "auto",
                          "description": "'auto' picks the agent from what the task needs. 'local' uses Ollama through OpenCode."},
@@ -1549,12 +1681,18 @@ TOOLS = {
             "mode": {"type": "string", "enum": ["standard", "god"], "default": "standard", "description": "'god' turns permission prompts off. Only with your user's explicit request."},
             "permission_mode": {"type": "string", "enum": ["ask", "auto_safe", "auto_approve"],
                                 "description": "Omit to use this chat's effective mode: its own per-chat override if your user set one, else their universal default. A per-chat override always wins over the universal default. 'ask' sends every request to this chat and the HUD. 'auto_safe' auto-approves a read-only list. 'auto_approve' never asks: use it only if your user said so."},
+            "work_mode": {"type": "string", "enum": ["plan", "explore", "build"], "description": "plan/explore: read-only research using the provider's native plan mode; build: normal work. Default: the caller chat's layered work_mode, else build."},
             "capabilities": {"type": "array", "items": {"type": "string", "enum": sorted(VALID_CAPABILITIES)}, "description": "Default: files:read, files:write, terminal:safe."},
             "budget_session_pct": {"type": "number", "description": "Most of the 5-hour limit this worker may use, in points. Checked before it starts, and it's stopped when reached."},
             "budget_weekly_pct": {"type": "number", "description": "Most of the weekly limit this worker may use, in points. Checked before it starts, and it's stopped when reached."},
             "max_budget_usd": {"type": "number", "description": "Hard USD spend cap. Enforced by Claude and Copilot workers."},
             "thread": {"type": "string", "description": "Continue an existing chat of that agent, by @alias or ID, instead of starting fresh."},
+            "fork": {"type": "boolean", "default": False, "description": "With thread: fork that chat instead of continuing it (native on Claude and pi, a decisions primer elsewhere)."},
+            "fresh": {"type": "boolean", "description": "Start a new lineage instead of continuing a recent stopped or failed worker on the same task."},
+            "steps": {"type": "array", "items": {"type": "object"}, "description": "Ordered tool plan: [{kind: skill|mcp|app|tool, target, args, on_fail: retry|stop|skip, max_retries}]. The worker reports each with worker_step; step n's output is handed to step n+1."},
             "needs": {"type": "array", "items": {"type": "string"}, "description": "MCP hub server keys/names this worker needs access to."},
+            "features": {"type": "array", "items": {"type": "string"}, "description": "Subway features to switch on for this worker (names from use_feature)."},
+            "thread_kind": {"type": "string", "description": "Internal: the kind of thread this worker runs for (child, independent, fork); set by spin_thread."},
             "skills": {"type": "array", "items": {"type": "string"}, "description": "Skills to lend this worker (names from list_skills); their instructions are added to its brief. Max 4."},
             "then": {"type": "string", "description": "Optional JSON list of follow-up steps. Each step: role, prompt, provider, model, when, include, other_provider, max_tokens, verdict, capabilities, effort, then. The next worker starts when this one finishes."},
             "units": {"type": "array", "items": {"type": "object", "required": ["title", "prompt"], "properties": {
@@ -1576,6 +1714,140 @@ TOOLS = {
             "peer_sandbox": {"type": "string", "description": "Internal: the linked station's sandbox grant (set by the HUD relay)."},
             "peer_relation": {"type": "string", "description": "Internal: the linked station's relation to this device (set by the HUD relay)."},
         }},
+    }),
+    "spin_thread": (lambda **kw: __import__("spawn_thread").t_spin_thread(**kw), {
+        "description": "Open a named thread (a new chat, not just a task run): hands it a brief and returns a thread_<6hex> handle. "
+                       "Kinds: child (default, spawned under a parent), independent (no parent edge), shadow (watches another thread), "
+                       "fork (continues from another thread's context). Same approval, budget and permission rules as spin_worker.",
+        "inputSchema": {"type": "object", "required": ["name", "brief"], "properties": {
+            "name": {"type": "string", "description": "Short name for the child thread."},
+            "brief": {"type": "string", "description": "What the child thread should do."},
+            "provider": {"type": "string", "default": "auto"},
+            "parent_thread_id": {"type": "string", "description": "Parent thread (alias, chat id or thread_<6hex>); omit for a top-level thread."},
+            "permission_mode": {"type": "string"},
+            "model": {"type": "string"},
+            "max_tokens": {"type": "integer"},
+            "max_seconds": {"type": "integer"},
+            "max_tool_calls": {"type": "integer"},
+            "track": {"type": "string", "default": "main"},
+            "capabilities": {"type": "array", "items": {"type": "string", "enum": ["browser", "desktop", "files:read", "files:write", "mcp", "stores:read", "subagents", "terminal:full", "terminal:safe"]},
+                             "description": "Same as spin_worker; add 'mcp' so the thread can call Subway tools (e.g. an overseer)."},
+            "skills": {"type": "array", "items": {"type": "string"}, "description": "Skills to lend (max 4)."},
+            "code": {"type": "array", "items": {"type": "string"}, "description": "Code packet items (path:symbol)."},
+            "effort": {"type": "string"},
+            "isolate": {"type": "boolean"},
+            "kind": {"type": "string", "enum": ["child", "independent", "shadow", "fork"], "description": "child (default), independent (no parent edge, depth 0), shadow (watches a thread), fork (continues another thread)."},
+            "watch": {"type": "string", "description": "Thread id the shadow watches, or the source thread for a fork. Required for shadow and fork."},
+            "intervene": {"type": "boolean", "description": "Shadow only: may it steer the watched thread."},
+            "native": {"type": "boolean", "description": "Independent only (default true): open it as a native chat of its provider, listed in the chat panel like a HUD-made chat. false runs it as worker turns."},
+        }},
+    }),
+    "thread_send": (lambda **kw: __import__("spawn_thread").t_thread_send(**kw), {
+        "description": "Give an existing thread new work or a result. It lands in the thread's inbox and the thread wakes on its own "
+                       "conversation: one record, no new chain. Takes thread_<6hex>, a thread name, or a worker id of an older thread "
+                       "(that thread is moved into a native record first).",
+        "inputSchema": {"type": "object", "required": ["thread", "text"], "properties": {
+            "thread": {"type": "string"}, "text": {"type": "string"}}},
+    }),
+    "close_thread": (lambda **kw: __import__("spawn_thread").t_thread_close(**kw), {
+        "description": "Close a thread for good: status stopped, inbox cleared, pending wake cancelled, active run stopped, child threads closed too (cascade). A closed thread is never woken, doctored or relaunched.",
+        "inputSchema": {"type": "object", "required": ["thread"], "properties": {
+            "thread": {"type": "string"}, "reason": {"type": "string"}, "cascade": {"type": "boolean", "default": True}}},
+    }),
+    "reopen_thread": (lambda **kw: __import__("spawn_thread").t_thread_reopen(**kw), {
+        "description": "Reopen a closed thread for fresh work with its memory, without re-running old work: status idle, stale inbox/pending wakes cleared, closed_at kept.",
+        "inputSchema": {"type": "object", "required": ["thread"], "properties": {
+            "thread": {"type": "string"},
+            "message": {"type": "string"},
+            "text": {"type": "string"},
+            "provider": {"type": "string"},
+            "model": {"type": "string"},
+            "reason": {"type": "string"},
+            "max_tokens": {"type": "integer"},
+            "max_seconds": {"type": "integer"},
+            "max_tool_calls": {"type": "integer"},
+        }},
+    }),
+    "task_add": (lambda **kw: __import__("thread_tasks").t_task_add(**kw), {
+        "description": "Add a task to the shared task departure board (HUD Tasks page). Status: todo, doing, research, blocked, stalled (rate limit/unfinished), handoff, migrate, done, dropped, scrapped.",
+        "inputSchema": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string"}, "thread": {"type": "string", "description": "Thread/chat alias or id the task belongs to."}, "status": {"type": "string", "enum": ["todo", "doing", "research", "blocked", "stalled", "handoff", "migrate", "done", "dropped", "scrapped"]}, "track": {"type": "string", "default": "main"}, "owner": {"type": "string"}, "flags": {"type": "array", "items": {"type": "string"}, "description": "Flags (bare name or name:value, e.g. snoozed:1764000000, superseded:t_abc, delegated:worker_x, transformed:t_old, schedule:sch_1): teamwork, priority, settled, ignored, snoozed, trigger, schedule, needs_review, uncommitted, discarded, superseded, delegated, transformed, unresolved, abandoned."}, "due": {"type": "string"}, "detail": {"type": "string", "description": "Free-text plan notes or details (max 4000 chars)."}}},
+    }),
+    "task_update": (lambda **kw: __import__("thread_tasks").t_task_update(**kw), {
+        "description": "Change a board task's status, title, flags, owner, due date, or detail.",
+        "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}, "status": {"type": "string", "enum": ["todo", "doing", "research", "blocked", "stalled", "handoff", "migrate", "done", "dropped", "scrapped"]}, "title": {"type": "string"}, "flags_add": {"type": "array", "items": {"type": "string"}, "description": "Flags to add (bare name or name:value): teamwork, priority, settled, ignored, snoozed, trigger, schedule, needs_review, uncommitted, discarded, superseded, delegated, transformed, unresolved, abandoned."}, "flags_remove": {"type": "array", "items": {"type": "string"}, "description": "Flags to remove (bare name or name:value): teamwork, priority, settled, ignored, snoozed, trigger, schedule, needs_review, uncommitted, discarded, superseded, delegated, transformed, unresolved, abandoned."}, "owner": {"type": "string"}, "due": {"type": "string"}, "detail": {"type": "string", "description": "Free-text plan notes or details (max 4000 chars); pass empty string to clear."}}},
+    }),
+    "task_get": (lambda **kw: __import__("thread_tasks").t_task_get(**kw), {
+        "description": "Get a single board task by id, including its detail.",
+        "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}},
+    }),
+    "worker_step": (lambda **kw: __import__("workers.steps", fromlist=["t_worker_step"]).t_worker_step(**kw), {
+        "description": "Workers: report a step of your [SUBWAY STEPS] plan (ok|failed|skipped) and get the next step with the previous output.",
+        "inputSchema": {"type": "object", "required": ["n", "status"], "properties": {"n": {"type": "integer"}, "status": {"type": "string", "enum": ["ok", "failed", "skipped"]}, "output": {"type": "string"}}},
+    }),
+    "task_list": (lambda **kw: __import__("thread_tasks").t_task_list(**kw), {
+        "description": "List board tasks as a table, optionally for one thread, or pass id for a single task with its detail.",
+        "inputSchema": {"type": "object", "required": [], "properties": {"thread": {"type": "string"}, "include_archived": {"type": "boolean", "default": False}, "id": {"type": "string", "description": "Optional task id to show a single task with its detail."}}},
+    }),
+    "my_state": (lambda **kw: __import__("state_card").build(
+        str(kw.get("chat_id") or "").strip() or str((__import__("server").detect_self() or {}).get("id") or "")
+    ), {
+        "description": "This chat's live workers, spawned threads and open tasks in <=20 lines. Call after compaction or when results pile up.",
+        "inputSchema": {"type": "object", "required": [], "properties": {"chat_id": {"type": "string", "description": "Chat/session id; defaults to the caller's own chat."}}},
+    }),
+    "locate": (lambda **kw: __import__("locate").t_locate(**kw), {
+        "description": "Find where code for a task lives without reading files: ranks path:symbol by keyword hits (model-free). Feed results to spin_worker code=[...].",
+        "inputSchema": {"type": "object", "required": ["keywords"], "properties": {
+            "keywords": {"type": "array", "items": {"type": "string"}},
+            "project_dir": {"type": "string"}, "limit": {"type": "integer", "default": 20}}}
+    }),
+    "apply_edits": (lambda **kw: __import__("apply_edits").t_apply_edits(**kw), {
+        "description": "Apply exact old->new edits without a model (each old must match once), run verify, revert on failure, optional commit. Use when the brief already holds the code.",
+        "inputSchema": {"type": "object", "required": ["edits"], "properties": {
+            "edits": {"type": "array", "items": {"type": "object", "required": ["path", "old", "new"], "properties": {
+                "path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}}}},
+            "verify": {"type": "string"}, "commit": {"type": "string"}, "project_dir": {"type": "string"}}}
+    }),
+    "distill_worker": (lambda **kw: __import__("workers.distill", fromlist=["t_distill_worker"]).t_distill_worker(**kw), {
+        "description": "Draft a reusable SKILL.md from a finished worker run (brief, verify, files, steps, pitfalls, outcome), model-free. save=true writes it to the distilled skills folder.",
+        "inputSchema": {"type": "object", "required": ["worker_id"], "properties": {
+            "worker_id": {"type": "string"}, "name": {"type": "string"},
+            "save": {"type": "boolean", "default": False}, "root": {"type": "string"}}}
+    }),
+    "task_archive": (lambda **kw: __import__("thread_tasks").t_task_archive(**kw), {
+        "description": "Archive board tasks by id (list or comma-separated).",
+        "inputSchema": {"type": "object", "required": ["ids"], "properties": {"ids": {"type": ["array", "string"], "items": {"type": "string"}}}},
+    }),
+    "task_share": (lambda **kw: __import__("thread_tasks").t_task_share(**kw), {
+        "description": "Export board tasks (one thread or all) as a markdown table to share.",
+        "inputSchema": {"type": "object", "required": [], "properties": {"thread": {"type": "string"}}},
+    }),
+    "schedule_add": (lambda **kw: __import__("schedules").t_schedule_add(**kw), {
+        "description": "Add a station cron schedule. Kinds: spin (worker), note (to=), tool (tool=).",
+        "inputSchema": {"type": "object", "required": ["name", "cron"], "properties": {"to": {"type": "string", "description": "Deliver the prompt as a note to this chat (@alias or id) instead of spinning a worker; use it to wake a chat, e.g. when a usage limit resets."}, 
+            "name": {"type": "string", "description": "Schedule name; used as worker role."},
+            "cron": {"type": "string", "description": "5-field cron (min hour dom month dow), optional CRON_TZ=Area/City prefix."},
+            "prompt": {"type": "string", "description": "Prompt passed to the spun worker."},
+            "provider": {"type": "string", "default": "auto"},
+            "model": {"type": "string", "default": ""},
+            "max_tokens": {"type": "integer"},
+            "max_seconds": {"type": "integer"},
+            "max_tool_calls": {"type": "integer"},
+            "goal": {"type": "string", "description": "A durable goal: each run sees it and the previous run's report; the schedule stops when a run reports GOAL MET"},
+            "max_runs": {"type": "integer"},
+            "tool": {"type": "object", "description": "Run one tool at the cron time instead of a worker: {server: 'subway' or a hub server like 'apify', tool, arguments}. Result goes to `to` as a note and to last_result."},
+        }},
+    }),
+    "schedule_list": (lambda **kw: __import__("schedules").t_schedule_list(**kw), {
+        "description": "List station cron schedules.",
+        "inputSchema": {"type": "object", "required": [], "properties": {}},
+    }),
+    "schedule_remove": (lambda **kw: __import__("schedules").t_schedule_remove(**kw), {
+        "description": "Remove a station cron schedule by id.",
+        "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}},
+    }),
+    "schedule_toggle": (lambda **kw: __import__("schedules").t_schedule_toggle(**kw), {
+        "description": "Enable or disable a station cron schedule.",
+        "inputSchema": {"type": "object", "required": ["id", "enabled"], "properties": {"id": {"type": "string"}, "enabled": {"type": "boolean"}}},
     }),
     "spin_batch": (t_spin_batch, {
         "description": "Queue a big job for a local model: files are split into chunks that fit in memory and processed one at a time, "
@@ -1602,6 +1874,7 @@ TOOLS = {
             "subtasks": {"type": "array", "items": {"type": "string"}, "description": "One non-overlapping part per worker."},
             "max_tokens_each": {"type": "integer", "default": 0}, "permission_mode": {"type": "string", "enum": ["ask", "auto_safe", "auto_approve"]},
             "priority": {"type": "string", "enum": ["urgent", "normal", "low"], "default": "normal", "description": "Worker priority: urgent, normal, or low."},
+            "code": {"type": "array", "items": {"type": "string"}, "description": "Code packets as path:symbol; each worker gets the exact code, so it never searches."},
         }},
     }),
     "run_concurrent": (t_run_concurrent, {
@@ -1613,6 +1886,7 @@ TOOLS = {
                 "description": "List of task dicts (each with prompt, role, files, provider, model, max_tokens, etc.)."
             },
             "track": {"type": "string", "default": "main", "description": "Shared context track name."},
+            "auto_schedule": {"type": "boolean", "description": "Default: plain fan-out, and coupled tasks are scheduled instead of refused. true: always schedule; false: refuse coupled tasks. Order coupled tasks (shared files/imports) into waves; independent ones still run at once."},
         }},
     }),
     "stop_worker": (t_stop_worker, {
@@ -1620,6 +1894,7 @@ TOOLS = {
         "inputSchema": {"type": "object", "required": ["worker_id"], "properties": {
             "worker_id": {"type": "string", "description": "Worker ID to stop."},
             "reason": {"type": "string", "description": "Why it's being stopped."},
+            "cascade": {"type": "boolean", "default": False, "description": "If true, also cancel chained follow-up steps (including after='any' units) and stop/reject active sub-workers."},
         }},
     }),
     "instruct_worker": (t_instruct_worker, {
@@ -1661,6 +1936,7 @@ TOOLS = {
             "track": {"type": "string", "default": "main"},
             "budget_per_phase": {"type": "number", "default": 0, "description": "USD cap per participant per phase. 0 means unlimited."},
             "project_dir": {"type": "string", "description": "Working directory (default: current workspace)."},
+            "code": {"type": "array", "items": {"type": "string"}, "description": "Code packets as path:symbol; each worker gets the exact code, so it never searches."},
         }},
     }),
     "stop_iteration": (t_stop_iteration, {
@@ -1730,6 +2006,7 @@ TOOLS = {
         "inputSchema": {"type": "object", "required": ["worker_id"], "properties": {
             "worker_id": {"type": "string", "description": "Worker ID, e.g. worker_ab12cd."},
             "timeout_seconds": {"type": "integer", "default": 600, "description": "Give up after this long and report the worker's last state."},
+            "follow_chain": {"type": "boolean", "default": True, "description": "Follow then=/unit chains to their last worker (default true)."},
         }},
     }),
     "worker_status": (t_worker_status, {
@@ -1792,7 +2069,7 @@ TOOLS = {
         }},
     }),
     "app_action": (t_app_action, {
-        "description": "Run a gated action on a connected/discovered local app (e.g. Calendar create_event, Reminders create_reminder, open, or safe AppleScript without shell).",
+        "description": "Run a gated action on a connected/discovered local app (e.g. Calendar create_event, Reminders create_reminder, open, or safe AppleScript without shell). Runs in the background by default; pass foreground=true only when the user asks to see the app.",
         "inputSchema": {"type": "object", "properties": {
             "app_id": {"type": "string", "description": "App id or name (e.g. 'calendar', 'reminders')."},
             "action": {"type": "string", "default": "run", "description": "Action: open, create_event, create_reminder, or run."},
@@ -1801,6 +2078,9 @@ TOOLS = {
             "notes": {"type": "string", "default": "", "description": "Notes/body text."},
             "list_name": {"type": "string", "default": "", "description": "Optional Reminders list name."},
             "script": {"type": "string", "default": "", "description": "Optional AppleScript (shell execution forbidden)."},
+            "foreground": {"type": "boolean", "default": False, "description": "Bring the app to the front (use when the user says open/launch/show it in the foreground or 'take me to' the app). Default runs hidden in the background and keeps the user's screen."},
+            "uri": {"type": "string", "default": "", "description": "Spotify: play/queue a spotify: URI without showing Spotify (used by play_uri and queue; may also be passed via script)."},
+            "restart": {"type": "boolean", "default": False, "description": "Spotify: quit and relaunch with the debug port if Spotify is already running without it."},
         }, "required": ["app_id"]},
     }),
     "hud_status": (t_hud_status, {
@@ -1828,7 +2108,7 @@ TOOLS = {
         }},
     }),
     "copilot_inline": (t_copilot_inline, {
-        "description": "Request an inline code completion fill from Copilot (or fall back to worker's model). Only implementer workers may call this for small single-file fills.",
+        "description": "Request a small single-file inline code completion fill from Copilot (LSP first, then VS Code extension). Only implementer workers may call this. If unavailable, write the fill yourself.",
         "inputSchema": {"type": "object", "required": ["worker_id", "prompt"], "properties": {
             "worker_id": {"type": "string", "description": "Worker ID of the calling implementer."},
             "prompt": {"type": "string", "description": "Prompt or instruction describing the fill."},
@@ -2075,9 +2355,16 @@ import cli_tools as _cli_tools
 _SUBWAY_ONBOARDING_INSTRUCTIONS = (
     "Subway: multi-agent transit. Board other chats on demand only. "
     "Token rules: 1) prefer mode=\"decisions\" first; 2) use since=\"last\" for ongoing loops; 3) use quote=/anchor_text to target a topic. "
-    "Coordination: claim_file BEFORE editing; escalate_worker when a worker struggles; on_worker_done + then= for dependent chains; "
+    "Coordination: lock(action=\"claim\") BEFORE editing; escalate_worker when a worker struggles; on_worker_done + then= for dependent chains; "
     "instruct_worker to steer mid-run; review=\"auto\" for built-in review; quota_status before big spends; estimate_complexity for routing advice. "
-    "Concurrency: use run_concurrent(tasks=[...]) when a request holds multiple independent sub-tasks or separate files to fan out parallel isolated workers; do not use it for dependent tasks. "
+    "Delegation shapes (pick one before starting; default to parallel when parts are independent): "
+    "run_concurrent(tasks=[...]) = independent sub-tasks or separate files, fanned out at once as isolated workers; "
+    "spin_worker(units=[...], verify=...) = one worker, ordered units, each checked by a test; "
+    "on_worker_done / then= = a step that needs an earlier result; spin_swarm = many workers on one goal; "
+    "spin_batch = the same brief over many items; spin_thread = a long-lived child thread with its own task list; spin(topology=, nodes=, links=) = a whole graph (bus, chain, tree, ring, mesh, hybrid) in one call. "
+    "Never run independent tasks one after another; run tasks in sequence (units or then=) when a later step needs an earlier one's context or result. "
+    "Code Mode is the default: make Subway calls through run_script from the first one, call('tool', **args) per tool, and return only what you need. Call a tool directly only when it must stand alone (run_script itself, approvals). "
+    "Read narrowly: read_outline(file) then read_symbol(file, symbol); grep for line ranges; never read a file over 400 lines whole. "
     "Call subway with tool='list' for the full catalog."
     " Principals: lead with the answer, at most 8 lines unless asked, no recaps; think as long as needed."
 )
@@ -2090,6 +2377,59 @@ AUDITED_TOOLS = frozenset({
     "release_file", "signoff_file", "land_chat", "resolve_conflict", "set_quota",
     "restart_hud", "remote_read", "remote_write", "remote_exec", "remote_test",
 })
+
+
+# Tool families (plan/structure-audit.md section 3): same-risk tools fold into one tool with an action.
+# The old names stay callable (tools/call, run_script, subway tool=) but leave tools/list. Tools that run
+# commands, call external servers or write to other machines stay separate so per-tool permission rules still work.
+TOOL_FAMILIES: Dict[str, Dict[str, str]] = {
+    "task": {"add": "task_add", "update": "task_update", "get": "task_get", "list": "task_list", "archive": "task_archive",
+             "share": "task_share"},
+    "track": {"join": "join_track", "broadcast": "broadcast_track", "read": "read_track"},
+    "lock": {"claim": "claim_file", "claim_symbol": "claim_symbol", "release": "release_file",
+             "signoff": "signoff_file", "list": "list_locks"},
+    "schedule": {"add": "schedule_add", "list": "schedule_list", "remove": "schedule_remove",
+                 "toggle": "schedule_toggle"},
+    "hub": {"servers": "hub_servers", "tools": "hub_tools"},
+    "terminal": {"list": "list_terminals", "read": "read_terminal", "search": "search_terminal"},
+    "remote_view": {"read": "remote_read", "files": "station_files"},
+}
+
+
+def _family_tool(family: str, actions: Dict[str, str]):
+    def run(action: str = "", **kw):
+        target = actions.get(str(action or "").strip().lower())
+        if not target:
+            return f"Error: {family} needs action= one of: {', '.join(actions)}."
+        return TOOLS[target][0](**kw)
+
+    props: Dict[str, Any] = {"action": {"type": "string", "enum": list(actions)}}
+    lines = []
+    for act, name in actions.items():
+        spec = TOOLS[name][1]
+        lines.append(f"{act}: {str(spec.get('description') or '').split('. ')[0].rstrip('.')}")
+        for key, val in ((spec.get("inputSchema") or {}).get("properties") or {}).items():
+            if key in props:
+                if props[key].get("type") != (val or {}).get("type"):
+                    props[key].pop("type", None)
+                continue
+            props[key] = dict(val or {})
+    desc = f"{family} actions. " + ". ".join(lines) + "."
+    return run, {"description": desc[:1200], "inputSchema": {"type": "object", "required": ["action"], "properties": props}}
+
+
+for _fam, _acts in TOOL_FAMILIES.items():
+    if _fam not in TOOLS and all(n in TOOLS for n in _acts.values()):
+        TOOLS[_fam] = _family_tool(_fam, _acts)
+        HIDDEN_TOOLS.update(_acts.values())
+        if AUDITED_TOOLS & set(_acts.values()):
+            AUDITED_TOOLS = AUDITED_TOOLS | {_fam}
+        _uw = [f"{a}: {_ONBOARDING_USE_WHEN[n]}" for a, n in _acts.items() if n in _ONBOARDING_USE_WHEN]
+        if _uw and _fam not in _ONBOARDING_USE_WHEN:
+            _ONBOARDING_USE_WHEN[_fam] = " ".join(_uw)
+
+
+_CODE_MODE_SEEN = {"last_at": 0.0, "last_tool": "", "hinted_at": 0.0}
 
 
 def _alias_for(station: str) -> str:
@@ -2106,7 +2446,8 @@ def _alias_for(station: str) -> str:
 def handle(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if isinstance(req, dict) and req.get("method") == "tools/call":
         try:
-            is_worker = bool(os.environ.get("SUBWAY_WORKER") == "1" or os.environ.get("SUBWAY_WORKER_ID"))
+            _live_wid = live_worker_id()
+            is_worker = bool(_live_wid or (os.environ.get("SUBWAY_WORKER") == "1" and not os.environ.get("SUBWAY_WORKER_ID")))
             _self = getattr(sys.modules.get(__name__), "_self_id", _self_id)
             station = _self() if callable(_self) else ""
             if station and ("worker_" in station or station.startswith("worker-")):
@@ -2144,8 +2485,8 @@ def handle(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             _tool = _p.get("name") or ""
             if _tool in AUDITED_TOOLS:
                 import audit
-                _wid = os.environ.get("SUBWAY_WORKER_ID") or ""
-                _who = _wid if (os.environ.get("SUBWAY_WORKER") == "1" or _wid) else (locals().get("station") or "agent")
+                _wid = live_worker_id()
+                _who = _wid or (locals().get("station") or "agent")
                 _r = res.get("result") if isinstance(res, dict) else None
                 _err = bool((_r.get("isError") if isinstance(_r, dict) else False)
                             or (isinstance(res, dict) and res.get("error")))
@@ -2189,6 +2530,20 @@ def handle(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 notice = permission_text(pending) if pending else ""
             except Exception:
                 notice = ""
+            try:
+                tool = (req.get("params") or {}).get("name") or ""
+                now = time.time()
+                if (tool != "run_script"
+                        and _CODE_MODE_SEEN.get("last_tool") != "run_script"
+                        and 0 <= now - _CODE_MODE_SEEN.get("last_at", 0.0) < 20
+                        and now - _CODE_MODE_SEEN.get("hinted_at", 0.0) > 600):
+                    hint = "[CODE MODE] Two Subway calls in a row. Next time put them in ONE run_script call: call('tool', **args) for each, return only what you need."
+                    notice = (hint + ("\n\n" if notice else "") + notice) if notice else hint
+                    _CODE_MODE_SEEN["hinted_at"] = now
+                _CODE_MODE_SEEN["last_at"] = now
+                _CODE_MODE_SEEN["last_tool"] = tool
+            except Exception:
+                pass
             if notice:
                 content = result.get("content")
                 if isinstance(content, list) and content:

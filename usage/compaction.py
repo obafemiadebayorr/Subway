@@ -50,16 +50,46 @@ except ImportError:  # Windows: state stays atomic per write, but not serialized
 import server as _s
 
 
-def get_compaction() -> str:
+def _thread_compaction_override(session_id: Optional[str] = None) -> Dict[str, Any]:
+    """Per-thread compaction settings from ``thread_settings.json``.
+
+    The file is keyed by thread/chat id, mirroring the HUD ``GET /api/thread_settings``
+    shape.  Missing, corrupt or non-object files (and unmatched ids) yield an empty
+    override, so a compaction boundary cannot crash on bad settings.  Only the two
+    compaction keys are consumed here: permission/terminal mode are deliberately never
+    read by the compaction path, so a compaction override cannot escalate permissions.
+    """
+    if not session_id:
+        return {}
+    try:
+        data = _s._load_json("thread_settings.json")
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    entry = data.get(str(session_id))
+    return entry if isinstance(entry, dict) else {}
+
+
+def get_compaction(session_id: Optional[str] = None) -> str:
+    """Compaction mode; a valid per-thread override wins over the global config."""
     cfg = _s._load_json("config.json")
-    val = (cfg.get("compaction") or "suggest").lower().strip()
+    ov = _thread_compaction_override(session_id).get("compaction")
+    val = str(ov).lower().strip() if ov is not None else ""
+    if val not in ("suggest", "auto", "never"):
+        val = str(cfg.get("compaction") or "suggest").lower().strip()
     return val if val in ("suggest", "auto", "never") else "suggest"
 
 
-def compact_at_tokens() -> int:
-    """The context size, in tokens, at which Subway asks for compaction (100K to 1M)."""
+def compact_at_tokens(session_id: Optional[str] = None) -> int:
+    """The context size, in tokens, at which Subway asks for compaction (100K to 1M).
+
+    A valid per-thread ``compact_at_tokens`` override wins over the global config.
+    """
     try:
-        v = int(_s._load_json("config.json").get("compact_at_tokens") or _s.COMPACT_AT_DEFAULT)
+        ov = _thread_compaction_override(session_id).get("compact_at_tokens")
+        raw = ov if ov not in (None, "") else _s._load_json("config.json").get("compact_at_tokens")
+        v = int(raw or _s.COMPACT_AT_DEFAULT)
     except (TypeError, ValueError):
         v = _s.COMPACT_AT_DEFAULT
     return max(100000, min(1000000, v))
@@ -296,13 +326,13 @@ def _sync_pi_autocompact(mode: str, at: int) -> str:
     return note
 
 
-def _enqueue_pi_compact_wake(text: str = "/compact") -> bool:
+def _enqueue_pi_compact_wake(text: str = "/compact", station: str = "") -> bool:
     """Fallback: enqueue a wake event whose text is /compact for the subway-wake extension.
 
     subway-wake.js drains ~/.subway/wake_spools/<station>.jsonl and injects events
     as user messages via pi.sendUserMessage (agent_end / /subway-wake). Used only when pi
     exposes no supported auto-compaction config key (it does; see _sync_pi_autocompact)."""
-    station = os.environ.get("SUBWAY_STATION_ID", "").strip()
+    station = str(station or "").strip() or os.environ.get("SUBWAY_STATION_ID", "").strip()
     if not station:
         try:
             spath = os.path.join(getattr(_s, "SUBWAY_DIR", os.path.join(getattr(_s, "HOME", os.path.expanduser("~")), ".subway")),
@@ -664,9 +694,14 @@ def compaction_threshold_pct(prompt: str) -> float:
     return 75.0
 
 
-def compaction_threshold(prompt: str, window: int = 200000) -> int:
-    """The lower of a share of the window and the token point, since cost grows with the context."""
-    return min(int((_s.compaction_threshold_pct(prompt) / 100.0) * window), _s.compact_at_tokens())
+def compaction_threshold(prompt: str, window: int = 200000,
+                         session_id: Optional[str] = None) -> int:
+    """The lower of a share of the window and the token point, since cost grows with the context.
+
+    ``session_id`` is forwarded to ``compact_at_tokens`` so a per-thread override applies.
+    """
+    return min(int((_s.compaction_threshold_pct(prompt) / 100.0) * window),
+               _s.compact_at_tokens(session_id))
 
 
 def is_compaction_quiet(remaining_chat_budget: Optional[int], window: int = 200000) -> bool:
@@ -700,49 +735,53 @@ def compact_focus_line(track: str = "main", limit: int = 5) -> str:
     return "keep " + "; ".join(items[:3]) if items else "keep the current task, its decisions and open items"
 
 
-def compact_opencode_workers() -> bool:
-    """Call OpenCode server's compact endpoint when present."""
+def _opencode_service() -> Tuple[str, Dict[str, str]]:
+    """(base url, headers) of the running OpenCode service, or ("", {}) when it is not running."""
     service_path = os.path.join(_s.HOME, ".local", "state", "opencode", "service.json")
-    if not os.path.exists(service_path):
-        return False
     try:
         with open(service_path, "r", encoding="utf-8") as f:
             service = json.load(f)
-        url = service.get("url")
-        pwd = service.get("password")
-        if not url:
-            return False
-        auth = base64.b64encode(f"opencode:{pwd}".encode()).decode() if pwd else ""
-        headers = {"Content-Type": "application/json"}
-        if auth:
-            headers["Authorization"] = f"Basic {auth}"
-        compacted = False
+    except Exception:
+        return "", {}
+    url = str(service.get("url") or "").rstrip("/")
+    pwd = service.get("password")
+    headers = {"Content-Type": "application/json"}
+    if pwd:
+        headers["Authorization"] = "Basic " + base64.b64encode(f"opencode:{pwd}".encode()).decode()
+    return url, headers
+
+
+def compact_opencode_session(sess_id: str, wdir: str = "") -> bool:
+    """Compact one OpenCode session through its service: v2 serves /api/session/:id/compact, older builds /session/:id/compact."""
+    url, headers = _opencode_service()
+    sid = str(sess_id or "").strip()
+    if not url or not sid:
+        return False
+    h = dict(headers)
+    if wdir:
+        h["x-opencode-directory"] = wdir
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for route in (f"/api/session/{sid}/compact", f"/session/{sid}/compact"):
+        try:
+            with opener.open(urllib.request.Request(url + route, method="POST", data=b"{}", headers=h), timeout=5):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def compact_opencode_workers() -> bool:
+    """Compact every running OpenCode worker's session."""
+    compacted = False
+    try:
         for w in _s._all_workers():
             if w.get("status") == "running" and (w.get("provider") or "").lower() == "opencode":
                 sess_id = w.get("session_id") or w.get("id")
                 wdir = w.get("worktree") or w.get("project_dir") or _s.HOME
-                h = dict(headers)
-                if wdir:
-                    h["x-opencode-directory"] = wdir
-                req_url = f"{url.rstrip('/')}/session/{sess_id}/compact" if sess_id else f"{url.rstrip('/')}/compact"
-                req = urllib.request.Request(req_url, method="POST", data=b"{}", headers=h)
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                try:
-                    with opener.open(req, timeout=5):
-                        compacted = True
-                except Exception:
-                    pass
-        if not compacted:
-            req = urllib.request.Request(f"{url.rstrip('/')}/compact", method="POST", data=b"{}", headers=headers)
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            try:
-                with opener.open(req, timeout=5):
-                    compacted = True
-            except Exception:
-                pass
-        return compacted
+                compacted = compact_opencode_session(str(sess_id or ""), str(wdir or "")) or compacted
     except Exception:
-        return False
+        return compacted
+    return compacted
 
 
 def _compact_requests_file(session_id: Optional[str] = None) -> str:
@@ -750,6 +789,48 @@ def _compact_requests_file(session_id: Optional[str] = None) -> str:
     safe = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in str(sid))
     base = getattr(_s, "SUBWAY_DIR", os.path.join(os.path.expanduser("~"), ".subway"))
     return os.path.join(base, "compact_requests", safe + ".jsonl")
+
+
+def _split_plan_path(thread_id: Optional[str] = None) -> str:
+    """Where a thread's proposed split plan lives (safe name + hash suffix)."""
+    tid = thread_id or _s._self_id() or "unknown-chat"
+    base = getattr(_s, "SUBWAY_DIR", os.path.join(os.path.expanduser("~"), ".subway"))
+    return os.path.join(base, "compaction_splits", threads.safe_name(str(tid)) + ".json")
+
+
+def _save_split_plan(thread_id: Optional[str] = None, plan: Optional[Dict[str, Any]] = None) -> None:
+    """Atomically persist a split plan under the shared ``compact`` state lock.
+
+    Both ``_save_split_plan(thread_id, plan)`` and ``_save_split_plan(plan, thread_id)``
+    are accepted; a bare plan dict uses its own ``thread_id``/``session_id``.
+    Missing/invalid plans are ignored rather than raising at a compaction boundary.
+    """
+    if isinstance(thread_id, dict):  # tolerate (plan, thread_id) call order
+        thread_id, plan = plan, thread_id
+    if not isinstance(plan, dict):
+        return
+    if not thread_id:
+        thread_id = plan.get("thread_id") or plan.get("session_id")
+    path = _split_plan_path(thread_id)
+    try:
+        with _s._state_lock("compact"):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            _s._write_json_atomic(path, plan)
+    except OSError:
+        pass
+
+
+def _load_split_plan(thread_id: Optional[str] = None) -> Dict[str, Any]:
+    """Read a split plan; missing, corrupt or non-object files yield an empty plan."""
+    path = _split_plan_path(thread_id)
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+    except (OSError, ValueError, UnicodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def request_chat_compaction(session_id: Optional[str] = None, reason: str = "threshold",
@@ -822,8 +903,157 @@ def clear_compaction_requests(session_id: Optional[str] = None) -> None:
         pass
 
 
+def _segment_count(session_id: Optional[str]) -> int:
+    try:
+        chat = resolve(session_id or "", strict=False)
+        return int(chat_segments_info(chat, "latest")[2])
+    except Exception:
+        return -1
+
+
+def _auto_split(session_id: Optional[str]) -> str:
+    """Auto mode: split a multi-highlight chat into threads once per compaction era; return the compact index (or '')."""
+    sid = str(session_id or "")
+    era = _segment_count(sid)
+    prev = _load_split_plan(sid) or {}
+    if prev.get("status") == "executed" and prev.get("era") == era and era >= 0:
+        return str(prev.get("compact_index_markdown") or "")  # already split this era: never spin twice
+    plan = plan_compaction_split(sid)
+    if not (isinstance(plan, dict) and plan.get("split_needed")) or plan.get("excluded"):
+        return ""  # single highlight: today's path
+    res = execute_compaction_split(sid, auto=True)
+    saved = _load_split_plan(sid) or {}
+    saved["era"] = era
+    _save_split_plan(str(saved.get("thread_id") or sid), saved)
+    return str(res.get("index") or "") if (res.get("spun") or res.get("continued")) else ""
+
+
+def _resolve_agy_cid(project_dir: str = "") -> str:
+    """Resolve the active Antigravity conversation id via chat_readers.dispatch / wake_driver."""
+    try:
+        import chat_readers.dispatch as _cd
+        fn = getattr(_cd, "resolve_agy_conversation", None)
+        if callable(fn):
+            return str(fn(project_dir, allow_busy=True) or "").strip()
+    except Exception:
+        pass
+    try:
+        from wake_driver import resolve_agy_conversation
+        return str(resolve_agy_conversation(project_dir, allow_busy=True) or "").strip()
+    except Exception:
+        return ""
+
+
+def _queue_compact_note(session_id: Optional[str], instructions: str) -> bool:
+    """Queue a mailbox note carrying compaction instructions; fall back to direct inbox append."""
+    sid = str(session_id or _s._self_id() or "").strip()
+    if not sid:
+        return False
+    text = f"[COMPACT] {instructions}".strip() if instructions else "[COMPACT] Context compaction requested."
+    try:
+        from cli_tools import notes as _notes
+        _notes.t_send_note(to=sid, text=text, from_chat="subway-compaction", _wake_offline=False)
+        return True
+    except Exception:
+        pass
+    try:
+        _s._ensure_subway_dir()
+        inbox_dir = os.path.join(_s.SUBWAY_DIR, "inbox")
+        os.makedirs(inbox_dir, exist_ok=True)
+        inbox_path = os.path.join(inbox_dir, f"{sid}.jsonl")
+        rec = {
+            "ts": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "from": "subway-compaction",
+            "text": text,
+        }
+        with _s._state_lock("inbox"):
+            with open(inbox_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+        return True
+    except Exception:
+        return False
+
+
+def _save_pending_compact_index(session_id: Optional[str], instructions: str) -> None:
+    """Persist ``compact_index_pending`` on the thread's split plan so the index is never lost."""
+    sid = str(session_id or _s._self_id() or "").strip()
+    if not sid:
+        return
+    plan = _load_split_plan(sid) or {}
+    if not plan.get("thread_id"):
+        plan["thread_id"] = sid
+    plan["compact_index_pending"] = instructions
+    _save_split_plan(sid, plan)
+
+
+def _chat_project_dir(session_id: str) -> str:
+    """The chat's project folder when Subway can resolve it, else ""."""
+    try:
+        c = _s.resolve(str(session_id or ""), "", "") or {}
+        return str(c.get("project_dir") or c.get("cwd") or "")
+    except Exception:
+        return ""
+
+
+def _dispatch_provider_compact(session_id: Optional[str], provider: str,
+                               instructions: str = "") -> Dict[str, Any]:
+    """Dispatch compaction through the provider's native path, never losing the compact index."""
+    prov = str(provider or "").strip().lower()
+    inst = str(instructions or "").strip()
+    sid = str(session_id or _s._self_id() or "").strip()
+    try:
+        if prov == "claude":
+            req_path = request_chat_compaction(session_id, reason="threshold", instructions=inst)
+            _sync_claude_autocompact("auto", _s.compact_at_tokens())
+            return {"ok": True, "provider": prov, "method": "claude", "fallback": False, "path": req_path}
+        if prov in ("pi", "opencode") and inst:  # their compactors take no instructions: carry the index as a note
+            _save_pending_compact_index(sid, inst); _queue_compact_note(sid, inst)
+        if prov == "pi":
+            # The threshold sync covers later turns; the wake makes this chat compact now.
+            note = _sync_pi_autocompact("auto", _s.compact_at_tokens())
+            woke = _enqueue_pi_compact_wake("/compact", station=sid)
+            return {"ok": True, "provider": prov, "method": "pi", "fallback": False, "note": note, "woke": woke}
+        if prov == "opencode":
+            if not compact_opencode_session(sid, _chat_project_dir(sid)):
+                raise RuntimeError("opencode service not running or session not found")
+            return {"ok": True, "provider": prov, "method": "opencode", "fallback": False}
+        if prov == "antigravity":
+            import binary_discovery
+            agy_bin = binary_discovery.find_agy_binary()
+            if not agy_bin:
+                raise RuntimeError("agy binary not found")
+            cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip() or _resolve_agy_cid(os.getcwd())
+            if not cid:
+                raise RuntimeError("antigravity conversation id unresolved")
+            prompt_arg = f"/compact {inst}".strip() if inst else "/compact"
+            proc = subprocess.run(
+                [agy_bin, "-p", prompt_arg, "--conversation", cid],
+                capture_output=True, text=True, timeout=30,
+            )
+            if getattr(proc, "returncode", 1) != 0:
+                raise RuntimeError(f"agy exited {getattr(proc, 'returncode', 1)}")
+            return {
+                "ok": True, "provider": prov, "method": "antigravity_cli",
+                "fallback": False, "conversation_id": cid,
+            }
+        # copilot / local / custom / unknown
+        if not _queue_compact_note(sid, inst):
+            raise RuntimeError("failed to queue mailbox note")
+        return {
+            "ok": True, "provider": prov or "unknown", "method": "mailbox_note",
+            "fallback": False, "note_queued": True,
+        }
+    except Exception as exc:
+        _save_pending_compact_index(sid, inst)
+        note_queued = _queue_compact_note(sid, inst)
+        return {
+            "ok": False, "provider": prov or "unknown", "method": "fallback_note",
+            "fallback": True, "note_queued": note_queued, "error": str(exc),
+        }
+
+
 def compaction_notice(session_id: Optional[str] = None, prompt: str = "") -> Optional[str]:
-    mode = _s.get_compaction()
+    mode = _s.get_compaction(session_id)
     if mode == "never":
         return None
 
@@ -832,7 +1062,7 @@ def compaction_notice(session_id: Optional[str] = None, prompt: str = "") -> Opt
         return None
 
     thresh_pct = _s.compaction_threshold_pct(prompt)
-    thresh_tokens = _s.compaction_threshold(prompt, window)
+    thresh_tokens = _s.compaction_threshold(prompt, window, session_id)
 
     cfg = _s._load_json("config.json")
     chat_limit, _scope = _s.chat_budget_for(session_id, cfg)
@@ -845,14 +1075,43 @@ def compaction_notice(session_id: Optional[str] = None, prompt: str = "") -> Opt
     if usage < thresh_tokens:
         return None
 
+    # Suggest mode: analyse this boundary once, persist a proposed split plan and
+    # surface its highlights in the notice.  This is read-only with respect to
+    # workers -- the user picks highlights later (split_compaction / HUD).  Never
+    # and single-highlight paths keep the standard single-thread behaviour below.
+    plan: Optional[Dict[str, Any]] = None
+    highlights: List[Dict[str, Any]] = []
+    if mode == "suggest":
+        try:
+            plan = plan_compaction_split(session_id)
+        except Exception:
+            plan = None
+        if isinstance(plan, dict) and plan.get("split_needed"):
+            raw = plan.get("highlights")
+            if isinstance(raw, list):
+                highlights = [h for h in raw if isinstance(h, dict)]
+
     # Auto mode: ask the client to compact for real, instead of only warning the model.
     # Claude Code does it natively via autoCompactWindow; pi has no such threshold that
     # Subway can rely on, so it gets an explicit request the wake extension turns into
     # `/compact`. Deduped per session so a long chat is not asked on every turn.
     if mode == "auto":
+        instructions = compact_focus_line()
         try:
-            request_chat_compaction(session_id, reason="threshold",
-                                    instructions=compact_focus_line())
+            instructions = _auto_split(session_id) or instructions
+        except Exception:
+            pass
+        provider = ""
+        try:
+            chat = resolve(session_id or "", strict=False)
+            if isinstance(chat, dict):
+                provider = str(chat.get("provider") or chat.get("source") or "").strip().lower()
+        except Exception:
+            provider = ""
+        if not provider:
+            provider = "claude"
+        try:
+            _dispatch_provider_compact(session_id, provider, instructions)
         except Exception:
             pass
 
@@ -871,12 +1130,23 @@ def compaction_notice(session_id: Optional[str] = None, prompt: str = "") -> Opt
 
     focus = _s.compact_focus_line()
     x_pct = int(round(pct))
-    msg = (f"This chat holds {usage // 1000:,}K tokens of context ({x_pct}% of its window), re-read on every turn. "
-           f"Compact now: /compact {focus}")
+    if highlights:
+        ids = [str(h.get("id") or f"hl_{i + 1}") for i, h in enumerate(highlights)]
+        msg = (f"This chat holds {usage // 1000:,}K tokens of context ({x_pct}% of its window), "
+               f"re-read on every turn. It spans {len(highlights)} open highlights; a proposed split was saved "
+               f"(status=proposed). Call split_compaction(action='spin', highlight_ids={ids!r}) or pick in the "
+               f"HUD, then compact into the index.")
+        for hid, hl in zip(ids, highlights):
+            title = str(hl.get("title") or hl.get("goal") or "").strip()
+            if title:
+                msg += f"\n  [{hid}] {title}"
+    else:
+        msg = (f"This chat holds {usage // 1000:,}K tokens of context ({x_pct}% of its window), re-read on every turn. "
+               f"Compact now: /compact {focus}")
     _s.notify_desktop_event(key, "Subway", msg)
 
     if mode == "auto":
-        at = _s.compact_at_tokens()
+        at = _s.compact_at_tokens(session_id)
         # Say what actually happens per line, not a blanket "can't": Claude Code honours
         # autoCompactWindow, and pi honours compaction.modelOverrides reserveTokens, both
         # written by set_compaction. Only opencode workers are compacted by us directly.
@@ -885,3 +1155,638 @@ def compaction_notice(session_id: Optional[str] = None, prompt: str = "") -> Opt
         _s.compact_opencode_workers()
 
     return msg
+
+
+# --- Split planning (suggest mode; analysis + persistence only) -----------------
+# These thin seams keep every cross-module call patchable at either layer: tests
+# and callers may replace the name here or the server export it delegates to.
+
+def resolve(ident: str, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+    return _s.resolve(ident, *args, **kwargs)
+
+
+def chat_segments_info(chat: Dict[str, Any], segment: str = "latest", *args: Any, **kwargs: Any) -> Any:
+    return _s.chat_segments_info(chat, segment, *args, **kwargs)
+
+
+def to_exchanges(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return _s.to_exchanges(turns)
+
+
+def read_track_entries(track: str = "main", limit: int = 50, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+    return _s.read_track_entries(track, limit, *args, **kwargs)
+
+
+def extract_highlights(exchanges: Any, track_entries: Any = None, **kwargs: Any) -> Dict[str, Any]:
+    """Patchable seam for the deterministic U2 extractor."""
+    try:
+        from chat_readers.render import extract_highlights as _impl
+    except Exception:
+        _impl = None
+    fn = getattr(_s, "extract_highlights", None) or _impl
+    if fn is None:
+        return {"split_needed": False, "highlights": [], "finished_summary": []}
+    return fn(exchanges, track_entries, **kwargs) or {}
+
+
+def _split_settings_snapshot(chat: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Snapshot the parent's constraints for later children; never widen them."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+
+    def pick(key: str) -> Any:
+        value = chat.get(key)
+        return cfg.get(key) if value is None else value
+
+    def num(key: str) -> Optional[int]:
+        value = pick(key)
+        if value in (None, ""):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    return {
+        "permission_mode": str(pick("permission_mode") or "ask"),
+        "terminal_mode": str(pick("terminal_mode") or "ask"),
+        "max_tokens": num("max_tokens"),
+        "max_seconds": num("max_seconds"),
+        "private": bool(pick("private") or False),
+        "isolate": bool(pick("isolate") if pick("isolate") is not None else True),
+        "requested_by": str(pick("requested_by") or ""),
+        "paid_by": str(pick("paid_by") or ""),
+        "launcher": pick("launcher"),
+    }
+
+
+def _render_proposed_index(thread_id: str, highlights: List[Dict[str, Any]],
+                           finished: List[str]) -> str:
+    lines = [f"## Compacted Project Index (Thread `{thread_id}`)", "### Finished Work"]
+    lines.extend(f"- {line}" for line in finished[:10] if line)
+    if not finished:
+        lines.append("- (none)")
+    lines.append("### Proposed Highlight Threads")
+    for hl in highlights[:8]:
+        files = ", ".join(f"`{f}`" for f in (hl.get("files") or [])[:3])
+        lines.append(f"- [{hl.get('id', 'hl')}] **{hl.get('title') or hl.get('goal') or 'Highlight'}** "
+                     f"(proposed){' | files: ' + files if files else ''}")
+    if not highlights:
+        lines.append("- (none)")
+    return "\n".join(lines)
+
+
+def _collect_finished_work(base_dir: str, project_dir: str = "") -> List[str]:
+    """Collect recent git commits and Done tasks for the finished-work summary."""
+    finished: List[str] = []
+    seen: Set[str] = set()
+
+    def _add(line: Any) -> None:
+        text = str(line or "").strip()
+        if not text or text in seen:
+            return
+        seen.add(text)
+        finished.append(text)
+
+    cwd = project_dir or os.getcwd()
+    try:
+        proc = subprocess.run(
+            ["git", "log", "-n", "10", "--oneline"],
+            cwd=cwd, capture_output=True, text=True, timeout=3,
+        )
+        if proc.returncode == 0:
+            for line in (proc.stdout or "").splitlines():
+                _add(f"commit: {line}")
+    except Exception:
+        pass
+
+    try:
+        tasks_path = os.path.join(base_dir, "tasks.json")
+        if os.path.exists(tasks_path):
+            with open(tasks_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            tasks = data.get("tasks", data) if isinstance(data, dict) else data
+            if isinstance(tasks, list):
+                for task in tasks:
+                    if not isinstance(task, dict):
+                        continue
+                    status = str(task.get("status") or task.get("state") or "").strip().lower()
+                    if status == "done":
+                        title = str(task.get("title") or task.get("name") or task.get("id") or "").strip()
+                        if title:
+                            _add(f"task done: {title}")
+    except Exception:
+        pass
+
+    return finished[:20]
+
+
+def _collect_board_highlights(base_dir: str) -> List[Dict[str, Any]]:
+    """Collect open threads and blocked tasks as proposed highlights."""
+    highlights: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+
+    def _add(title: Any, source: str) -> None:
+        text = str(title or "").strip()
+        if not text or text in seen:
+            return
+        seen.add(text)
+        highlights.append({
+            "title": text,
+            "source": source,
+            "status": "proposed",
+            "disposition": None,
+            "files": [],
+        })
+
+    tasks_path = os.path.join(base_dir, "tasks.json")
+    threads_path = os.path.join(base_dir, "threads.json")
+    has_tasks = os.path.exists(tasks_path)
+    has_threads = os.path.exists(threads_path)
+    if not has_tasks and not has_threads:
+        return []
+
+    found_any = False
+    try:
+        if has_threads:
+            with open(threads_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            items = data.get("threads", data) if isinstance(data, dict) else data
+            if isinstance(items, dict):
+                items = list(items.values())
+            if isinstance(items, list):
+                if items:
+                    found_any = True
+                for th in items:
+                    if not isinstance(th, dict):
+                        continue
+                    status = str(th.get("status") or th.get("state") or "").strip().lower()
+                    if status in {"closed", "done", "archived"}:
+                        continue
+                    title = th.get("title") or th.get("name") or th.get("subject") or th.get("id")
+                    _add(title, "thread")
+    except Exception:
+        pass
+
+    try:
+        if has_tasks:
+            with open(tasks_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            tasks = data.get("tasks", data) if isinstance(data, dict) else data
+            if isinstance(tasks, list):
+                if tasks:
+                    found_any = True
+                for task in tasks:
+                    if not isinstance(task, dict):
+                        continue
+                    status = str(task.get("status") or task.get("state") or "").strip().lower()
+                    if status == "blocked":
+                        title = task.get("title") or task.get("name") or task.get("id")
+                        _add(title, "blocked_task")
+    except Exception:
+        pass
+
+    if not found_any and not highlights:
+        return []
+    return highlights
+
+
+def plan_compaction_split(session_id: Optional[str] = None, track: str = "main",
+                          **kwargs: Any) -> Dict[str, Any]:
+    """Analyse a chat into proposed split highlights and persist a `proposed` plan.
+
+    Pure suggest-side work: resolve the chat, refuse excluded chats, read the
+    latest segment plus recent track entries, extract highlights, snapshot
+    settings/context and save the plan atomically.  It never spawns a worker,
+    queues a compaction or calls an agent CLI.  Missing/corrupt inputs degrade
+    to an empty, non-splitting plan so a compaction boundary cannot crash.
+    """
+    sid = str(session_id if session_id is not None else (_s._self_id() or "unknown-chat"))
+    base = str(kwargs.get("base_dir") or getattr(_s, "SUBWAY_DIR", "")
+               or os.path.join(os.path.expanduser("~"), ".subway"))
+    clean_track = str(track or "main")
+    now = time.time()
+
+    chat: Dict[str, Any] = {}
+    try:
+        found = resolve(sid)
+        if isinstance(found, dict):
+            chat = found
+    except Exception:
+        pass
+
+    tid = str(chat.get("id") or sid or "unknown-chat")
+    plan: Dict[str, Any] = {
+        "v": 1,
+        "thread_id": tid,
+        "source": str(chat.get("source") or chat.get("app") or ""),
+        "project": str(chat.get("project") or ""),
+        "track": clean_track,
+        "created_at": now,
+        "updated_at": now,
+        "mode_at_plan": get_compaction(sid),
+        "status": "proposed",
+        "split_needed": False,
+        "context_usage": {
+            "used_tokens": None, "window_tokens": None, "threshold_tokens": None,
+        },
+        "settings_snapshot": _split_settings_snapshot(chat),
+        "finished_summary": [],
+        "highlights": [],
+        "compact_index_markdown": "",
+    }
+
+    # Excluded apps/projects never participate in splitting (item 41).
+    try:
+        excluded = bool(threads.is_chat_excluded(chat, base_dir=base))
+    except Exception:
+        excluded = False
+    if excluded:
+        plan.update(status="excluded", refused=True, excluded=True,
+                    reason="chat excluded from split planning")
+        return plan
+
+    # Context snapshot: silent providers report None; never fabricate a zero gauge.
+    try:
+        used, window = _s.chat_context_usage(sid)
+    except Exception:
+        used, window = None, 0
+    used_i = int(used) if isinstance(used, (int, float)) else None
+    window_i = int(window) if isinstance(window, (int, float)) and window > 0 else None
+    threshold_i = None
+    if window_i:
+        try:
+            threshold_i = int(_s.compaction_threshold("", window_i, sid))
+        except Exception:
+            pass
+    plan["context_usage"] = {
+        "used_tokens": used_i,
+        "window_tokens": window_i,
+        "threshold_tokens": threshold_i,
+    }
+
+    try:
+        plan["settings_snapshot"] = _split_settings_snapshot(chat, _s._load_json("config.json"))
+    except Exception:
+        pass
+    try:
+        plan["mode_at_plan"] = get_compaction(sid)
+    except Exception:
+        pass
+
+    turns: List[Dict[str, Any]] = []
+    try:
+        info = chat_segments_info(chat, "latest")
+        turns = list(info[0] or []) if info else []
+    except Exception:
+        turns = []
+    exchanges: List[Dict[str, Any]] = []
+    try:
+        exchanges = list(to_exchanges(turns) or [])
+    except Exception:
+        exchanges = []
+    entries: List[Dict[str, Any]] = []
+    try:
+        entries = list(read_track_entries(clean_track, 50) or [])
+    except Exception:
+        entries = []
+
+    result: Dict[str, Any] = {}
+    try:
+        result = extract_highlights(list(enumerate(exchanges)), entries)
+    except Exception:
+        result = {}
+    if not isinstance(result, dict):
+        result = {}
+
+    raw_highlights = result.get("highlights") or []
+    if not isinstance(raw_highlights, list):
+        raw_highlights = []
+    highlights: List[Dict[str, Any]] = []
+    for n, item in enumerate(raw_highlights):
+        if not isinstance(item, dict):
+            continue
+        hl = dict(item)
+        hl.setdefault("id", f"hl_{n + 1}")
+        hl["status"] = "proposed"
+        hl.setdefault("disposition", None)
+        # A topic with open questions needs you: Suggest offers a continuation chat, Auto opens one.
+        hl["suggest"] = "continuation_chat" if hl.get("open_questions") else "thread"
+        if not isinstance(hl.get("files"), list):
+            hl["files"] = []
+        highlights.append(hl)
+
+    try:
+        extra_highlights = _collect_board_highlights(base)
+    except Exception:
+        extra_highlights = []
+    if extra_highlights:
+        seen_titles = {str(h.get("title") or "").strip() for h in highlights}
+        for hl in extra_highlights:
+            title = str(hl.get("title") or "").strip()
+            if not title or title in seen_titles:
+                continue
+            seen_titles.add(title)
+            hl = dict(hl)
+            hl.setdefault("id", f"hl_{len(highlights) + 1}")
+            highlights.append(hl)
+        for n, hl in enumerate(highlights):
+            hl["id"] = f"hl_{n + 1}"
+
+    finished_raw = result.get("finished_summary") or []
+    if not isinstance(finished_raw, list):
+        finished_raw = []
+    finished = [str(line) for line in finished_raw[:20] if str(line).strip()]
+    try:
+        extra_finished = _collect_finished_work(base, str(chat.get("project") or ""))
+    except Exception:
+        extra_finished = []
+    if extra_finished:
+        seen_finished = set(finished)
+        for line in extra_finished:
+            if line in seen_finished:
+                continue
+            seen_finished.add(line)
+            finished.append(line)
+        finished = finished[:20]
+
+    plan.update(
+        status="proposed",
+        split_needed=len(highlights) >= 2,
+        highlights=highlights,
+        finished_summary=finished,
+        compact_index_markdown=_render_proposed_index(tid, highlights, finished),
+        updated_at=time.time(),
+    )
+    _save_split_plan(tid, plan)
+    return plan
+
+
+def record_precompact_split(session_id=None, track="main", **kwargs: Any) -> Dict[str, Any]:
+    """Record a split plan at the PreCompact boundary."""
+    plan = plan_compaction_split(session_id, track=track, **kwargs)
+    if isinstance(plan, dict):
+        plan["precompact_recorded_at"] = time.time()
+        tid = str(plan.get("thread_id") or session_id or "unknown-chat")
+        excluded = bool(plan.get("excluded") or plan.get("status") == "excluded")
+        if not excluded and not kwargs.get("no_persist", False):
+            _save_split_plan(tid, plan)
+    return plan
+
+
+def _render_compact_index(plan: Dict[str, Any]) -> str:
+    lines = [f"# Compact index for {plan.get('thread_id', '')}"]
+    fin = plan.get("finished_summary") or []
+    if fin:
+        lines += ["", "## Finished"] + [f"- {x}" for x in fin]
+    spun = [h for h in plan.get("highlights") or [] if h.get("status") == "spun"]
+    if spun:
+        lines += ["", "## Continued in threads"] + [f"- {h.get('title') or h.get('id')} -> {h.get('target_id')}" for h in spun]
+    cont = [h for h in plan.get("highlights") or [] if h.get("status") == "continued"]
+    if cont:
+        lines += ["", "## Continued in chats"] + [f"- {h.get('title') or h.get('id')} -> {h.get('target_id')}" for h in cont]
+    parked = [h for h in plan.get("highlights") or [] if h.get("status") == "parked"]
+    if parked:
+        lines += ["", "## Parked"] + [f"- {h.get('title') or h.get('id')} ({h.get('disposition') or 'parked'})" for h in parked]
+    done = [
+        h for h in plan.get("highlights") or []
+        if isinstance(h, dict) and (h.get("completed_at") or h.get("status") not in (None, "proposed", "open", "spun", "parked", "continued"))
+    ]
+    if done:
+        lines += ["", "## Completed"] + [
+            f"- {h.get('title') or h.get('id')} -> {h.get('target_id')} ({h.get('status')})"
+            + (f": {str(h.get('result_summary')).splitlines()[0][:120]}" if h.get("result_summary") else "")
+            for h in done
+        ]
+    return "\n".join(lines)
+
+
+def _split_parent(session_id: str) -> Tuple[str, str]:
+    """(parent_thread_id, kind) for a chat: a spawned thread splits into its own children; an independent thread's splits stay independent."""
+    try:
+        import spawn_thread as _st
+        reg = _st.registry()
+        if session_id in reg:
+            e = reg[session_id]
+            return session_id, ("independent" if e.get("kind") == "independent" else "child")
+        for tid, e in reg.items():
+            if isinstance(e, dict) and session_id in (e.get("conversation_id"), e.get("conv_id"), e.get("session_id")):
+                return tid, ("independent" if e.get("kind") == "independent" else "child")
+    except Exception:
+        pass
+    return "", "child"
+
+
+def _continuation_brief(tid: str, h: Dict[str, Any]) -> str:
+    return "\n".join([
+        f"You are picking up one topic from conversation {tid}, which was split at compaction.",
+        "This is a live chat with the user, not a solo task: start by saying in two lines where this stands,",
+        "then ask the open questions below one at a time and wait for the answers before acting.",
+        f"Topic: {h.get('goal') or h.get('title')}",
+        "Decisions so far: " + "; ".join(map(str, h.get("decisions") or [])),
+        "Files: " + ", ".join(map(str, h.get("files") or [])),
+        "Open questions: " + "; ".join(map(str, h.get("open_questions") or [])),
+        "Done when: " + str(h.get("done_when") or ""),
+    ])
+
+
+def execute_compaction_split(session_id: str, choose: Optional[List[str]] = None, track: str = "main",
+                             auto: bool = False, continue_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Turn chosen highlights into threads with lineage, budget and permission gates (R17 U8).
+
+    A topic that needs you becomes a continuation chat (a native chat of its provider, seeded with only that
+    topic and linked back here): the ones in ``continue_ids``, and in Auto every topic with open questions."""
+    import re as _re
+    import spawn_thread as _st
+    import thread_edges as _te
+    from workers import lineage as _lin
+    plan = _load_split_plan(session_id) or {}
+    tid = str(plan.get("thread_id") or session_id)
+    hls = [h for h in (plan.get("highlights") or []) if isinstance(h, dict)
+           and h.get("status") in ("proposed", "open") and (not choose or h.get("id") in choose)]
+    if not hls:
+        return {"status": "nothing", "spun": [], "parked": []}
+    snap = plan.get("settings_snapshot") or {}
+    parent_tid, kind = _split_parent(tid)
+    depth = (_st.thread_depth(parent_tid) + 1) if parent_tid else 0  # a main chat splits at lead fan-out
+    link_parent = parent_tid or (tid if kind == "child" else "")  # children of a main chat point back at it
+    cap = _lin.fanout_cap(depth)
+    budget = _lin.split_budget(int(snap.get("max_tokens") or 0), min(len(hls), cap)) or None
+    mode = str(snap.get("permission_mode") or "")
+    perm = mode if mode in ("plan", "read-only", "readonly") else ""  # never looser than the parent; '' = user default
+    spun: List[str] = []
+    parked: List[str] = []
+    continued: List[str] = []
+    want_chat = set(continue_ids or [])
+    stop_reason = ""
+    for h in hls:
+        if (h.get("id") in want_chat or (auto and h.get("open_questions"))) and not snap.get("private"):
+            res = str(_st.t_spin_thread(name=str(h.get("slug") or h["id"]), brief=_continuation_brief(tid, h),
+                                        provider=str(h.get("provider") or "auto"), parent_thread_id=link_parent or tid,
+                                        model=str(h.get("model") or ""), track=track, kind="independent"))
+            m = _re.search(r"thread_id:\s*(\S+)", res)
+            if not m:
+                h["status"], h["disposition"] = "parked", res[:200]
+                parked.append(h["id"])
+                continue
+            h["status"], h["disposition"], h["target_id"] = "continued", "continuation_chat", m.group(1)
+            continued.append(m.group(1))
+            with contextlib.suppress(Exception):
+                _te.edge("split", tid, m.group(1), {"highlight": h["id"], "continuation": True})
+            continue
+        why = stop_reason
+        if not why and snap.get("private"):
+            why = "private chat: split by hand"
+        if not why and len(spun) >= cap:
+            why = f"fan-out cap {cap} at depth {depth}"
+        if not why and h.get("open_questions") and mode == "ask":
+            why = "open question needs you"
+        if why:
+            h["status"], h["disposition"] = "parked", why
+            parked.append(h["id"])
+            continue
+        brief = "\n".join([
+            f"Continue one part of conversation {tid} (split at compaction).",
+            f"Goal: {h.get('goal') or h.get('title')}",
+            "Decisions so far: " + "; ".join(map(str, h.get("decisions") or [])),
+            "Files: " + ", ".join(map(str, h.get("files") or [])),
+            "Done when: " + str(h.get("done_when") or ""),
+            "Open questions: " + "; ".join(map(str, h.get("open_questions") or [])),
+        ])
+        res = str(_st.t_spin_thread(name=str(h.get("slug") or h["id"]), brief=brief, provider=str(h.get("provider") or "auto"),
+                                    parent_thread_id=link_parent, permission_mode=perm, model=str(h.get("model") or ""),
+                                    max_tokens=budget, max_seconds=snap.get("max_seconds"), track=track, kind=kind))
+        m = _re.search(r"thread_id:\s*(\S+)", res)
+        if not m:
+            h["status"], h["disposition"] = "parked", res[:200]
+            parked.append(h["id"])
+            if "budget" in res.lower() or "depth" in res.lower():
+                stop_reason = res[:120]
+            continue
+        h["status"], h["target_id"] = "spun", m.group(1)
+        spun.append(m.group(1))
+        try:
+            _te.edge("split", tid, m.group(1), {"highlight": h["id"]})
+        except Exception:
+            pass
+    plan["status"] = "executed"
+    plan["compact_index_markdown"] = _render_compact_index(plan)
+    plan["updated_at"] = time.time()
+    _save_split_plan(tid, plan)
+    return {"status": "executed", "spun": spun, "parked": parked, "continued": continued,
+            "index": plan["compact_index_markdown"]}
+
+
+def _retire_split_thread(target_id: str) -> bool:
+    """Close and archive a split thread once its topic is done, unless it was given more to do since.
+
+    Only a thread whose single run was the split's own, with an empty inbox and nothing running, is closed;
+    its provider chat is archived so it leaves Home's chat counts but stays reachable from the split list."""
+    tid = str(target_id or "").strip()
+    if not tid:
+        return False
+    try:
+        import spawn_thread as _st
+        e = _st.registry().get(tid)
+        if not isinstance(e, dict) or e.get("kind") == "independent":
+            return False
+        if str(e.get("status") or "") in ("stopped", "closed", "running", "starting"):
+            return False
+        if len(e.get("runs") or []) > 1 or e.get("inbox") or e.get("active_run"):
+            return False
+        _st.t_thread_close(tid, reason="split topic done", cascade=False)
+        import thread_state as _ts
+        base = getattr(_s, "SUBWAY_DIR", "")
+        for cid in {tid, str(e.get("conversation") or ""), str(e.get("conversation_id") or "")} - {""}:
+            with contextlib.suppress(Exception):
+                _ts.apply_action(base, cid, "archive", True)
+        with contextlib.suppress(Exception):
+            _s.mark_hud_cache_stale()
+        return True
+    except Exception:
+        return False
+
+
+def update_split_index_on_finish(worker_id: str, status: str, summary: str) -> bool:
+    """Update a parent's saved split plan when a spun worker finishes, then wake & broadcast (R17 U10)."""
+    wid = str(worker_id or "").strip()
+    if not wid:
+        return False
+    base = getattr(_s, "SUBWAY_DIR", os.path.join(os.path.expanduser("~"), ".subway"))
+    splits_dir = os.path.join(base, "compaction_splits")
+    if not os.path.isdir(splits_dir):
+        return False
+
+    matched_plan: Optional[Dict[str, Any]] = None
+    matched_hl: Optional[Dict[str, Any]] = None
+    now = time.time()
+    with _s._state_lock("compact"):
+        try:
+            names = sorted(n for n in os.listdir(splits_dir) if n.endswith(".json"))
+        except OSError:
+            return False
+        for fname in names:
+            path = os.path.join(splits_dir, fname)
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    plan = json.load(f)
+            except (OSError, ValueError, UnicodeError):
+                continue
+            if not isinstance(plan, dict):
+                continue
+            highlights = plan.get("highlights")
+            if not isinstance(highlights, list):
+                continue
+            for h in highlights:
+                if isinstance(h, dict) and str(h.get("target_id") or "") == wid:
+                    h["status"] = str(status or "completed")
+                    h["result_summary"] = str(summary or "")
+                    h["completed_at"] = now
+                    matched_hl = h
+                    break
+            if matched_hl is not None:
+                plan["compact_index_markdown"] = _render_compact_index(plan)
+                plan["updated_at"] = now
+                try:
+                    _s._write_json_atomic(path, plan)
+                except OSError:
+                    return False
+                matched_plan = plan
+                break
+
+    if matched_plan is None or matched_hl is None:
+        return False
+    if str(matched_hl.get("status") or "") == "completed":
+        _retire_split_thread(str(matched_hl.get("target_id") or ""))
+
+    parent_chat_id = str(matched_plan.get("thread_id") or matched_plan.get("session_id") or "")
+    hl_label = str(matched_hl.get("title") or matched_hl.get("id") or wid)
+    clean_summary = str(summary or "").strip()
+    msg = f"Split worker {wid} ({hl_label}) {matched_hl['status']}" + (f": {clean_summary[:200]}" if clean_summary else "")
+
+    if parent_chat_id:
+        try:
+            import wake_driver
+            wake_driver.wake_chat(
+                parent_chat_id,
+                wake_driver.WakeEvent(
+                    kind="worker_milestone",
+                    worker_id=wid,
+                    chat_id=parent_chat_id,
+                    text=msg,
+                    data={"status": matched_hl["status"], "highlight_id": str(matched_hl.get("id") or "")},
+                ),
+            )
+        except Exception:
+            pass
+
+    try:
+        from cli_tools import tracks as _tracks
+        _tracks._broadcast_track_internal(
+            msg,
+            track=str(matched_plan.get("track") or "main"),
+            station_id=wid,
+        )
+    except Exception:
+        pass
+
+    return True
