@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any, Callable, Dict
 
-import peers
+from network import peers as peers
 
 FINAL = {"completed", "failed", "stopped", "rejected", "budget_stopped", "timeout", "error", "cancelled"}
 INTERVAL = 10.0

@@ -11,6 +11,7 @@ import glob
 import hashlib
 import hmac
 import http.server
+import importlib
 import json
 import math
 import os
@@ -36,7 +37,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 try:
     import fcntl
@@ -292,7 +293,7 @@ def _try_same_provider_model_reroute(
     session_id = str(meta.get("session_id") or meta.get("conversation") or "").strip()
     if not session_id:
         return None
-    import conversation_swap
+    conversation_swap = importlib.import_module("chat.swap")
     fn = getattr(conversation_swap, f"switch_{provider_name.lower()}_session_model", None)
     if not callable(fn):
         return None
@@ -344,7 +345,7 @@ def _handle_worker_exhaustion_or_stall(
     """Stop a quota-limited or stalled worker, then reroute once or mark failed."""
     from workers import deny as _deny
     with contextlib.suppress(Exception):
-        import spawn_thread as _st
+        from threads import spawn as _st
         _tid = str(meta.get("thread_id") or "") or _st.thread_of(worker_id)
         if _tid and _st.is_closed(_tid):
             return {

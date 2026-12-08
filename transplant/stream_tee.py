@@ -446,10 +446,14 @@ def stream_child(provider: str, argv: List[str], stdout=None, stderr=None, *, bu
     child_argv = _insert_flags(list(argv), flags) if flags else list(argv)
     kind = _STREAM_KIND.get(provider)
 
+    # The child's console notes (stderr) are held apart: the run log is what the reply is read
+    # from, so a CLI warning written there became the first line of the assistant's turn.
+    # They reach the log only when the run fails, where they are the error detail.
+    held = tempfile.TemporaryFile()
     proc = subprocess.Popen(
         child_argv,
         stdout=subprocess.PIPE,
-        stderr=err,
+        stderr=held,
         stdin=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
@@ -525,6 +529,13 @@ def stream_child(provider: str, argv: List[str], stdout=None, stderr=None, *, bu
                         _record_launch_id(launched_sid, real_id)
                     except Exception:
                         pass
+                    # Finals belong to the real conversation, where its own reader files them too;
+                    # left on the placeholder, one reply lived in two threads.
+                    if live_writer is not None and live_writer.thread == launched_sid:
+                        try:
+                            live_writer.retarget(real_id)
+                        except Exception:
+                            pass
                 if live_key and real_sender is None:
                     real_live_key = f"{provider}-{real_id}"
                     if real_live_key != live_key:
@@ -571,7 +582,24 @@ def stream_child(provider: str, argv: List[str], stdout=None, stderr=None, *, bu
         except Exception:
             pass
         _relay("", done=True)
-    return proc.wait()
+    rc = proc.wait()
+    _release_stderr(held, err, rc)
+    return rc
+
+
+def _release_stderr(held, err, rc: int) -> None:
+    """Pass a failed run's console notes on to the log; a clean run's stay out of the reply."""
+    try:
+        if rc != 0:
+            held.seek(0)
+            text = held.read().decode("utf-8", errors="replace")
+            if text:
+                err.write(text)
+                err.flush()
+    except Exception:
+        pass
+    finally:
+        held.close()
 
 
 def main(argv: Optional[List[str]] = None) -> int:

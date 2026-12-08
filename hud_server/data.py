@@ -71,7 +71,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import terminals
 
-import native_terminals
+from terminals import native as native_terminals
 
 import sse_stream
 
@@ -82,14 +82,14 @@ try:
 except ImportError:  # Windows: state stays atomic per write, but not serialized across processes.
     fcntl = None  # type: ignore[assignment]
 
-import guard
+import security.guard as guard
 import server as _s
 
 
 def _compile_hud_data(project: str = "") -> Dict[str, Any]:
     """Compile a full snapshot of the Subway transit network for the HUD. Model health answers
     are pinned for the build (see local_models.bad_state_pinned)."""
-    import local_models
+    from models import local as local_models
     with local_models.bad_state_pinned():
         return _compile_hud_data_unpinned(project)
 
@@ -188,7 +188,7 @@ def _compile_hud_data_unpinned(project: str = "") -> Dict[str, Any]:
     if chat_ctx is not None:
         hud_dict["chat_context"] = chat_ctx
     try:
-        import station
+        from core import station
         hud_dict["station"] = station.get_station_card()
     except Exception:
         pass
@@ -352,7 +352,7 @@ def _t_hud_status_impl(project: str = "") -> str:
 
 def _get_reply_style_settings() -> dict:
     try:
-        import reply_styles
+        import chat.reply_styles as reply_styles
         return reply_styles.settings()
     except Exception:
         return {"default": "concise", "providers": {}}
@@ -360,7 +360,7 @@ def _get_reply_style_settings() -> dict:
 
 def _get_governor_settings() -> dict:
     try:
-        import governor
+        import models.governor as governor
         return governor.settings()
     except Exception:
         return {
@@ -370,22 +370,122 @@ def _get_governor_settings() -> dict:
         }
 
 
+_DECISION_BACKENDS = ("none", "local", "gemini_decision", "jev")
+_DECISION_REMOTE_KEY_SPECS = (
+    ("gemini_decision", "GEMINI_API_KEY", "gemini_decision"),
+    ("jev", "JEV_API_KEY", "jev"),
+)
+
+
+def _decision_api_keys() -> dict:
+    """Server-side presence check for remote decision backend keys (booleans only, never values)."""
+    out = {bid: False for bid, _, _ in _DECISION_REMOTE_KEY_SPECS}
+    try:
+        from worker_supervision import decisions as _decisions
+        for bid, env_name, profile_id in _DECISION_REMOTE_KEY_SPECS:
+            try:
+                out[bid] = bool(_decisions._api_key(env_name, profile_id))
+            except Exception:
+                out[bid] = False
+    except Exception:
+        pass
+    return out
+
+
+def _decision_settings(cfg_data: dict) -> dict:
+    """Decision backend & auto-act settings from config.json with safe defaults."""
+    raw_backend = str(cfg_data.get("decision_backend") or "none").strip().lower()
+    backend = raw_backend if raw_backend in _DECISION_BACKENDS else "none"
+    min_conf = 0.7
+    try:
+        from worker_supervision.doctor import _decision_min_confidence
+        min_conf = _decision_min_confidence(cfg_data)
+    except Exception:
+        raw_conf = cfg_data.get("decision_min_confidence", 0.7)
+        if not isinstance(raw_conf, bool) and isinstance(raw_conf, (int, float)):
+            val = float(raw_conf)
+            if math.isfinite(val) and 0.0 <= val <= 1.0:
+                min_conf = val
+    return {
+        "decision_backend": backend,
+        "decision_min_confidence": round(float(min_conf), 4),
+        "decision_auto_act": bool(cfg_data.get("decision_auto_act", False)),
+        "decision_api_keys": _decision_api_keys(),
+    }
+
+
+def _decisions_jsonl_path() -> str:
+    env_dir = (os.environ.get("SUBWAY_DIR") or "").strip()
+    if env_dir:
+        return os.path.join(env_dir, "decisions.jsonl")
+    base = getattr(_s, "SUBWAY_DIR", None)
+    if base:
+        return os.path.join(str(base), "decisions.jsonl")
+    return os.path.join(os.path.expanduser("~"), ".subway", "decisions.jsonl")
+
+
+def recent_decisions(limit: int = 50) -> list:
+    """Return the last `limit` parsed rows from decisions.jsonl with a safe fixed field set."""
+    from collections import deque
+
+    cap = max(1, min(int(limit or 50), 200))
+    path = _decisions_jsonl_path()
+    if not os.path.isfile(path):
+        return []
+    rows = deque(maxlen=cap)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                conf = rec.get("confidence")
+                conf_val = None
+                if isinstance(conf, (int, float)) and not isinstance(conf, bool):
+                    fval = float(conf)
+                    if math.isfinite(fval):
+                        conf_val = round(fval, 4)
+                ts = rec.get("time")
+                if ts is None:
+                    ts = rec.get("ts") if rec.get("ts") is not None else rec.get("timestamp")
+                rows.append({
+                    "worker_id": str(rec.get("worker_id") or "")[:80],
+                    "choice": str(rec.get("choice") or "")[:80],
+                    "confidence": conf_val,
+                    "source": str(rec.get("source") or "")[:60],
+                    "action_taken": str(rec.get("action_taken") or "")[:80],
+                    "time": ts,
+                })
+    except OSError:
+        return []
+    return list(rows)
+
+
 def _doctor_settings(cfg_data=None) -> dict:
     """The failure doctor settings, read from config.json with the CONTRACT defaults."""
     if cfg_data is None:
         cfg_data = _s._load_json("config.json")
     cfg_data = cfg_data if isinstance(cfg_data, dict) else {}
+    dec = _decision_settings(cfg_data)
     try:
         from worker_supervision.doctor import (doctor_mode, doctor_budget_mode,
                                                doctor_budget_tokens, doctor_budget_ceiling)
     except Exception:
         return {"doctor_mode": "auto", "doctor_budget_mode": "dynamic",
-                "doctor_budget_tokens": 150000, "doctor_budget_ceiling": 400000}
+                "doctor_budget_tokens": 150000, "doctor_budget_ceiling": 400000,
+                **dec}
     return {
         "doctor_mode": doctor_mode(cfg_data),
         "doctor_budget_mode": doctor_budget_mode(cfg_data),
         "doctor_budget_tokens": doctor_budget_tokens(cfg_data),
         "doctor_budget_ceiling": doctor_budget_ceiling(cfg_data),
+        **dec,
     }
 
 
@@ -453,7 +553,7 @@ def _fast_settings(cfg_data=None) -> dict:
             "nudge_builder_calls": int(cfg_data.get("nudge_builder_calls", 5) or 5),
             "nudge_default_calls": int(cfg_data.get("nudge_default_calls", 7) or 7),
             "no_edit_tool_calls": int(cfg_data.get("no_edit_tool_calls", 12) or 12),
-            "governor": (lambda: _get_governor_settings())(),
+            "models.governor": (lambda: _get_governor_settings())(),
         },
         "notification_targets": cfg_data.get("notification_targets", ["ide", "desktop"]),
         "notification_webhook": cfg_data.get("notification_webhook", ""),

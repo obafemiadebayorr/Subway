@@ -1,12 +1,35 @@
 /* Settings > Shared MCP: the sign-in list (port of hud/mcp_signin.js) and the servers Subway lends to workers.
    Fills the [data-mcp-slot] placeholders that settings.js renders, and refills them whenever settings re-renders.
    Never shows a server's env or headers: those can hold secrets. */
-import { api } from "/hud/lib.js";
+import { api } from "./lib.js";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const say = (m, k = "info") => { try { (window.toast?.[k] || window.toast || console.log)(m); } catch (_) {} };
 let pushBound = false;
-const S = { signin: null, signinErr: "", hub: null, hubErr: "", busy: {}, notes: {}, urls: {}, loading: false, poll: 0, skills: null, skillsErr: "", skQ: "", skAll: false, skBy: "line", skOpen: {}, rail: null, railErr: "", railQ: "", railOpen: {} };
+const S = { signin: null, signinErr: "", hub: null, hubErr: "", busy: {}, notes: {}, urls: {}, loading: false, poll: 0, skills: null, skillsErr: "", skQ: "", skAll: false, skBy: "line", skOpen: {}, rail: null, railErr: "", railQ: "", railOpen: {}, apps: null, appsErr: "" };
+
+async function loadApps() {
+  try { S.apps = await api("/api/apps"); S.appsErr = ""; }
+  catch (e) { S.appsErr = String(e.message || e); }
+}
+
+function appRows() {
+  if (S.appsErr) return msgRow("Couldn't load connected apps", S.appsErr, `<button type="button" class="st-act" data-mcp-do="reload">Retry</button>`);
+  if (!S.apps) return msgRow("Loading connected apps…");
+  const list = Array.isArray(S.apps.apps) ? S.apps.apps : (Array.isArray(S.apps) ? S.apps : []);
+  if (!list.length) return msgRow("No local app connectors available on this device.");
+  return list.map((a) => {
+    const id = a.id || a.name || "";
+    const st = String(a.status || "");
+    const connected = st === "connected";
+    const unsupported = st === "unsupported";
+    const dotCls = connected ? "on" : unsupported ? "" : "wait";
+    const actBtn = unsupported
+      ? `<span class="mcp-tag">Unsupported</span>`
+      : `<button type="button" class="st-act" data-mcp-do="${connected ? "app_disconnect" : "app_connect"}" data-mcp-key="${esc(id)}"${S.busy["app:" + id] ? " disabled" : ""}>${connected ? "Disconnect" : "Connect"}</button>`;
+    return `<div class="st-row"><span class="mcp-dot ${dotCls}" aria-hidden="true"></span><div class="st-body"><div class="st-label">${esc(a.name || id)}</div><div class="st-detail">${esc(a.reason || st.replace(/_/g, " ") || "Ready")}</div></div>${actBtn}</div>`;
+  }).join("");
+}
 
 async function load() {
   if (S.loading) return;
@@ -203,7 +226,7 @@ function fillSkills() {
   document.querySelectorAll('[data-mcp-slot="skills"]').forEach((n) => {
     const fSk = document.activeElement && document.activeElement.matches("[data-sk-q]") ? document.activeElement.selectionStart : null;
     const fRail = document.activeElement && document.activeElement.matches("[data-rail-q]") ? document.activeElement.selectionStart : null;
-    n.innerHTML = skillRows() + `<h3 style="margin:24px 0 8px">Native features (Railyard)</h3>` + railRows();
+    n.innerHTML = skillRows() + `<h3 style="margin:24px 0 8px">Connected apps</h3>` + appRows() + `<h3 style="margin:24px 0 8px">Native features (Railyard)</h3>` + railRows();
     if (fSk != null) { const i = n.querySelector("[data-sk-q]"); if (i) { i.focus(); i.setSelectionRange(fSk, fSk); } }
     if (fRail != null) { const i = n.querySelector("[data-rail-q]"); if (i) { i.focus(); i.setSelectionRange(fRail, fRail); } }
   });
@@ -212,7 +235,16 @@ function onClick(e) {
   const b = e.target.closest("[data-mcp-do]");
   if (!b || b.disabled) return;
   e.stopPropagation();
-  if (b.dataset.mcpDo === "reload") { Promise.all([load(), loadSkills(), loadRail()]).then(fill); return; }
+  if (b.dataset.mcpDo === "reload") { Promise.all([load(), loadSkills(), loadApps(), loadRail()]).then(fill); return; }
+  if (b.dataset.mcpDo === "app_connect" || b.dataset.mcpDo === "app_disconnect") {
+    const id = b.dataset.mcpKey || "";
+    const ep = b.dataset.mcpDo === "app_connect" ? "/api/apps/connect" : "/api/apps/disconnect";
+    S.busy["app:" + id] = true; fillSkills();
+    api(ep, { app: id, id }).then(() => { say(b.dataset.mcpDo === "app_connect" ? `Connected ${id}` : `Disconnected ${id}`, "success"); })
+      .catch((err) => { say(err.message || "App action failed", "error"); })
+      .finally(() => { delete S.busy["app:" + id]; loadApps().then(fillSkills); });
+    return;
+  }
   if (b.dataset.mcpDo === "skopen") { S.skOpen[b.dataset.mcpKey] = true; fillSkills(); return; }
   if (b.dataset.mcpDo === "skby") { S.skBy = b.dataset.mcpKey === "category" ? "category" : "line"; fillSkills(); return; }
   if (b.dataset.mcpDo === "sktry") {
@@ -255,6 +287,7 @@ function mount() {
   if (onPage()) {
     load().then(fill);
     if (!S.skills) loadSkills().then(fillSkills);
+    if (!S.apps) loadApps().then(fillSkills);
     if (!S.rail) loadRail().then(fillSkills);
   } else clearTimeout(S.poll);
 }

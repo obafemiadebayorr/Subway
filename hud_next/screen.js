@@ -1,6 +1,6 @@
 /* Screen sharing: view a linked station's screen (still image or live WebRTC), and share this one on request.
    Video goes peer-to-peer; the HUD only relays call setup (offer, answer, ICE, bye). Nothing is recorded. */
-import { api } from "/hud/lib.js";
+import { api } from "./lib.js";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const say = (m, k = "info", d) => { try { (window.toast?.[k] || console.log)(m, d ? { description: d } : undefined); } catch (_) {} };

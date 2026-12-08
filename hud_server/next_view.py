@@ -5,6 +5,7 @@ prototype without the dev proxy. Only safe, UI-needed fields are exposed.
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Dict
 
 # Workers page: safe worker fields only (never prompt, secret, env or paths).
@@ -27,7 +28,8 @@ READ = {
     "nudge_other_calls", "token_controls", "wake", "terminal_mode",
     "transplant_turns", "transplant_full",
     "protected_commands", "protected_exceptions", "doctor_mode", "doctor_budget_mode",
-    "doctor_budget_tokens", "doctor_model", "models", "benchmarks", "budgets",
+    "doctor_budget_tokens", "doctor_model", "decision_backend", "decision_min_confidence",
+    "decision_auto_act", "decision_api_keys", "models", "benchmarks", "budgets",
     "launch_approval_remote", "link_default_preset", "link_default_allowance",
 }
 
@@ -79,6 +81,15 @@ def _wk(w: Dict[str, Any]) -> Dict[str, Any]:
         o["failure_class"] = str(fc.get("label") or fc.get("failure_class"))[:60]
     if w.get("heal_suggestion"):
         o["heal_suggestion"] = str(w["heal_suggestion"])[:300]
+    dec = w.get("decision")
+    if isinstance(dec, dict) and dec.get("choice"):
+        conf = dec.get("confidence")
+        conf_val = float(conf) if isinstance(conf, (int, float)) and not isinstance(conf, bool) and math.isfinite(float(conf)) else None
+        o["decision"] = {
+            "choice": str(dec.get("choice"))[:60],
+            "confidence": conf_val,
+            "source": str(dec.get("source") or "")[:40],
+        }
     if w.get("heal_parent"):
         o["heal_parent"] = str(w["heal_parent"])[:40]
         o["heal_attempt"] = int(w.get("heal_attempt") or 1)

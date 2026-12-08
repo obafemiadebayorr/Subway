@@ -59,7 +59,7 @@ def filter_remote_settings_patch(patch: Dict[str, Any]) -> Tuple[Dict[str, Any],
             if bad:
                 rejected.append(key)
                 continue
-        if key == "sandbox.unsandboxed_fallback" and _is_truthy(val):
+        if key == "security.sandbox.unsandboxed_fallback" and _is_truthy(val):
             rejected.append(key)
             continue
         if key == "god_mode" and _is_truthy(val):
@@ -68,12 +68,12 @@ def filter_remote_settings_patch(patch: Dict[str, Any]) -> Tuple[Dict[str, Any],
         if key == "principal_guard_enabled" and not _is_truthy(val):
             rejected.append(key)
             continue
-        if key == "sandbox.exec_default":
+        if key == "security.sandbox.exec_default":
             norm = str(val or "").strip().lower()
             if norm in ("off", "worktree"):
                 rejected.append(key)
                 continue
-        if key == "sandbox.net_default":
+        if key == "security.sandbox.net_default":
             norm = str(val or "").strip().lower()
             if norm == "open":
                 rejected.append(key)

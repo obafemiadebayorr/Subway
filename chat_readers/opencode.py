@@ -36,7 +36,7 @@ import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 
 try:
@@ -70,9 +70,16 @@ def opencode_read_segments(sid: str) -> List[List[Dict[str, Any]]]:
             elif m_type == "assistant":
                 content = d.get("content", [])
                 ast_text = []
+
+                def flush_text():
+                    if ast_text:
+                        segs[-1].append({"role": "assistant", "text": "\n".join(ast_text), "ts": ts})
+                        ast_text.clear()
+
                 for b in content:
                     bt = b.get("type")
                     if bt == "reasoning":
+                        flush_text()
                         th = (b.get("text") or "").strip()
                         if th:
                             segs[-1].append({"role": "assistant", "text": "", "thought": th, "ts": ts})
@@ -81,16 +88,33 @@ def opencode_read_segments(sid: str) -> List[List[Dict[str, Any]]]:
                         if txt:
                             ast_text.append(txt)
                     elif bt == "tool":
-                        call_name = b.get("name") or "tool"
+                        flush_text()
+                        call_name = b.get("name") or b.get("tool") or "tool"
                         tool_input = b.get("input") or b.get("arguments") or b.get("args")
-                        if tool_input is None and isinstance(b.get("state"), dict):
-                            tool_input = b["state"].get("input")
-                        segs[-1].append({
+                        state = b.get("state") if isinstance(b.get("state"), dict) else {}
+                        if tool_input is None:
+                            tool_input = state.get("input")
+                        tool_turn = {
                             "role": "assistant", "text": "", "tool": f"[tool {call_name}]",
                             "tool_name": str(call_name), "tool_input": tool_input, "ts": ts,
-                        })
-                if ast_text:
-                    segs[-1].append({"role": "assistant", "text": "\n".join(ast_text), "ts": ts})
+                        }
+                        out = None
+                        if isinstance(state.get("content"), list):  # OpenCode's stored shape
+                            out = "\n".join(str(p.get("text") or "") for p in state["content"]
+                                            if isinstance(p, dict) and p.get("type") == "text")
+                        elif "output" in state:
+                            out = state.get("output")
+                        err = state.get("error")
+                        if isinstance(err, dict):
+                            err = err.get("message") or err.get("type")
+                        if out is not None or err is not None:
+                            tool_turn["tool_output"] = out if err is None else err
+                            tool_turn["tool_ok"] = not (
+                                str(state.get("status") or "").lower() in ("error", "failed")
+                                or state.get("error") is not None
+                            )
+                        segs[-1].append(tool_turn)
+                flush_text()
     finally:
         con.close()
     return segs if segs else [[]]
@@ -147,51 +171,7 @@ def opencode_list(include_subagents: bool = False) -> List[Dict[str, Any]]:
 
 
 def opencode_read(sid: str) -> List[Dict[str, Any]]:
-    con = _s._opencode_db()
-    turns: List[Dict[str, Any]] = []
-    if con is None:
-        return turns
-    try:
-        rows = con.execute(
-            "select type, data, time_created from session_message where session_id=? order by seq", (sid,)
-        ).fetchall()
-        for m_type, raw_data, ts in rows:
-            ts = _s._opencode_timestamp(ts)
-            try:
-                d = json.loads(raw_data)
-            except Exception:
-                continue
-            if m_type == "user":
-                txt = d.get("text", "")
-                if txt.strip():
-                    turns.append({"role": "user", "text": txt, "ts": ts})
-            elif m_type == "assistant":
-                content = d.get("content", [])
-                ast_text = []
-                for b in content:
-                    bt = b.get("type")
-                    if bt == "reasoning":
-                        th = (b.get("text") or "").strip()
-                        if th:
-                            turns.append({"role": "assistant", "text": "", "thought": th, "ts": ts})
-                    elif bt == "text":
-                        txt = (b.get("text") or "").strip()
-                        if txt:
-                            ast_text.append(txt)
-                    elif bt == "tool":
-                        call_name = b.get("name") or "tool"
-                        tool_input = b.get("input") or b.get("arguments") or b.get("args")
-                        if tool_input is None and isinstance(b.get("state"), dict):
-                            tool_input = b["state"].get("input")
-                        turns.append({
-                            "role": "assistant", "text": "", "tool": f"[tool {call_name}]",
-                            "tool_name": str(call_name), "tool_input": tool_input, "ts": ts,
-                        })
-                if ast_text:
-                    turns.append({"role": "assistant", "text": "\n".join(ast_text), "ts": ts})
-    finally:
-        con.close()
-    return turns
+    return [turn for segment in opencode_read_segments(sid) for turn in segment]
 
 
 def _opencode_api(method: str, path: str, directory: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

@@ -10,8 +10,8 @@ from typing import Any, Dict, List, Optional
 import server as _s
 
 try:
-    import fastmail as _fastmail
-    import fastmail_lines as _fastmail_lines
+    from mail import fastmail as _fastmail
+    from mail import lines as _fastmail_lines
 except Exception:  # fastmail unavailable — notes still work via the inbox
     _fastmail = None
     _fastmail_lines = None
@@ -40,10 +40,10 @@ def _fastmail_refusal(from_id: str, to_id: str, text: str, reply_to: str = "") -
 def _offline_resume_note(msg: Dict[str, Any], target: Dict[str, Any]) -> str:
     """If the recipient is offline, hand the note to fastmail_offline (honours mail.wake_offline). Returns a receipt line or ""."""
     try:
-        import fastmail_lines
+        from mail import lines as fastmail_lines
         if fastmail_lines.is_online(target):
             return ""
-        import fastmail_offline
+        from mail import offline as fastmail_offline
         off = fastmail_offline.resume_offline(dict(msg, source=target.get("source"), to=target.get("id")))
     except Exception as e:
         _s.log(f"fastmail offline resume failed: {e}")
@@ -56,7 +56,7 @@ def _offline_resume_note(msg: Dict[str, Any], target: Dict[str, Any]) -> str:
 def t_send_note(to: str, text: str, from_chat: str = "", share_chat: str = "", mode: str = "", reply_to: str = "",
                 linked_sender: bool = False, _wake_offline: bool = True) -> str:
     """linked_sender: the note came over a station link, whose token already names the sender station."""
-    import peers as _peers
+    from network import peers as _peers
     if _peers.split_remote(to):
         det0 = _s._detected_chat()
         sender0 = from_chat or (_s._short_id(det0["id"]) if det0 is not None else _s._self_id())
@@ -345,7 +345,7 @@ def t_instruct_worker(worker_id: str, text: str, now: bool = False, attachments:
     if res.startswith("Refused") or res.startswith("Error"):
         return res
     if caller and caller != "unknown":
-        import thread_edges
+        from threads import edges as thread_edges
         thread_edges.edge("briefed", caller, worker_id, {"now": bool(now)})
     _emit_stack_manifest(
         worker_id=worker_id,
@@ -379,7 +379,7 @@ def t_whoami() -> str:
     thread_txt = ""
     if wid:
         try:
-            import spawn_thread
+            from threads import spawn as spawn_thread
             tid = spawn_thread.thread_of(wid)
             e = spawn_thread.registry().get(tid) or {}
             if tid:

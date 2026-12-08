@@ -49,6 +49,14 @@
   "write": {
     "session_id": "uuid7",
     "record_id": "hex8",
+    "native_provider": "deepai",
+    "native_source_providers": ["deepai"],
+    "omit_empty": [
+      "message.provider",
+      "message.model",
+      "message.subwaySourceProvider",
+      "message.subwaySourceModel"
+    ],
     "tool": {
       "id_spec": "prefix:call_",
       "path": "message.content",
@@ -108,8 +116,10 @@
             }
           ],
           "api": "openai-completions",
-          "provider": "deepai",
-          "model": "{model}",
+          "provider": "{restore_provider}",
+          "model": "{restore_model}",
+          "subwaySourceProvider": "{source_provider}",
+          "subwaySourceModel": "{source_model}",
           "usage": {
             "input": 0,
             "output": 0,

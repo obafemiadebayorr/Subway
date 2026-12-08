@@ -158,10 +158,11 @@ export function set(key, value) {
   (subscribers.get(key) || []).forEach((fn) => fn(value));
 }
 
-import { notify } from "/hud/notifications.js";
-
 export function toast(message) {
-  notify({ message, kind: "info" });
+  if (window.toast) window.toast(message);
+  if (window.SubwayNotifications && typeof window.SubwayNotifications.push === "function") {
+    window.SubwayNotifications.push({ title: String(message || ""), kind: "event" });
+  }
 }
 
 export async function act(path, body) {

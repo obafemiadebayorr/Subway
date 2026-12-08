@@ -17,7 +17,6 @@ const activeTerminals = new Set();
 const eventRetryBuffer = [];
 let eventPostChain = Promise.resolve();
 let pollInterval = null;
-let probePollInterval = null;
 let probeWatcher = null;
 let runsWatcher = null;
 const PROBE_REQUEST_FILE = 'inline_probe_request.json';
@@ -129,8 +128,11 @@ async function attachHudWebview(webview, owner, onRefresh) {
       if (msg.image) {  // the webview clipboard is text-only: read the OS image on this host
         let img = null;
         try { img = await clipboardImage.readClipboardImage(); } catch (e) {}
+        if (!img && typeof clipboardImage.readImageFileUrl === 'function') {
+          try { img = clipboardImage.readImageFileUrl(await vscode.env.clipboard.readText()); } catch (e) {}
+        }
         if (img && img.data && img.size <= clipboardImage.MAX_BYTES) {
-          webview.postMessage({ type: 'clipboard-image', id: msg.id, name: img.name, mime: 'image/png', data: img.data });
+          webview.postMessage({ type: 'clipboard-image', id: msg.id, name: img.name, mime: img.mime || 'image/png', data: img.data });
         } else {
           webview.postMessage({ type: 'clipboard-image', id: msg.id, error: img && img.size > clipboardImage.MAX_BYTES ? 'too large' : 'no image' });
         }
@@ -406,24 +408,6 @@ async function pollTerminalRuns(terminal, entry) {
   }
 }
 
-function writeProbeResult(data, log) {
-  try {
-    const dir = path.join(subwayHomeFile());
-    fs.mkdirSync(dir, { recursive: true });
-    const targetFile = path.join(dir, 'inline_probe.json');
-    const tmpFile = `${targetFile}.tmp-${process.pid}`;
-    fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), 'utf8');
-    fs.renameSync(tmpFile, targetFile);
-  } catch (err) {
-    const msg = `Failed to write inline probe result: ${err && err.message ? err.message : String(err)}`;
-    if (typeof log === 'function') {
-      log(msg);
-    } else {
-      console.error(msg);
-    }
-  }
-}
-
 function sendProbeResultOverTcp(port, data, log) {
   const p = Number(port);
   if (!Number.isFinite(p) || p <= 0) return;
@@ -446,8 +430,8 @@ function sendProbeResultOverTcp(port, data, log) {
   }
 }
 
+// Nothing reads inline_probe.json anymore; Subway blocks on the TCP listener instead.
 function emitProbeResult(data, log, opts) {
-  writeProbeResult(data, log);
   if (opts && opts.port) sendProbeResultOverTcp(opts.port, data, log);
 }
 
@@ -583,10 +567,20 @@ async function handleProbeUri(uri) {
   const preapproved = Boolean(req && req.nonce === nonce);
   probeRunning = true;
   try {
-    await probeInlineCompletion({ preapproved, nonce });
+    await probeInlineCompletion({ preapproved, nonce, port: req ? req.port : undefined, request: req || undefined });
   } finally {
     probeRunning = false;
   }
+}
+
+function languageIdFromPath(filepath) {
+  const ext = path.extname(String(filepath || '')).slice(1).toLowerCase();
+  return {
+    py: 'python', js: 'javascript', ts: 'typescript', tsx: 'typescriptreact', jsx: 'javascriptreact',
+    go: 'go', rs: 'rust', java: 'java', rb: 'ruby', c: 'c', cpp: 'cpp', h: 'c', hpp: 'cpp',
+    cs: 'csharp', php: 'php', sh: 'shellscript', json: 'json', yaml: 'yaml', yml: 'yaml',
+    md: 'markdown', html: 'html', css: 'css', sql: 'sql'
+  }[ext] || 'plaintext';
 }
 
 async function probeInlineCompletion(opts = {}) {
@@ -636,13 +630,16 @@ async function probeInlineCompletion(opts = {}) {
       log(c);
     }
 
-    log('Creating scratch Python document...');
-    const doc = await vscode.workspace.openTextDocument({
-      language: 'python',
-      content: 'def fibonacci(n):\n    """Return the nth Fibonacci number."""\n    '
-    });
-    const position = doc.positionAt(doc.getText().length);
-    log(`Scratch doc open at position line ${position.line}, character ${position.character}`);
+    // Build a virtual document from the request's prefix + suffix; cursor sits at the end of the prefix.
+    const req = opts.request || {};
+    const prefix = typeof opts.prefix === 'string' ? opts.prefix : (typeof req.prefix === 'string' ? req.prefix : '');
+    const suffix = typeof opts.suffix === 'string' ? opts.suffix : (typeof req.suffix === 'string' ? req.suffix : '');
+    const filepath = typeof opts.filepath === 'string' ? opts.filepath : (typeof req.filepath === 'string' ? req.filepath : '');
+    const language = languageIdFromPath(filepath);
+    log(`Virtual doc language=${language}, prefix=${prefix.length} chars, suffix=${suffix.length} chars`);
+    const doc = await vscode.workspace.openTextDocument({ language, content: prefix + suffix });
+    const position = doc.positionAt(prefix.length);
+    log(`Virtual doc open at position line ${position.line}, character ${position.character}`);
 
     let summary = '';
     let gotText = false;
@@ -669,45 +666,15 @@ async function probeInlineCompletion(opts = {}) {
         log(`${name}: ${duration} ms, ${items.length} items, text: ${itemText.slice(0, 300)}`);
         if (itemText) {
           gotText = true;
-          method = `A:${name}`;
+          method = 'extension';
           ms = duration;
           text = itemText.slice(0, 2000);
           const countLabel = items.length === 1 ? '1 suggestion' : `${items.length} suggestions`;
-          summary = `Inline probe: Method A (${name}) returned ${countLabel} in ${duration} ms`;
+          summary = `Inline probe: ${name} returned ${countLabel} in ${duration} ms`;
           break;
         }
       } catch (e) {
         log(`${name} error: ${e && e.message ? e.message : String(e)}`);
-      }
-    }
-
-    // Method B (only if A got no text)
-    if (!gotText) {
-      log('Method A yielded no text. Starting Method B (trigger + commit)...');
-      const editor = await vscode.window.showTextDocument(doc, { preview: true, preserveFocus: false });
-      editor.selection = new vscode.Selection(position, position);
-      const before = doc.getText();
-      const t0 = Date.now();
-      await vscode.commands.executeCommand('editor.action.inlineSuggest.trigger');
-
-      for (let i = 0; i < 12; i++) {
-        await new Promise(r => setTimeout(r, 500));
-        await vscode.commands.executeCommand('editor.action.inlineSuggest.commit');
-        if (doc.getText() !== before) {
-          const captured = doc.getText().slice(before.length);
-          const duration = Date.now() - t0;
-          log(`Method B captured (${duration} ms): ${captured.slice(0, 300)}`);
-          summary = `Inline probe: Method B (trigger + commit) captured ${captured.length} characters in ${duration} ms`;
-          gotText = true;
-          method = 'B';
-          ms = duration;
-          text = captured.slice(0, 2000);
-          break;
-        }
-      }
-
-      if (vscode.window.activeTextEditor?.document === doc) {
-        await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
       }
     }
 
@@ -1019,6 +986,132 @@ function startAgyWakeListener(context) {
   agyLog(`listener armed for pid ${process.pid} (${vscode.env.appName})`);
 }
 
+/* ── Other editor forks: same spool idea, one driver per host ──────────────────────────
+   The wake driver writes ~/.subway/<dir>/<pid>-events.jsonl; the window whose pid it is
+   drains its own file and hands each line to the host's own chat command. A host is
+   recognised by the command it exposes, never by its name, so a renamed or new fork that
+   ships the same command works unchanged. */
+
+function pbVarint(n) {
+  const out = [];
+  while (n > 127) { out.push((n & 127) | 128); n >>>= 7; }
+  out.push(n);
+  return Buffer.from(out);
+}
+
+function pbField(no, buf) {  // length-delimited protobuf field
+  return Buffer.concat([pbVarint((no << 3) | 2), pbVarint(buf.length), buf]);
+}
+
+/* Windsurf-family hosts take chat actions as SendActionToChatPanelRequest JSON
+   {actionType, payload: [base64 bytes]}. A TextOrScopeItem is field 1 = text; a
+   SendCascadeInputRequest wraps items in field 1. */
+async function cascadeActionSend(command, text) {
+  // Outside agent mode an action with no mounted chat client is dropped silently, and the
+  // host's own open-chat commands toggle. A view's generated `.focus` command only opens.
+  try {
+    const all = await vscode.commands.getCommands(true);
+    const focus = all.find((c) => /cascade(Main)?Panel\.focus$/i.test(c));
+    if (focus) {
+      await vscode.commands.executeCommand(focus);
+      await new Promise((r) => setTimeout(r, 1200));
+    } else {
+      hostWakeLog('devin_wake', 'no cascade panel focus command; sending blind');
+    }
+  } catch (_) {}
+  const item = pbField(1, Buffer.from(text, 'utf8'));
+  const current = JSON.stringify({ actionType: 'sendToDevinLocal', payload: [item.toString('base64')] });
+  try {
+    await vscode.commands.executeCommand(command, current);
+    return 'current conversation';
+  } catch (_) {
+    const fresh = JSON.stringify({
+      actionType: 'sendCascadeInputNewConversation',
+      payload: [pbField(1, item).toString('base64')],
+    });
+    await vscode.commands.executeCommand(command, fresh);
+    return 'new conversation';
+  }
+}
+
+/* Composer hosts: createComposer takes {partialState:{text}, autoSubmit} and submits.
+   Sending into an existing thread needs the host's token-gated bridge, which we do not use. */
+async function composerCreateSend(command, text) {
+  await vscode.commands.executeCommand(command, { partialState: { text, unifiedMode: 'agent' }, autoSubmit: true });
+  return 'new chat';
+}
+
+const HOST_WAKES = [
+  { dir: 'devin_wake', command: 'devin.sendChatActionMessage', send: cascadeActionSend },
+  { dir: 'cursor_wake', command: 'composer.createNew', send: composerCreateSend },
+];
+const hostWakeOffsets = new Map();
+
+function hostWakeLog(dir, line) {
+  try {
+    fs.appendFileSync(path.join(subwayHomeFile(), 'extension.log'),
+      `[${dir} ${new Date().toISOString()}] ${line}\n`);
+  } catch (_) {}
+}
+
+function drainHostSpool(host) {
+  const dir = path.join(subwayHomeFile(), host.dir);
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((n) => n.endsWith('.jsonl')); } catch (_) { return; }
+  for (const name of names) {
+    if (!name.startsWith(`${process.pid}-`)) continue;  // this window's file only
+    const file = path.join(dir, name);
+    let size = 0;
+    try { size = fs.statSync(file).size; } catch (_) { continue; }
+    const seen = hostWakeOffsets.get(file) || 0;
+    if (size <= seen) continue;
+    let chunk = '';
+    try {
+      const fd = fs.openSync(file, 'r');
+      const buf = Buffer.alloc(size - seen);
+      fs.readSync(fd, buf, 0, buf.length, seen);
+      fs.closeSync(fd);
+      chunk = buf.toString('utf8');
+    } catch (_) { continue; }
+    hostWakeOffsets.set(file, size);
+    for (const line of chunk.split('\n')) {
+      if (!line.trim()) continue;
+      let payload;
+      try { payload = JSON.parse(line); } catch (_) { payload = { text: line }; }
+      const text = String(payload.text || payload.message || '').trim();
+      if (!text) continue;
+      host.send(host.command, text)
+        .then((where) => hostWakeLog(host.dir, `delivered to ${where}: ${text.slice(0, 120)}`))
+        .catch((err) => hostWakeLog(host.dir, `failed: ${err && err.message ? err.message : err}`));
+    }
+  }
+}
+
+async function startHostWakeListeners(context) {
+  let commands = [];
+  try { commands = await vscode.commands.getCommands(true); } catch (_) { return; }
+  for (const host of HOST_WAKES) {
+    if (!commands.includes(host.command)) continue;
+    const dir = path.join(subwayHomeFile(), host.dir);
+    try { fs.mkdirSync(dir, { recursive: true }); } catch (_) {}
+    writeAgyWindowRegistration();  // the same pid registry addresses every host's windows
+    drainHostSpool(host);
+    let watcher = null;
+    try { watcher = fs.watch(dir, () => drainHostSpool(host)); } catch (_) {}
+    const timer = setInterval(() => {
+      writeAgyWindowRegistration();
+      if (!watcher) drainHostSpool(host);
+    }, watcher ? AGY_REGISTRY_REFRESH_MS : AGY_FALLBACK_POLL_MS);
+    context.subscriptions.push({
+      dispose() {
+        clearInterval(timer);
+        try { if (watcher) watcher.close(); } catch (_) {}
+      },
+    });
+    hostWakeLog(host.dir, `listener armed for pid ${process.pid} (${vscode.env.appName})`);
+  }
+}
+
 function activate(context) {
   extensionUri = context.extensionUri;
   ensureEditorUriKey();
@@ -1069,9 +1162,25 @@ function activate(context) {
   });
   context.subscriptions.push(openHudInBrowserCommand);
 
+  const hudStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90);
+  hudStatusBar.text = 'Subway';
+  hudStatusBar.tooltip = 'Open Subway HUD in an editor tab';
+  hudStatusBar.command = 'subway.openHud';
+  hudStatusBar.show();
+  context.subscriptions.push(hudStatusBar);
+
   context.subscriptions.push(vscode.window.registerWebviewViewProvider('subway.hudView', {
     resolveWebviewView(webviewView) {
       attachHudWebview(webviewView.webview, webviewView);
+      const promoteToEditor = () => {
+        if (vscode.workspace.getConfiguration('subway').get('hud.openMaximized', true)) {
+          openHudPanel();
+        }
+      };
+      promoteToEditor();
+      webviewView.onDidChangeVisibility(() => {
+        if (webviewView.visible) promoteToEditor();
+      });
     }
   }, { webviewOptions: { retainContextWhenHidden: keepHudAlive() } }));
 
@@ -1097,6 +1206,7 @@ function activate(context) {
     }));
   } catch (_) {}
   startAgyWakeListener(context);
+  startHostWakeListeners(context);
 
   const uriHandler = vscode.window.registerUriHandler({
     handleUri(uri) {
@@ -1314,11 +1424,12 @@ function activate(context) {
     const req = claimProbeRequest();
     if (!req) return;
     probeRunning = true;
-    try { await probeInlineCompletion({ preapproved: true, nonce: req.nonce, port: req.port }); }
+    try { await probeInlineCompletion({ preapproved: true, nonce: req.nonce, port: req.port, request: req }); }
     finally { probeRunning = false; }
   };
-  // Probe requests and the sharing flag (config.json) are files in the Subway home: watch them,
-  // and poll only if watching fails.
+  // Probe requests (PROBE_REQUEST_FILE) and the sharing flag (config.json) are files in the
+  // Subway home: react to filesystem events, never poll. A missed event is picked up on the
+  // next event or activation; Subway's own TCP listener carries the completion back.
   try {
     fs.mkdirSync(subwayHomeFile(), { recursive: true });
     probeWatcher = fs.watch(subwayHomeFile(), (_evt, name) => {
@@ -1328,7 +1439,6 @@ function activate(context) {
     });
   } catch (_) {
     probeWatcher = null;
-    probePollInterval = setInterval(runProbeIfRequested, 2000);
     sharingPollInterval = setInterval(updateHudSharingStatus, 30000);
   }
   void runProbeIfRequested();
@@ -1350,10 +1460,6 @@ function deactivate() {
   if (sharingPollInterval) {
     clearInterval(sharingPollInterval);
     sharingPollInterval = null;
-  }
-  if (probePollInterval) {
-    clearInterval(probePollInterval);
-    probePollInterval = null;
   }
   try { if (probeWatcher) probeWatcher.close(); } catch (_) {}
   probeWatcher = null;

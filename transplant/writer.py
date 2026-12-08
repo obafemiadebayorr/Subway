@@ -159,10 +159,16 @@ def attach_blocks(record, path, blocks):
 
 
 def omit_empty(record, keys):
-    """Remove top-level keys whose rendered value is an empty string."""
+    """Remove keys whose rendered value is an empty string."""
     for key in keys or []:
-        if record.get(key) == "":
-            del record[key]
+        parts = key.split(".")
+        node = record
+        for part in parts[:-1]:
+            node = node.get(part)
+            if not isinstance(node, dict):
+                break
+        if isinstance(node, dict) and node.get(parts[-1]) == "":
+            del node[parts[-1]]
     return record
 
 
@@ -226,6 +232,18 @@ def build_records(adapter, conv, *, session_id, cwd, model="", extra=None):
     first_uuid = None
     for index, turn in enumerate(conv.get("turns") or []):
         turn_ctx = dict(ctx)
+        source_provider = turn.get("provider") or ""
+        source_model = turn.get("model") or ""
+        native_sources = [adapter.id] + spec.get("native_source_providers", [])
+        native_provider = spec.get("native_provider", "")
+        is_native = source_provider in native_sources
+        turn_ctx["source_provider"] = source_provider
+        turn_ctx["source_model"] = source_model
+        turn_ctx["restore_provider"] = native_provider if is_native else ""
+        turn_ctx["restore_model"] = source_model if is_native else ""
+        if not source_provider and not source_model and model:
+            turn_ctx["restore_provider"] = native_provider
+            turn_ctx["restore_model"] = model
         native = []
         if turn.get("role") == "user":
             turn_ctx["text"] = turn.get("text", "")

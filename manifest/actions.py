@@ -125,6 +125,8 @@ def action_fork(
     *,
     base_dir: str | None = None,
     git_checkpoint_fn: Callable[[str, int], str] | None = None,
+    fork_dispatcher: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    rewind_fn: Callable[[str, int], Any] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Execute fork / rewind action (Tasks 7.2, 7.3, 7.4).
@@ -160,11 +162,64 @@ def action_fork(
     if mode in ("rewind_code", "fork_and_rewind"):
         if git_checkpoint_fn is not None and callable(git_checkpoint_fn):
             try:
-                ckpt = str(git_checkpoint_fn(thread, at_seq))
+                checkpoint = git_checkpoint_fn(thread, at_seq)
+                if isinstance(checkpoint, Mapping):
+                    if checkpoint.get("error"):
+                        return {"ok": False, "error": str(checkpoint["error"]), "status": 502}
+                    checkpoint = checkpoint.get("checkpoint_id") or checkpoint.get("checkpoint")
+                if not checkpoint:
+                    return {"ok": False, "error": "checkpoint creation failed", "status": 502}
+                ckpt = str(checkpoint)
             except Exception as exc:
-                ckpt = f"error:{exc}"
+                return {"ok": False, "error": f"checkpoint creation failed: {exc}", "status": 502}
+
+    fork_result: Mapping[str, Any] | None = None
+    child_thread = payload.get("child_thread")
+    if mode in ("fork_chat", "fork_and_rewind"):
+        if not (isinstance(child_thread, str) and child_thread.strip()):
+            child_thread = f"thread_{uuid.uuid4().hex[:8]}"
         else:
-            ckpt = str(payload.get("checkpoint_ref") or f"ckpt:{thread}:{at_seq}")
+            child_thread = child_thread.strip()
+        if fork_dispatcher is None or not callable(fork_dispatcher):
+            return {"ok": False, "error": "provider fork dispatcher is not configured", "status": 503}
+        fork_payload = dict(payload)
+        fork_payload["child_thread"] = child_thread
+        try:
+            dispatched = fork_dispatcher(fork_payload)
+        except Exception as exc:
+            return {"ok": False, "error": f"provider fork failed: {exc}", "status": 502}
+        if not isinstance(dispatched, Mapping) or not dispatched.get("ok"):
+            error = dispatched.get("error") if isinstance(dispatched, Mapping) else None
+            return {
+                "ok": False,
+                "error": str(error or "provider fork failed"),
+                "status": 502,
+                "fork": dict(dispatched) if isinstance(dispatched, Mapping) else None,
+            }
+        fork_result = dispatched
+        child_thread = str(dispatched.get("fork_id") or child_thread)
+
+    rewind_result: Any = None
+    if mode in ("rewind_code", "fork_and_rewind"):
+        if rewind_fn is None or not callable(rewind_fn):
+            return {"ok": False, "error": "code rewind dispatcher is not configured", "status": 503}
+        try:
+            rewind_result = rewind_fn(thread, at_seq)
+        except Exception as exc:
+            return {"ok": False, "error": f"code rewind failed: {exc}", "status": 502}
+        if rewind_result is False or (
+            isinstance(rewind_result, Mapping)
+            and (rewind_result.get("ok") is False or rewind_result.get("error"))
+        ):
+            error = rewind_result.get("error") if isinstance(rewind_result, Mapping) else None
+            return {"ok": False, "error": str(error or "code rewind failed"), "status": 502}
+        if isinstance(rewind_result, Mapping):
+            ckpt = str(
+                rewind_result.get("checkpoint_id")
+                or rewind_result.get("checkpoint")
+                or ckpt
+                or ""
+            ) or None
 
     if mode == "rewind_code":
         revert_block: dict[str, Any] = {
@@ -200,12 +255,6 @@ def action_fork(
         }
 
     # mode in ("fork_chat", "fork_and_rewind")
-    child_thread = payload.get("child_thread")
-    if not (isinstance(child_thread, str) and child_thread.strip()):
-        child_thread = f"thread_{uuid.uuid4().hex[:8]}"
-    else:
-        child_thread = child_thread.strip()
-
     parent_block: dict[str, Any] = {
         "type": "fork_to",
         "to_thread": child_thread,
@@ -264,6 +313,8 @@ def action_fork(
         "event": parent_ev.to_dict(),
         "child_event": child_ev.to_dict(),
         "checkpoint": ckpt,
+        "fork": dict(fork_result) if fork_result is not None else None,
+        "rewind": dict(rewind_result) if isinstance(rewind_result, Mapping) else rewind_result,
     }
 
 
@@ -312,8 +363,8 @@ def action_revert(
     if rewind_code and rewind_fn is not None and callable(rewind_fn):
         try:
             rewind_fn(thread, cut_seq, undo=undo)
-        except Exception:
-            pass
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     block: dict[str, Any] = {
         "type": "revert",
@@ -380,7 +431,7 @@ def action_swap(
             delivery = {"ok": False, "error": str(exc)}
     else:
         try:
-            from conversation_swap import swap as conversation_swap  # type: ignore
+            from chat.swap import swap as conversation_swap  # type: ignore
             delivery = conversation_swap(payload)
         except Exception as exc:
             delivery = {"ok": False, "error": str(exc)}
@@ -610,11 +661,33 @@ def action_mail(
         return {"ok": False, "error": "text must be a non-empty string", "status": 400}
 
     delivery: Any = None
+    dispatch_attempted = dispatcher is not None and callable(dispatcher)
     if dispatcher is not None and callable(dispatcher):
         try:
             delivery = dispatcher(payload)
         except Exception as exc:
             delivery = {"ok": False, "error": str(exc)}
+
+    if not dispatch_attempted:
+        delivery_state = "queued"
+        delivery_reason = "No dispatcher configured"
+    elif isinstance(delivery, Mapping) and (
+        delivery.get("ok") or delivery.get("delivered")
+    ):
+        delivery_state = "sent"
+        delivery_reason = ""
+    else:
+        delivery_state = "failed"
+        delivery_reason = (
+            str(
+                delivery.get("error")
+                or delivery.get("reason")
+                or delivery.get("detail")
+                or "Dispatcher did not confirm delivery"
+            )
+            if isinstance(delivery, Mapping)
+            else "Dispatcher did not confirm delivery"
+        )
 
     block: dict[str, Any] = {
         "type": "mail",
@@ -622,10 +695,12 @@ def action_mail(
         "direction": "outbound",
         "from_chat": payload.get("from_chat", thread),
         "to_chat": to_chat,
-        "state": "sent",
+        "state": delivery_state,
         "fast": bool(payload.get("fast", False)),
         "text": text,
     }
+    if delivery_reason:
+        block["reason"] = delivery_reason
 
     ev = ManifestEvent(
         id=generate_event_id("ev"),
@@ -689,7 +764,10 @@ def action_stack(
         "worker_id": worker_id,
         "mode": payload.get("mode", ""),
         "text": text,
-        "delivered": False,
+        "delivered": bool(
+            isinstance(delivery, Mapping)
+            and (delivery.get("delivered") or delivery.get("ok"))
+        ),
     }
 
     ev = ManifestEvent(

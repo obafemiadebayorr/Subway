@@ -84,7 +84,25 @@ const TOOL_ALIAS = {
   question: 'AskUserQuestion',
   exec: 'Bash',
   grep: 'Grep',
-  glob: 'Glob'
+  glob: 'Glob',
+  // Antigravity
+  write_file: 'Write',
+  update_focus: 'Status',
+  manage_task: 'Agent',
+  call_mcp_tool: 'McpCall',
+  // Claude
+  toolsearch: 'Grep',
+  monitor: 'Bash',
+  taskstop: 'Agent',
+  artifact: 'Write',
+  sendmessage: 'Agent',
+  croncreate: 'Write',
+  skill: 'Read',
+  subagenthandback: 'Agent',
+  // Cursor
+  get_mcp_tools: 'Grep',
+  getdynamictools: 'Grep',
+  task_v2: 'Agent'
 };
 function parseToolName(name, args) {
     // Transplanted sessions can carry "Bash:"-style names; the colon is not part of the tool.
@@ -181,6 +199,62 @@ function parseToolName(name, args) {
       if (newS) for (const t of newS.split("\n").slice(0, 40)) parts.push(line("is-add", "+", t));
     }
     return parts.join("");
+  }
+
+  /* An MCP tool name carries its server: mcp__<server>__<tool>. Antigravity can also wrap the
+     same call as call_mcp_tool {ServerName, ToolName, Arguments}. Both land on one clean card. */
+  const MCP_NAME = /^mcp__(.+)__(.+)$/i;
+  function mcpParts(name, args) {
+    const raw = String(name || "").trim();
+    const m = raw.match(MCP_NAME);
+    if (m) return { server: m[1], tool: m[2], args: _isObj(args) ? args : {} };
+    const looked = _isObj(args) ? args : {};
+    const srv = looked.ServerName ?? looked.server ?? looked.server_name;
+    const tool = looked.ToolName ?? looked.tool_name ?? looked.tool;
+    if (typeof srv === "string" && typeof tool === "string") {
+      return {
+        server: srv,
+        tool,
+        args: _isObj(looked.Arguments) ? looked.Arguments : _isObj(looked.arguments) ? looked.arguments : {},
+      };
+    }
+    return null;
+  }
+  // "paper", "subway-context", "chrome-devtools": the server pill stays lowercase and quiet.
+  function mcpServerLabel(server) {
+    return String(server || "mcp").trim().toLowerCase();
+  }
+  // "get_basic_info" -> "Get basic info"; "writeHtml" -> "Write html".
+  function humanizeToolName(name) {
+    const s = String(name || "")
+      .replace(/[_-]+/g, " ")
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!s) return "tool";
+    return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+  }
+  const MCP_KEY_ORDER = ["path", "file_path", "file", "filename", "name", "query", "url", "command",
+    "cmd", "pattern", "worker_id", "worker", "thread_id", "chat_id", "id", "title", "message", "channel"];
+  // The keys a reader scans for first, up to three, inline: "path: src/a.js · force: true".
+  function mcpArgSummary(args) {
+    if (args == null || args === "") return "";
+    if (typeof args === "string") return _clip(args.replace(/\s+/g, " ").trim(), 80);
+    if (!_isObj(args)) return "";
+    const keys = Object.keys(args).sort((a, b) => {
+      const ia = MCP_KEY_ORDER.indexOf(a), ib = MCP_KEY_ORDER.indexOf(b);
+      return (ia < 0 ? MCP_KEY_ORDER.length : ia) - (ib < 0 ? MCP_KEY_ORDER.length : ib);
+    });
+    const parts = [];
+    for (const k of keys) {
+      if (parts.length >= 3) break;
+      const v = args[k];
+      if (v == null || typeof v === "object") continue;
+      const t = String(v).replace(/\s+/g, " ").trim();
+      if (!t) continue;
+      parts.push(`${k}: ${_clip(t, 48)}`);
+    }
+    return parts.join(" · ");
   }
 
   const OUT_COLLAPSE_LINES = 6;
@@ -604,7 +678,7 @@ function parseToolName(name, args) {
       return lines.join("\n");
     };
 
-    const thread = String(ev?.thread || block.thread || data.thread || "");
+    const thread = String(ev?.thread || block.thread || data.thread || opts?.thread || opts?.chatId || "");
     const finish = (ok) => {
       send.disabled = ok;
       send.textContent = ok ? "Answers sent" : "Send failed — retry";
@@ -639,6 +713,111 @@ function parseToolName(name, args) {
     return el;
   }
 
+  /* A compact, generic MCP card: a quiet server pill, the humanized tool name, the key arguments
+     inline, and the full args/result in the card's collapsible body. Works for every mcp__* tool
+     and for call_mcp_tool / McpCall — no per-server or per-tool switches. */
+  function renderMcpToolCall(ev, opts, parsed) {
+    const block = ev?.block || {};
+    const hasResult = Boolean(opts?.result);
+    const callId = block.call_id ?? block.id ?? ev?.id ?? "";
+    const server = mcpServerLabel(parsed.server || parsed.label);
+    const toolName = String(parsed.tool || "");
+    const rawArgs = parsed.args;
+    const statusKey = hasResult
+      ? ((opts.result?.block || opts.result)?.ok === false || (opts.result?.block || opts.result)?.is_error === true ? "error" : "success")
+      : "running";
+
+    const el = document.createElement("details");
+    const isSubway = /^subway(-context)?$/i.test(server);
+    applyClasses(el, [
+      "blk-card", "blk-tool-call", "blk-mcp-call", "blk-mcp-card", "ai-tool-call", "rail-track",
+      hasResult ? "blk-settled" : "blk-live",
+      ...(isSubway ? ["blk-tool-subway"] : []),
+    ]);
+    if (typeof el.setAttribute === "function") el.setAttribute("aria-busy", hasResult ? "false" : "true");
+    if (ev?.id) el.dataset.eventId = String(ev.id);
+    el.dataset.blockType = "tool_call";
+    el.dataset.toolKind = "mcp";
+    if (callId) el.dataset.callId = String(callId);
+    if (ev?.seq != null) el.dataset.seq = String(ev.seq);
+    el.dataset.status = statusKey;
+    if (typeof el.setAttribute === "function") el.setAttribute("data-status", statusKey);
+
+    const summary = document.createElement("summary");
+    applyClasses(summary, ["blk-tool-summary"]);
+
+    const dot = document.createElement("span");
+    setToolStatusDot(dot, "running");
+    summary.appendChild(dot);
+
+    const statusLabel = document.createElement("span");
+    applyClasses(statusLabel, ["blk-status-label", "blk-sr"]);
+    statusLabel.textContent = STATUS_LABEL[statusKey] || STATUS_LABEL.running;
+    summary.appendChild(statusLabel);
+
+    const pill = document.createElement("span");
+    applyClasses(pill, ["blk-tool-badge", "blk-mcp-server", "blk-mcp-server-pill"]);
+    pill.textContent = isSubway ? "Subway" : server;
+    if (typeof pill.setAttribute === "function") pill.setAttribute("title", "MCP server: " + server);
+    summary.appendChild(pill);
+
+    const nameEl = document.createElement("span");
+    applyClasses(nameEl, ["blk-tool-name", "blk-mcp-tool", "blk-mcp-name"]);
+    nameEl.textContent = humanizeToolName(toolName);
+    if (typeof nameEl.setAttribute === "function") nameEl.setAttribute("title", toolName);
+    summary.appendChild(nameEl);
+
+    const argText = mcpArgSummary(rawArgs);
+    if (argText) {
+      const descEl = document.createElement("span");
+      applyClasses(descEl, ["blk-tool-desc", "blk-mcp-args"]);
+      descEl.textContent = argText;
+      summary.appendChild(descEl);
+    }
+    el.appendChild(summary);
+
+    const body = document.createElement("div");
+    applyClasses(body, ["blk-tool-body"]);
+
+    const inRow = document.createElement("div");
+    applyClasses(inRow, ["blk-tool-row", "blk-tool-in"]);
+    const inLbl = document.createElement("span");
+    applyClasses(inLbl, ["blk-tool-lbl"]);
+    inLbl.textContent = "IN";
+    inRow.appendChild(inLbl);
+    const argsEl = document.createElement("code");
+    applyClasses(argsEl, ["blk-tool-args"]);
+    const inText = formatToolIn(toolName, rawArgs);
+    argsEl.textContent = inText;
+    argsEl.innerHTML = escapeHtml(inText);
+    inRow.dataset.open = OPEN_ROWS.has(String(callId) + ":in") ? "true" : "false";
+    if (typeof argsEl.setAttribute === "function") {
+      argsEl.setAttribute("tabindex", "0");
+      argsEl.setAttribute("role", "button");
+      argsEl.setAttribute("aria-label", "Show or hide the full input");
+    }
+    inRow.appendChild(argsEl);
+    body.appendChild(inRow);
+
+    const outRow = document.createElement("div");
+    applyClasses(outRow, ["blk-tool-row", "blk-tool-out"]);
+    const outLbl = document.createElement("span");
+    applyClasses(outLbl, ["blk-tool-lbl"]);
+    outLbl.textContent = "OUT";
+    outRow.appendChild(outLbl);
+    const outEl = document.createElement("pre");
+    applyClasses(outEl, ["blk-tool-output"]);
+    outRow.appendChild(outEl);
+    outRow.hidden = true;
+    body.appendChild(outRow);
+    el.appendChild(body);
+    // Compact by default: the summary carries the call, the body opens for the full args/result.
+    el.open = false;
+
+    if (hasResult) pairToolResult(el, opts.result);
+    return el;
+  }
+
   function renderToolCallBlock(ev, opts) {
     const block = ev?.block || {};
     const callToolName = block.name || block.tool || "";
@@ -651,6 +830,15 @@ function parseToolName(name, args) {
     const toolName = block.name || block.tool || "tool";
     const origin = block.origin_tool ?? ev?.origin_tool ?? "";
     const argsPreview = formatToolArgs(block.args ?? block.input ?? block.arguments);
+    const rawArgs = block.args ?? block.input ?? block.arguments;
+    const parsed = parseToolName(toolName, rawArgs);
+    const canonicalName = parsed.canonical || (TOOL_ALIAS[String(toolName || "").toLowerCase()] || String(toolName || ""));
+    // MCP tools (mcp__server__tool) and Antigravity's call_mcp_tool/McpCall share one compact card.
+    if (parsed.kind === "mcp" || /^call_mcp_tool$/i.test(String(toolName).trim()) ||
+        (parsed.kind === "native" && /^mcpcall$/i.test(String(canonicalName)))) {
+      const mcp = parsed.kind === "mcp" ? parsed : (mcpParts(toolName, rawArgs) || { server: "mcp", tool: canonicalName, args: rawArgs });
+      return renderMcpToolCall(ev, opts, mcp);
+    }
 
     const el = document.createElement("details");
     const statusClass = hasResult ? "blk-settled" : "blk-live";
@@ -676,8 +864,6 @@ function parseToolName(name, args) {
     statusLabel.textContent = STATUS_LABEL[initialStatus] || STATUS_LABEL.running;
     summary.appendChild(statusLabel);
 
-    const rawArgs = block.args ?? block.input ?? block.arguments;
-    const parsed = parseToolName(toolName, rawArgs);
     el.dataset.toolKind = parsed.kind;
     if (parsed.kind === "subway") applyClasses(el, ["blk-card", "blk-tool-call", "ai-tool-call", "rail-track", statusClass, "blk-tool-subway"]);
 
@@ -695,7 +881,6 @@ function parseToolName(name, args) {
       summary.appendChild(badge);
     }
 
-    const canonicalName = parsed.canonical || (TOOL_ALIAS[String(toolName || "").toLowerCase()] || String(toolName || ""));
     const nameEl = document.createElement("span");
     applyClasses(nameEl, ["blk-tool-name"]);
     nameEl.textContent = parsed.kind === "native" ? String(canonicalName) : parsed.label;
@@ -986,6 +1171,21 @@ function parseToolName(name, args) {
     applyClasses(statusLabel, ["blk-status-label"]);
     statusLabel.textContent = STATUS_LABEL[statusKey];
     summary.appendChild(statusLabel);
+
+    const toolName = String(block.name || block.tool || "").trim();
+    if (toolName) {
+      const nameEl = document.createElement("span");
+      applyClasses(nameEl, ["blk-tool-name"]);
+      nameEl.textContent = humanizeToolName(toolName);
+      summary.appendChild(nameEl);
+    }
+    const rawPreview = String(block.output ?? block.text ?? block.content ?? block.error ?? "").replace(/\s+/g, " ").trim();
+    if (rawPreview) {
+      const descEl = document.createElement("span");
+      applyClasses(descEl, ["blk-tool-desc"]);
+      descEl.textContent = rawPreview.slice(0, 120);
+      summary.appendChild(descEl);
+    }
     el.appendChild(summary);
 
     const body = document.createElement("div");
@@ -1249,6 +1449,10 @@ function parseToolName(name, args) {
     STATUS_LABEL,
     formatToolArgs,
     parseToolName,
+    mcpParts,
+    mcpServerLabel,
+    humanizeToolName,
+    mcpArgSummary,
     shortToolDesc,
     formatToolIn,
     applyClasses,
@@ -1256,6 +1460,7 @@ function parseToolName(name, args) {
     extractBlobSha,
     pairToolResult,
     renderToolCallBlock,
+    renderMcpToolCall,
     renderToolResultBlock,
     renderQuestionBlock,
     questionBlockFrom,

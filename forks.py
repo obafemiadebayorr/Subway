@@ -19,7 +19,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 import server as _s
-import threadlog
+from threads import log as threadlog
 import threads
 
 # Provider resume capability table
@@ -172,7 +172,7 @@ def carry_over_parent_state(parent_id: str, new_session_id: str) -> Dict[str, An
     }
 
     # 1. Permission and terminal mode overrides (copied ONLY if parent has its own per-chat override)
-    import permissions
+    import security.permissions as permissions
     pid = str(parent_id or "").strip()
     if pid:
         override = _s._load_json("thread_settings.json").get(pid)
@@ -483,7 +483,7 @@ def fork_targets(ttl: float = 60.0) -> Dict[str, Dict[str, bool]]:
     now = _time.time()
     if _TARGETS_CACHE["data"] is not None and now - float(_TARGETS_CACHE["at"]) < ttl:
         return _TARGETS_CACHE["data"]
-    import provider_lines as fl
+    from providers import lines as fl
     import forks_store
     out: Dict[str, Dict[str, bool]] = {}
     for prov, entry in getattr(fl, "HEADLESS_CONTINUE", {}).items():

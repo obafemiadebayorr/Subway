@@ -296,7 +296,7 @@ def process(payload: Any, *, base_dir: str | None = None) -> int:
 FOLLOWUP_PROMPT_EVENTS = ("beforeSubmitPrompt", "userPromptSubmitted")
 
 # Session-id keys seen in prompt-submit hook payloads (hook vendors differ).
-_FOLLOWUP_ID_KEYS = ("session_id", "sessionID", "conversationId", "conversation_id", "thread_id", "chat_id")
+_FOLLOWUP_ID_KEYS = ("session_id", "sessionID", "sessionId", "conversationId", "conversation_id", "thread_id", "chat_id")
 
 
 def _followup_session(payload: Mapping[str, Any]) -> str:
@@ -320,7 +320,7 @@ def _deliver_followup(chat_id: str, notice: str, source: str = "", sender: Any =
     fn = sender
     if fn is None:
         try:
-            from provider_lines import send_to_chat as fn
+            from providers.lines import send_to_chat as fn
         except Exception:
             fn = None
     delivered = False
@@ -333,11 +333,59 @@ def _deliver_followup(chat_id: str, notice: str, source: str = "", sender: Any =
     if not delivered and source:
         # No live channel: leave it in the per-chat queue for the current turn to drain.
         try:
-            import chat_queue
+            from chat import queue as chat_queue
             chat_queue.put(source, chat_id, notice)
         except Exception:
             pass
     return delivered
+
+
+def _session_context(eng: Any, sid: str, payload: Mapping[str, Any]) -> str:
+    try:
+        from threads import primer  # revert notice first, then the thread primer
+        return primer.take_session_context(sid, _text(payload.get("provider")))
+    except Exception:
+        return eng.take_cut_notice(sid)
+
+
+def _fill(shape: Any, text: str) -> Any:
+    if isinstance(shape, str):
+        return shape.replace("{text}", text)
+    if isinstance(shape, list):
+        return [_fill(v, text) for v in shape]
+    return {k: _fill(v, text) for k, v in shape.items()} if isinstance(shape, Mapping) else shape
+
+
+def _hook_context_spec(provider: str, event: str) -> Mapping[str, Any]:
+    """Adapter data saying how this agent's hooks take injected context, for this event."""
+    from transplant import registry
+    specs = [(pid, (getattr(a, "data", None) or {}).get("hook_context") or {})
+             for pid, a in (registry.adapters() or {}).items()]
+    try:  # agents without a transplant adapter keep their reply shape here
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hook_context.json"), encoding="utf-8") as f:
+            specs += [(_text(s.get("provider")), s) for s in json.load(f) if isinstance(s, dict)]
+    except (OSError, ValueError):
+        pass
+    found = [spec for pid, spec in specs
+             if event in (spec.get("events") or []) and (not provider or pid == provider)]
+    return found[0] if len(found) == 1 else {}
+
+
+def adapter_context_reply(payload: Any) -> str:
+    """The JSON line to print for agents with an adapter-defined reply shape; "" otherwise."""
+    if not isinstance(payload, Mapping):
+        return ""
+    event = _text(payload.get("hook_event_name") or payload.get("hookEventName"))
+    sid = _followup_session(payload)
+    spec = _hook_context_spec(_text(payload.get("provider")).lower(), event) if event and sid else {}
+    if not spec or any(payload.get(k) != v for k, v in (spec.get("when") or {}).items()):
+        return ""
+    try:
+        from threads import primer
+        text = primer.take_session_context(sid, _text(payload.get("provider")))
+    except Exception:
+        text = ""
+    return json.dumps(_fill(spec.get("reply") or {}, text)) if text else ""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -375,11 +423,20 @@ def main(argv: list[str] | None = None) -> int:
                 payload = dict(payload)
                 payload["provider"] = args[i + 1].strip()
                 payload.pop("transcript_path", None)
-                payload.setdefault("session_id", payload.get("conversation_id") or payload.get("thread_id") or "")
+                payload.setdefault("session_id", payload.get("conversation_id") or payload.get("thread_id")
+                                   or payload.get("sessionId") or "")
+        # ``--event X``: for agents whose payload carries no event name.
+        if "--event" in args[:-1] and isinstance(payload, dict) and not (
+                payload.get("hook_event_name") or payload.get("hookEventName")):
+            payload = dict(payload)
+            payload["hook_event_name"] = args[args.index("--event") + 1].strip()
     except BaseException:
         pass
+    # Replies go out before the ingest: a long first ingest must not run the hook past its timeout.
     try:
-        process(payload)
+        line = adapter_context_reply(payload)
+        if line:
+            print(line, flush=True)
     except BaseException:
         pass
     try:
@@ -391,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception:
                     _eng = None
                 if _eng is not None:
-                    notice = _eng.take_cut_notice(sid)
+                    notice = _session_context(_eng, sid, payload)
                     if notice:
                         print(json.dumps({
                             "hookSpecificOutput": {
@@ -399,6 +456,10 @@ def main(argv: list[str] | None = None) -> int:
                                 "additionalContext": notice,
                             }
                         }), flush=True)
+    except BaseException:
+        pass
+    try:
+        process(payload)
     except BaseException:
         pass
     try:
@@ -413,7 +474,7 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception:
                     _eng = None
                 if _eng is not None:
-                    notice = _eng.take_cut_notice(sid)
+                    notice = _session_context(_eng, sid, payload)
                     if notice:
                         source = ""
                         if "--provider" in args:

@@ -10,6 +10,9 @@ The Subway editor extension brings the Subway HUD into VS Code, Cursor, Windsurf
 - **Browser fallback**: Open the HUD in your system/browser view when you want it outside the editor webview.
 - **Terminal sharing controls**: Share a terminal with Subway, stop sharing it, or allow HUD-driven commands in that terminal.
 - **Reload and wake commands**: Reload the HUD webview and deliver text to the Antigravity agent panel from the command palette.
+- **Wakes your editor's own agent**: When a worker finishes or a thread needs it, Subway can wake the agent panel in Antigravity, Devin and other Windsurf-family editors, and Cursor, starting or continuing the chat there.
+- **Composer that behaves like a native input**: Copy, cut, paste, undo/redo, arrow recall of sent messages and image paste all work inside the editor webview.
+- **Open from the status bar**: The Subway status bar item and the sidebar open the HUD in an editor tab.
 
 ## Commands
 

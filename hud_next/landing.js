@@ -1,5 +1,5 @@
 /* Landing page for hud_next (#landing): overlaps, landing queue, worker branches, and inline/side-by-side diff viewer. */
-import { api } from "/hud/lib.js";
+import { api } from "./lib.js";
 import { DIFF_CSS, renderDiffHtml } from "./diff.js";
 
 const ROUTE = "landing";
@@ -371,4 +371,7 @@ function mount() {
 }
 
 document.addEventListener("page:render", mount);
+// Ensure the secondary diff SSE stream is closed on navigation away and on unload.
+window.addEventListener("pagehide", closeDiffStream);
+window.addEventListener("beforeunload", closeDiffStream);
 mount();

@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
-import subway_home
+from core import subway_home
 
 DEFAULT_TTL_SECONDS = 60.0
 _LOCK = threading.Lock()

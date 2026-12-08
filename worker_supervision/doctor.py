@@ -9,6 +9,8 @@ in PENDING APPROVAL like any other worker, so the user still decides.
 from __future__ import annotations
 
 import contextlib
+import json
+import math
 import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -333,7 +335,7 @@ def pick_doctor_model(meta: Dict[str, Any]) -> Tuple[str, str]:
 def _digest_lines(limit: int = 8) -> List[str]:
     """The failure digest: repeated past failures and the advice attached to them."""
     try:
-        import worker_digest as _wd
+        import workers.digest as _wd
         items = _wd.digest()
     except Exception:
         return []
@@ -429,6 +431,108 @@ def _mark_doctor(meta: Dict[str, Any]) -> None:
         pass
 
 
+_DECISION_PERM_RANK: Dict[str, int] = {
+    "": 0,
+    "read_only": 0,
+    "ask": 1,
+    "plan": 1,
+    "auto_safe": 2,
+    "auto_approve": 3,
+    "bypass": 4,
+    "yolo": 4,
+    "full": 4,
+}
+_DEFAULT_DOCTOR_CAPS = frozenset({"files:read", "terminal:safe", "mcp", "subagents"})
+
+
+def _decision_min_confidence(cfg: Dict[str, Any]) -> float:
+    raw = cfg.get("decision_min_confidence", 0.7)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0.7
+    val = float(raw)
+    if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+        return 0.7
+    return val
+
+
+def _format_decision_line(decision: Optional[Dict[str, Any]]) -> str:
+    if not isinstance(decision, dict) or not decision.get("choice"):
+        return ""
+    choice = str(decision.get("choice"))
+    conf = decision.get("confidence", 0.0)
+    try:
+        conf_val = float(conf)
+        if not math.isfinite(conf_val):
+            conf_val = 0.0
+    except (TypeError, ValueError):
+        conf_val = 0.0
+    return f"decision: {choice} ({conf_val:.2f})"
+
+
+def _doctor_within_worker_permissions(
+    doctor_meta: Dict[str, Any],
+    failed_meta: Dict[str, Any],
+    spin_kwargs: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """True only if doctor's permission_mode and capabilities do not exceed the failed worker's."""
+    spin_kwargs = spin_kwargs or {}
+    raw_doc_perm = doctor_meta["permission_mode"] if "permission_mode" in doctor_meta else spin_kwargs.get("permission_mode", "")
+    doc_perm = str(raw_doc_perm or "").strip().lower()
+    fail_perm = str(failed_meta.get("permission_mode") or "").strip().lower()
+    if doc_perm != fail_perm:
+        if doc_perm not in _DECISION_PERM_RANK or fail_perm not in _DECISION_PERM_RANK:
+            return False
+        if _DECISION_PERM_RANK[doc_perm] > _DECISION_PERM_RANK[fail_perm]:
+            return False
+
+    raw_doc_caps = doctor_meta["capabilities"] if "capabilities" in doctor_meta else spin_kwargs.get("capabilities")
+    doc_caps = {
+        str(c).strip().lower()
+        for c in (raw_doc_caps if isinstance(raw_doc_caps, (list, tuple, set)) else [])
+        if str(c).strip()
+    }
+    if "capabilities" in failed_meta and failed_meta.get("capabilities") is not None:
+        raw_fail_caps = failed_meta.get("capabilities")
+        if not isinstance(raw_fail_caps, (list, tuple, set)):
+            return False
+        fail_caps = {str(c).strip().lower() for c in raw_fail_caps if str(c).strip()}
+        if "*" not in fail_caps and "all" not in fail_caps:
+            expanded = set(fail_caps)
+            if "files:write" in fail_caps or "files:edit" in fail_caps:
+                expanded.add("files:read")
+            if any(c in fail_caps for c in ("terminal:full", "terminal:all", "terminal:exec", "terminal:write", "terminal")):
+                expanded.add("terminal:safe")
+            if not doc_caps.issubset(expanded):
+                return False
+    else:
+        if not doc_caps.issubset(_DEFAULT_DOCTOR_CAPS):
+            return False
+    return True
+
+
+def _log_decision_action(worker_id: str, decision: Dict[str, Any], action_taken: str) -> None:
+    try:
+        from worker_supervision import decisions as _decisions
+        record = {
+            "worker_id": worker_id,
+            "choice": str(decision.get("choice") or ""),
+            "confidence": float(decision.get("confidence") or 0.0),
+            "source": str(decision.get("source") or "rules"),
+            "action_taken": str(action_taken or "none"),
+        }
+        line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        path = _decisions._subway_dir() / "decisions.jsonl"
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with _decisions._LOG_LOCK:
+            fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+    except Exception:
+        pass
+
+
 def _notify_post_mortem(worker_id: str, meta: Dict[str, Any], plan: Dict[str, Any]) -> None:
     """Best-effort notification for non-doctor self-heal actions."""
     try:
@@ -445,6 +549,9 @@ def _notify_post_mortem(worker_id: str, meta: Dict[str, Any], plan: Dict[str, An
             parts.append(f"Reason: {reason}")
         if suggestion:
             parts.append(f"Suggestion: {suggestion}")
+        dec_line = _format_decision_line(meta.get("decision"))
+        if dec_line:
+            parts.append(dec_line)
         text = "\n".join(parts)
         with contextlib.suppress(Exception):
             _s.t_send_note(to=chat_id, text=text)
@@ -452,10 +559,40 @@ def _notify_post_mortem(worker_id: str, meta: Dict[str, Any], plan: Dict[str, An
         return
 
 
+def _notify_doctor_decision(
+    worker_id: str,
+    meta: Dict[str, Any],
+    plan: Dict[str, Any],
+    action_taken: str,
+    doctor_id: str = "",
+) -> None:
+    """Best-effort note to the launching chat on the doctor/reroute path with the decision."""
+    try:
+        from worker_supervision import triggers as _triggers
+        chat_id = _triggers._originating_chat_for_worker(meta)
+        if not chat_id or chat_id == "hud":
+            return
+        cls = str(plan.get("class") or (meta.get("failure_class") or {}).get("failure_class") or "UNKNOWN_ERROR")
+        if doctor_id:
+            header = f"[SUBWAY DOCTOR] worker {worker_id} -> {doctor_id} ({cls})"
+        else:
+            header = f"[SUBWAY SELF-HEAL] worker {worker_id} {action_taken} ({cls})"
+        parts = [header]
+        if doctor_id and action_taken and action_taken != "none":
+            parts.append(f"Action: {action_taken}")
+        dec_line = _format_decision_line(meta.get("decision"))
+        if dec_line:
+            parts.append(dec_line)
+        with contextlib.suppress(Exception):
+            _s.t_send_note(to=chat_id, text="\n".join(parts))
+    except Exception:
+        return
+
+
 def queue_failure_doctor(worker_id: str, meta: Dict[str, Any],
                          result: Dict[str, Any],
                          cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Queue one doctor for a failed worker. Never auto-approved."""
+    """Queue one doctor for a failed worker. Auto-acts only when decision_auto_act is enabled."""
     meta = meta or {}
     result = result or {}
     cfg = cfg if cfg is not None else _config()
@@ -466,11 +603,28 @@ def queue_failure_doctor(worker_id: str, meta: Dict[str, Any],
         return {"queued": False, "reason": "no worker id"}
 
     heal_plan: Dict[str, Any] = {"action": "doctor"}
+    decision_raw: Dict[str, Any] = {"choice": "escalate", "confidence": 0.0, "source": "rules"}
     try:
         from worker_supervision import self_heal as _self_heal
         heal_plan = _self_heal.handle_worker_post_mortem(worker_id, meta, result, cfg) or {"action": "doctor"}
+        decision_raw = _self_heal.decide_failure(meta, heal_plan) or decision_raw
     except Exception:
-        heal_plan = {"action": "doctor"}
+        heal_plan = heal_plan or {"action": "doctor"}
+        decision_raw = {"choice": "escalate", "confidence": 0.0, "source": "rules"}
+
+    raw_conf = decision_raw.get("confidence", 0.0)
+    conf_val = (
+        float(raw_conf)
+        if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool) and math.isfinite(float(raw_conf))
+        else 0.0
+    )
+    decision_record: Dict[str, Any] = {
+        "choice": str(decision_raw.get("choice") or "escalate"),
+        "confidence": conf_val,
+        "source": str(decision_raw.get("source") or "rules"),
+    }
+    meta["decision"] = decision_record
+
     try:
         with _s._state_lock("workers"):
             cur = _s._load_worker(worker_id) or meta
@@ -479,13 +633,51 @@ def queue_failure_doctor(worker_id: str, meta: Dict[str, Any],
                 cur["failure_class"] = meta.get("failure_class")
             if meta.get("heal_suggestion"):
                 cur["heal_suggestion"] = meta.get("heal_suggestion")
+            cur["decision"] = decision_record
             _s._save_worker(cur)
             meta = cur
     except Exception:
         pass
+
+    auto_act = bool(cfg.get("decision_auto_act", False))
+    min_conf = _decision_min_confidence(cfg)
+    choice = decision_record["choice"]
+    confidence = decision_record["confidence"]
+    above_threshold = confidence >= min_conf
+
     if str(heal_plan.get("action") or "doctor") != "doctor":
+        _log_decision_action(worker_id, decision_record, "none")
         _notify_post_mortem(worker_id, meta, heal_plan)
-        return {"queued": False, "reason": str(heal_plan.get("action") or "record"), "worker_id": worker_id}
+        return {"queued": False, "reason": str(heal_plan.get("action") or "record"),
+                "worker_id": worker_id, "decision": decision_record}
+
+    if auto_act and choice == "reroute_model" and above_threshold:
+        reroute_reason = str(
+            heal_plan.get("reason")
+            or (meta.get("failure_class") or {}).get("reason")
+            or result.get("error")
+            or heal_plan.get("class")
+            or status
+            or "reroute_model"
+        )
+        try:
+            reroute_res = _s._handle_worker_exhaustion_or_stall(
+                worker_id, meta, reroute_reason, is_stall=False
+            )
+        except Exception as exc:
+            _log_decision_action(worker_id, decision_record, "reroute_failed")
+            _notify_doctor_decision(worker_id, meta, heal_plan, "reroute_failed")
+            return {"queued": False, "rerouted": False, "reason": f"reroute failed: {exc}",
+                    "worker_id": worker_id, "decision": decision_record}
+        _log_decision_action(worker_id, decision_record, "reroute_model")
+        _notify_doctor_decision(worker_id, meta, heal_plan, "reroute_model")
+        return {"queued": False, "rerouted": True, "reason": "reroute_model",
+                "worker_id": worker_id, "decision": decision_record, "reroute_result": reroute_res}
+
+    if auto_act and choice == "escalate" and above_threshold:
+        _log_decision_action(worker_id, decision_record, "none")
+        _notify_post_mortem(worker_id, meta, {**heal_plan, "action": "escalate"})
+        return {"queued": False, "reason": "escalate", "worker_id": worker_id, "decision": decision_record}
 
     budget = doctor_budget_for(meta, cfg)
     provider, model = pick_doctor_model(meta)
@@ -569,8 +761,30 @@ def queue_failure_doctor(worker_id: str, meta: Dict[str, Any],
             _s._save_worker(cur)
     except Exception:
         pass
+
+    action_taken = "none"
+    approved = False
+    if auto_act and choice == "retry_with_context" and above_threshold:
+        dm_check: Dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            dm_check = _s._load_worker(doctor_id) or doctor_meta or {}
+        if (
+            str(dm_check.get("status") or "").strip().lower() == "pending_approval"
+            and _doctor_within_worker_permissions(dm_check, meta, spin_kwargs)
+        ):
+            try:
+                _s.t_approve_worker(doctor_id)
+                approved = True
+                action_taken = "approve_doctor"
+            except Exception:
+                action_taken = "approve_failed"
+
+    _log_decision_action(worker_id, decision_record, action_taken)
+    _notify_doctor_decision(worker_id, meta, heal_plan, action_taken, doctor_id=doctor_id)
+
     return {"queued": True, "doctor_id": doctor_id, "worker_id": worker_id,
-            "budget": budget, "provider": provider, "model": model}
+            "budget": budget, "provider": provider, "model": model,
+            "decision": decision_record, "approved": approved}
 
 
 def _release_claim(worker_id: str) -> None:
@@ -595,7 +809,7 @@ def maybe_queue_failure_doctor(worker_id: str, result: Dict[str, Any]) -> Dict[s
         return {"queued": False, "reason": "no worker record", "worker_id": worker_id}
     _tid = str(meta.get("thread_id") or "")
     if _tid:
-        import spawn_thread
+        from threads import spawn as spawn_thread
         if spawn_thread.is_closed(_tid):
             return {"queued": False, "reason": "thread closed", "worker_id": worker_id}
     try:

@@ -56,7 +56,7 @@ def state_path() -> str:
         return os.path.abspath(os.path.expanduser(raw))
     legacy = os.path.abspath(os.path.expanduser(DEFAULT_FILE))
     try:
-        import subway_home  # type: ignore
+        from core import subway_home  # type: ignore
         station_dir = subway_home.subway_dir()
     except Exception:
         station_dir = ""
@@ -194,7 +194,7 @@ def _card_summary(card: Any) -> Dict[str, Any]:
 def _station_card() -> Dict[str, Any]:
     """Best-effort local station card (phase 1: /api/peer/station). Never raises."""
     try:
-        import station  # type: ignore
+        from core import station  # type: ignore
 
         card = station.get_station_card()
         return _card_summary(card)
@@ -438,7 +438,7 @@ def _wipe_master_and_local(session: Dict[str, Any], reason: str = "revoked") -> 
         member = _find_member(session, master_id)
         pid = str((member or {}).get("peer_id") or "")
         try:
-            import peers  # type: ignore
+            from network import peers as peers  # type: ignore
             if not pid:
                 p = peers.by_device(master_id)
                 pid = str((p or {}).get("peer_id") or "")
@@ -519,7 +519,7 @@ def _coach_links(session: Optional[Dict[str, Any]], via: str) -> List[str]:
     if not session or not via:
         return []
     try:
-        import peers  # type: ignore
+        from network import peers as peers  # type: ignore
     except Exception:
         return []
     out: List[str] = []
@@ -549,7 +549,7 @@ def _fanout(session: Dict[str, Any], removed_device_id: Optional[str] = None) ->
     from hud_server import outbound_guard
     outbound_guard.check_outbound(session, {"session": session, "removed_device_id": removed_device_id}, channel="fanout")
     try:
-        import peers  # type: ignore
+        from network import peers as peers  # type: ignore
     except Exception:
         return
     import threading
@@ -573,7 +573,7 @@ def _fanout_end(session: Dict[str, Any]) -> None:
     from hud_server import outbound_guard
     outbound_guard.check_outbound(session, {"session": None, "ended": True, "session_id": session.get("id")}, channel="fanout_end", on_match_end=False)
     try:
-        import peers  # type: ignore
+        from network import peers as peers  # type: ignore
     except Exception:
         return
     import threading
@@ -612,7 +612,7 @@ def _relay(session: Optional[Dict[str, Any]], via: str, ended_id: Optional[str] 
     if not links:
         return
     try:
-        import peers  # type: ignore
+        from network import peers as peers  # type: ignore
     except Exception:
         return
     import threading
@@ -654,7 +654,7 @@ def handle_get(path: str) -> Optional[Result]:
         members: List[Dict[str, Any]] = []
         total = 0
         try:
-            import peers as _peers
+            from network import peers as _peers
         except Exception:
             _peers = None
         for m in session.get("members", []):
@@ -936,7 +936,7 @@ def handle_post(path: str, body: Optional[Dict[str, Any]] = None) -> Optional[Re
             if not text:
                 return _err(400, "A brief text is required")
             try:
-                import peers as _peers  # type: ignore
+                from network import peers as _peers  # type: ignore
             except Exception:
                 return _err(503, "Station links are unavailable")
             tag = "[COLLAB BRIEF " + str(session.get("id") or "") + "]"
@@ -1198,7 +1198,7 @@ def apply_peer_sync(body: Optional[Dict[str, Any]] = None, from_peer: str = "") 
             sender_dev = ""
             if host:
                 try:
-                    import peers  # type: ignore
+                    from network import peers as peers  # type: ignore
                     sender_dev = str((peers.get(from_peer) or {}).get("device_id") or "")
                 except Exception:
                     sender_dev = ""
@@ -1275,7 +1275,7 @@ def couple_from_peer(peer_id: str, body: Optional[Dict[str, Any]] = None) -> Res
 def couple_remote(station: str, code: str) -> Result:
     """Couple this station into a session hosted on a linked station (by slug or peer_id)."""
     try:
-        import peers  # type: ignore
+        from network import peers as peers  # type: ignore
     except Exception:
         return _err(503, "Station links are unavailable")
     station = str(station or "").lstrip("@").strip()
@@ -1289,7 +1289,7 @@ def couple_remote(station: str, code: str) -> Result:
     body["code"] = code
     # Train (item 38): this engine hands the host the coaches its owner chose to share.
     try:
-        import peers as _peers  # type: ignore
+        from network import peers as _peers  # type: ignore
         if _peers.train_role() == "engine":
             body["coaches"] = _peers.shared_coach_members()
     except Exception:
@@ -1354,7 +1354,7 @@ def handover(to_device_id: str, from_peer: str = "", session: Optional[Dict[str,
                 return _err(403, "Only the host can hand over this session")
             if from_peer:
                 try:
-                    import peers  # type: ignore
+                    from network import peers as peers  # type: ignore
                     caller = peers.get(from_peer) or {}
                 except Exception:
                     caller = {}
@@ -1370,7 +1370,7 @@ def handover(to_device_id: str, from_peer: str = "", session: Optional[Dict[str,
         return _err(403, "Only the host can hand over this session")
     if from_peer:
         try:
-            import peers  # type: ignore
+            from network import peers as peers  # type: ignore
             caller = peers.get(from_peer) or {}
         except Exception:
             caller = {}
@@ -1411,7 +1411,7 @@ def maybe_handover() -> str:
     if mine is None or mine.get("via"):
         return ""  # only engines in the session may take the hub
     try:
-        import peers  # type: ignore
+        from network import peers as peers  # type: ignore
     except Exception:
         return ""
     link = peers.by_device(host)

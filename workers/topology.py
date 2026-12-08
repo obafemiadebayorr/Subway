@@ -32,7 +32,7 @@ def parse_verdict(text: str) -> str:
 
 def ring_gate(verify_rc: int | None, patch: str, verdict: str) -> tuple[bool, list[str]]:
     """Check verify result, test_guard weakening, and critic verdict."""
-    import test_guard
+    import security.test_guard as test_guard
 
     reasons: list[str] = []
     if verify_rc not in (0, None):
@@ -85,7 +85,7 @@ def run_ring(
                 verify_rc = verify(patch)
 
             # Track green patch (passed verify + test_guard, independent of critic)
-            import test_guard
+            import security.test_guard as test_guard
 
             verify_ok = verify_rc in (0, None)
             weakened = test_guard.weakened(patch)
@@ -444,7 +444,7 @@ def _live_ring(nodes, verify, budget, kw):
     if len(nodes) < 2 or not task:
         return "Error: ring needs nodes=[producer, critic, ...] (2-4) with the task as the first node's prompt."
     parts = [{k: n[k] for k in ("provider", "model", "effort", "role") if n.get(k)} for n in nodes[:4]]
-    import iteration
+    import workers.iteration as iteration
     return iteration.t_spin_iteration(task=task, participants=parts, max_rounds=(budget or {}).get("max_rounds"),
                                       rubric=f"Pass only when this check passes: {verify}" if verify else "",
                                       track=str(kw.get("track") or "main"),

@@ -12,8 +12,6 @@ import sqlite3
 import string
 import time
 
-from transplant import writer
-
 _B62 = string.digits + string.ascii_uppercase + string.ascii_lowercase
 _MASK48 = 0xFFFFFFFFFFFF
 _WORDS = (
@@ -75,6 +73,54 @@ def _ms(ts):
     return int(ts * 1000) if ts > 0 else 0
 
 
+def _assistant_content(turn, created=0):
+    """Parts in OpenCode's own stored shape (session_message.data.content).
+
+    OpenCode refuses to decode a message whose parts differ from this shape
+    ("Failed to decode message"), so mirror what it writes itself: tool parts carry
+    id/name/executed/state/time, the result lives in state.content, failures in
+    state.error {type, message}, and reasoning parts carry time."""
+    content = []
+    t = {"created": created, "completed": created}
+    thought = turn.get("thought") or turn.get("thinking")
+    if thought:
+        content.append({"type": "reasoning", "text": str(thought), "time": dict(t)})
+    text = turn.get("text", "")
+    if text:
+        content.append({"type": "text", "text": str(text)})
+    for index, action in enumerate(turn.get("actions") or []):
+        if not isinstance(action, dict):
+            continue
+        args = action.get("args")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except (TypeError, ValueError):
+                args = {"input": args}
+        if not isinstance(args, dict):
+            args = {} if args is None else {"input": args}
+        result = action.get("result")
+        result = "" if result is None else (result if isinstance(result, str) else json.dumps(result))
+        if action.get("ok", True) is False:
+            state = {"status": "error", "input": args,
+                     "error": {"type": "tool.execution", "message": result or "tool failed"}}
+        else:
+            state = {"status": "completed", "input": args,
+                     "content": [{"type": "text", "text": result}],
+                     "metadata": {"status": "completed", "truncated": False}}
+        content.append({
+            "type": "tool",
+            "id": str(action.get("call_id") or "call_%d_%s" % (created, index)),
+            "name": str(action.get("tool") or "tool"),
+            "executed": False,
+            "state": state,
+            "time": {"created": created, "ran": created, "completed": created},
+        })
+    if not content:
+        content.append({"type": "text", "text": str(text)})
+    return content
+
+
 def write_session(adapter, conv, *, cwd, model="", extra=None):
     extra = dict(extra or {})
     db = extra.get("db_path") or adapter.store_paths()[0]
@@ -96,22 +142,28 @@ def write_session(adapter, conv, *, cwd, model="", extra=None):
             model_json = (
                 json.dumps({"id": model, "providerID": provider_id}) if model else None
             )
+            permission_mode = extra.get("permission_mode") or conv.get("permission_mode") or ""
+            cols = ["id", "project_id", "slug", "directory", "path", "title", "version", "model"]
+            vals = [
+                session_id,
+                project_id,
+                "%s-%s" % (random.choice(_WORDS), random.choice(_NOUNS)),
+                cwd,
+                "",
+                conv.get("title") or "Transplanted conversation",
+                extra.get("version") or "2.3.0",
+                model_json,
+            ]
+            # Older OpenCode stores have no metadata column: write the mode only where it fits.
+            have = {r[1] for r in con.execute("PRAGMA table_info(session_v2)")}
+            if permission_mode and "metadata" in have:
+                cols.append("metadata")
+                vals.append(json.dumps({"permission_mode": permission_mode}))
+            cols += ["time_created", "time_updated"]
+            vals += [now, now]
             con.execute(
-                "INSERT INTO session_v2 (id, project_id, slug, directory, path, title, "
-                "version, model, time_created, time_updated) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    session_id,
-                    project_id,
-                    "%s-%s" % (random.choice(_WORDS), random.choice(_NOUNS)),
-                    cwd,
-                    "",
-                    conv.get("title") or "Transplanted conversation",
-                    extra.get("version") or "2.3.0",
-                    model_json,
-                    now,
-                    now,
-                ),
+                "INSERT INTO session_v2 (%s) VALUES (%s)" % (", ".join(cols), ", ".join("?" * len(cols))),
+                vals,
             )
             prev = 0
             seq = 0
@@ -126,7 +178,7 @@ def write_session(adapter, conv, *, cwd, model="", extra=None):
                         "time": {"created": created, "completed": created},
                         "agent": "build",
                         "model": {"id": model or turn.get("model", ""), "providerID": provider_id},
-                        "content": [{"type": "text", "text": writer.render_assistant_text(turn)}],
+                        "content": _assistant_content(turn, created),
                         "finish": "stop",
                         "rawFinish": "stop",
                         "cost": 0,

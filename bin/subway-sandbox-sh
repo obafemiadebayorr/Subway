@@ -3,7 +3,23 @@ if [ -n "$SUBWAY_SANDBOX_HTTP_PROXY" ]; then
     export HTTP_PROXY="$SUBWAY_SANDBOX_HTTP_PROXY"
     export HTTPS_PROXY="$SUBWAY_SANDBOX_HTTP_PROXY"
 fi
+# The user's usual shell where it exists; Linux machines often have no zsh.
+SUBWAY_REAL_SH=/bin/sh
+for _sh in /bin/zsh /usr/bin/zsh /bin/bash /usr/bin/bash; do
+    if [ -x "$_sh" ]; then SUBWAY_REAL_SH="$_sh"; break; fi
+done
 if [ -n "$SUBWAY_SANDBOX_PROFILE" ] && [ -f "$SUBWAY_SANDBOX_PROFILE" ] && command -v sandbox-exec >/dev/null 2>&1; then
-    exec sandbox-exec -f "$SUBWAY_SANDBOX_PROFILE" /bin/zsh "$@"
+    exec sandbox-exec -f "$SUBWAY_SANDBOX_PROFILE" "$SUBWAY_REAL_SH" "$@"
 fi
-exec /bin/zsh "$@"
+# Linux: run the command under the worker's bubblewrap argv (a JSON list ending in "--").
+# Inside the sandbox /tmp is replaced, so the file is gone and nested shells run plain.
+if [ -n "$SUBWAY_SANDBOX_BWRAP" ] && [ -f "$SUBWAY_SANDBOX_BWRAP" ]; then
+    if ! command -v bwrap >/dev/null 2>&1; then
+        echo "subway: the OS sandbox (bwrap) is no longer available; command refused" >&2
+        exit 126
+    fi
+    exec "${SUBWAY_PYTHON:-python3}" -c 'import json, os, sys
+a = json.load(open(os.environ["SUBWAY_SANDBOX_BWRAP"]))
+os.execvp(a[0], a + sys.argv[1:])' "$SUBWAY_REAL_SH" "$@"
+fi
+exec "$SUBWAY_REAL_SH" "$@"

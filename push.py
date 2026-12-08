@@ -11,7 +11,7 @@ import time
 import urllib.request
 from typing import Any, Dict, List
 
-import subway_home
+from core import subway_home
 
 EXPO_URL = "https://exp.host/--/api/v2/push/send"
 FINAL = {"completed", "failed", "stopped", "budget_stopped"}
@@ -97,7 +97,7 @@ def message_for(event_type: str, data: Dict[str, Any]):
 def _live_tokens() -> List[str]:
     """Tokens of devices that are still paired; revoked devices are dropped here."""
     try:
-        import pairing
+        from network import pairing as pairing
         paired = {d.get("device_id") for d in pairing.list_devices()}
     except Exception:
         paired = None

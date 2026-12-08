@@ -113,7 +113,7 @@ def main() -> None:
         cmd = [
             "node",
             cli_path,
-            "governor",
+            "models.governor",
             "check",
             "--provider",
             "antigravity",

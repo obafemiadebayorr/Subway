@@ -19,7 +19,7 @@ NEEDS_NUMBER = ("comment", "review")  # GitHub's MCP reads these per issue/PR
 
 
 def _call(tool: str, args: Dict[str, Any]) -> Any:
-    import mcp_hub
+    from mcp import hub as mcp_hub
     try:
         res = mcp_hub.hub_call("github", tool, args, timeout=30)
     except Exception as e:

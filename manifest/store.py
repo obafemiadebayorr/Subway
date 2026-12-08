@@ -6,7 +6,7 @@ import time
 from contextlib import contextmanager
 from typing import Any, Iterator, Mapping
 from manifest.envelope import ManifestEvent, from_dict, from_json, to_json, to_dict
-from heuristics import _SECRET_PATTERN
+from models.heuristics import _SECRET_PATTERN
 
 try:
     import fcntl
@@ -32,6 +32,12 @@ _FSYNC_STATE: dict[str, dict[str, Any]] = {}
 
 STATE_FLUSH_MAX_EVENTS = 64
 STATE_FLUSH_MAX_INTERVAL_S = 0.5
+
+# Bumped +1: threads ingested before 6ef6544c (bulletless attachment lines in
+# `=== ATTACHMENTS ===` sections) re-ingest once so raw paths re-render as real
+# attachments/image thumbnails. Readers add their own per-reader version on top
+# (see manifest.ingest rv handling).
+READER_VERSION = 1
 _HEAD_STATE: dict[str, dict[str, Any]] = {}  # abs manifest path -> {head, flushed, last}
 _HEAD_STATE_LOCK = threading.Lock()  # used by the flush path; the merged branch referenced it undefined
 _HEAD_LOCK = threading.Lock()
@@ -582,6 +588,24 @@ def _user_text_value(event: ManifestEvent | Mapping[str, Any]) -> str | None:
     return " ".join(text.split())
 
 
+def _user_pair_key(event: ManifestEvent | Mapping[str, Any]) -> tuple[str, str] | None:
+    """Return a pairing key for a user text or user attachment event, or None."""
+    text = _user_text_value(event)
+    if text is not None:
+        return ("text", text)
+    if isinstance(event, Mapping):
+        role = event.get("role")
+        block = event.get("block")
+    else:
+        role = getattr(event, "role", None)
+        block = getattr(event, "block", None)
+    if role == "user" and isinstance(block, Mapping) and block.get("type") == "attachment":
+        blob = str(block.get("blob") or "").strip()
+        if blob:
+            return ("att", blob)
+    return None
+
+
 def _event_ts(event: ManifestEvent) -> float | None:
     """A usable positive timestamp, or None."""
     value = getattr(event, "ts", None)
@@ -614,6 +638,23 @@ def _recent_events(manifest_path: str, limit: int = _PAIR_SCAN_LIMIT) -> list[Ma
         except Exception:
             continue
     return out[-limit:]
+
+
+def last_model(thread: str, base_dir: str | None = None) -> str:
+    """The most recent non-empty model recorded for a thread, or ""."""
+    try:
+        root = base_dir if base_dir is not None else os.environ.get("SUBWAY_DIR", os.path.expanduser("~/.subway"))
+        tdir = os.path.join(root, "threads", str(thread))
+        if not os.path.isdir(tdir):
+            return ""
+        path = os.path.join(tdir, "manifest.jsonl")
+        for ev in reversed(_recent_events(path)):
+            model = str(getattr(ev, "model", "") or "").strip()
+            if model:
+                return model
+    except Exception:
+        pass
+    return ""
 
 
 def append_event(
@@ -671,8 +712,8 @@ def append_event(
         # copy of the *same send* pair up: the later one is marked hidden so the
         # renderer shows one bubble.  Nothing is dropped here - two distinct
         # sends of identical text must produce two visible turns.
-        user_text = _user_text_value(ev)
-        if user_text is not None:
+        pair_key = _user_pair_key(ev)
+        if pair_key is not None:
             if _event_ts(ev) is None:
                 ev.ts = time.time()
             anchor_ts = _event_ts(ev)
@@ -682,15 +723,23 @@ def append_event(
             # later event points at its id with ``pairs``.
             paired_ids: set[str] = set()
             for prior in recent:
-                prior_pairs = getattr(prior, "pairs", None)
+                prior_meta = getattr(prior, "meta", None)
+                prior_meta = prior_meta if isinstance(prior_meta, Mapping) else {}
+                prior_pairs = getattr(prior, "pairs", None) or prior_meta.get("pairs")
                 if prior_pairs:
                     paired_ids.add(str(prior_pairs))
                     paired_ids.add(prior.id)
-                if getattr(prior, "hidden", False):
+                if getattr(prior, "hidden", False) or prior_meta.get("hidden"):
                     paired_ids.add(prior.id)
 
             origin = str(getattr(ev, "origin", "") or "")
             window = _HUD_PAIR_WINDOW_S if origin == "hud" else _PAIR_WINDOW_S
+            # Nearest copy within the window, never simply the first: a failed send
+            # retried with the same text leaves two HUD copies, and the transcript
+            # copy belongs to the one it actually followed. Taking the oldest match
+            # credited the reply to the dead bubble and left the answered one pending.
+            best = None
+            best_ts = None
             for prior in recent:
                 if prior.id in paired_ids:
                     continue
@@ -702,16 +751,26 @@ def append_event(
                 elif prior_origin != "hud":
                     # Transcript copies never fold into other transcript copies.
                     continue
-                if _user_text_value(prior) != user_text:
+                if _user_pair_key(prior) != pair_key:
                     continue
                 prior_ts = _event_ts(prior)
                 if prior_ts is None or anchor_ts is None:
                     continue
-                if abs(anchor_ts - prior_ts) > window:
+                delta = abs(anchor_ts - prior_ts)
+                if delta > window:
                     continue
-                ev.pairs = prior.id
+                if best is None or delta < abs(anchor_ts - best_ts) or (delta == abs(anchor_ts - best_ts) and prior_ts > best_ts):
+                    best, best_ts = prior, prior_ts
+            if best is not None:
+                ev.pairs = best.id
                 ev.hidden = True
-                break
+                # Mirror onto meta as well: the transcript reader's envelopes
+                # carry their pairing bookkeeping there, and the frontends read
+                # both shapes.
+                if not isinstance(ev.meta, dict):
+                    ev.meta = {}
+                ev.meta["pairs"] = best.id
+                ev.meta["hidden"] = True
 
         scrub_envelope(ev)
 
@@ -736,17 +795,16 @@ def append_event(
                 _FSYNC_STATE[key] = {"pending": 0, "last_fsync": now}
             state = _FSYNC_STATE[key]
             state["pending"] += 1
+            should_fsync = is_terminal_event(ev) or fsync is True
             if fsync is not False:
-                should_fsync = (
-                    (fsync is True)
-                    or is_terminal_event(ev)
-                    or (state["pending"] >= FSYNC_MAX_EVENTS)
+                should_fsync = should_fsync or (
+                    (state["pending"] >= FSYNC_MAX_EVENTS)
                     or ((now - state["last_fsync"]) >= FSYNC_MAX_INTERVAL_S)
                 )
-                if should_fsync:
-                    os.fsync(f.fileno())
-                    state["pending"] = 0
-                    state["last_fsync"] = now
+            if should_fsync:
+                os.fsync(f.fileno())
+                state["pending"] = 0
+                state["last_fsync"] = now
 
         # Update in-memory cache
         with _LOG_CACHE_LOCK:
@@ -840,8 +898,15 @@ def read_events(thread: str, base_dir: str | None = None) -> list[ManifestEvent]
     with open(manifest_path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
-            if line:
+            if not line:
+                continue
+            try:
+                # A single junk line (a literal `null`, a half-written event) must
+                # not take the whole thread down: the rest of the log is still
+                # readable, and one bad line is exactly what a crash mid-write leaves.
                 events.append(from_json(line, validate=False))
+            except Exception:
+                continue
     return events
 
 

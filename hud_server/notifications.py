@@ -71,7 +71,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import terminals
 
-import native_terminals
+from terminals import native as native_terminals
 
 import sse_stream
 
@@ -117,6 +117,13 @@ def _run_notification_command(mechanism: str, command: List[str], timeout: Optio
         return error
     return None
 
+def _tn_escape(value: str) -> str:
+    """terminal-notifier refuses a value that starts with [ ( { or a quote ("Could not read the
+    -message value") unless it is backslash-escaped; Subway event text starts with "[WORKER]"."""
+    value = str(value or "")
+    return "\\" + value if value[:1] in "[({\"'" and value else value
+
+
 def _send_desktop_notification(title: str, message: str, route: str = "workers") -> Tuple[str, Optional[str]]:
     """Send a desktop notification and report the mechanism and any non-fatal error."""
     if os.environ.get("SUBWAY_NO_NOTIFY"):  # Tests and sandboxes must never reach the real desktop.
@@ -131,7 +138,7 @@ def _send_desktop_notification(title: str, message: str, route: str = "workers")
         if notifier:
             error = _s._run_notification_command(
                 "terminal-notifier",
-                [notifier, "-title", title, "-message", message, "-sound", "default", "-group", "subway", "-open", url],
+                [notifier, "-title", _tn_escape(title), "-message", _tn_escape(message), "-sound", "default", "-group", "subway", "-open", url],
                 timeout=3,
             )
             return "terminal-notifier", error

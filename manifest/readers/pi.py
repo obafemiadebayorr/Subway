@@ -11,6 +11,7 @@ from manifest.blobs import put_blob
 from manifest.envelope import ManifestEvent, make_envelope
 
 PROVIDER_ID = Path(__file__).stem
+READER_VERSION = 2
 
 
 def _content_text(content: Any) -> str:
@@ -90,6 +91,25 @@ def record_to_events(
         if msg_role == "user":
             content = msg.get("content")
             blocks = content if isinstance(content, list) else ([{"type": "text", "text": content}] if isinstance(content, str) else [])
+            # The HUD appends the files it attached to the prompt text; emit them as
+            # attachments, or a pasted screenshot arrives as a wall of paths and no image.
+            from manifest import attach_section
+            def _emit_user_text(text: str) -> None:
+                nonlocal part
+                body, atts = attach_section.split(text)
+                if not atts:
+                    _emit(events, base=base, part=part, thread=thread, provider=provider, era=era,
+                          role="user", block={"type": "text", "text": text}, model=current_model)
+                    part += 1
+                    return
+                if body.strip():
+                    _emit(events, base=base, part=part, thread=thread, provider=provider, era=era,
+                          role="user", block={"type": "text", "text": body}, model=current_model)
+                    part += 1
+                for _path, _name in atts:
+                    _emit(events, base=base, part=part, thread=thread, provider=provider, era=era,
+                          role="user", block=attach_section.block(_path, thread), model=current_model)
+                    part += 1
             emitted = False
             for b in blocks:
                 if isinstance(b, dict):
@@ -97,9 +117,7 @@ def record_to_events(
                     if btype in (None, "text"):
                         text = b.get("text")
                         if isinstance(text, str) and text != "":
-                            _emit(events, base=base, part=part, thread=thread, provider=provider, era=era,
-                                  role="user", block={"type": "text", "text": text}, model=current_model)
-                            part += 1
+                            _emit_user_text(text)
                             emitted = True
                     elif btype == "image":
                         # move image bytes to blob store
@@ -130,15 +148,12 @@ def record_to_events(
                         part += 1
                         emitted = True
                 elif isinstance(b, str) and b != "":
-                    _emit(events, base=base, part=part, thread=thread, provider=provider, era=era,
-                          role="user", block={"type": "text", "text": b}, model=current_model)
-                    part += 1
+                    _emit_user_text(b)
                     emitted = True
             if not emitted:
                 text = _content_text(content)
                 if text:
-                    _emit(events, base=base, part=part, thread=thread, provider=provider, era=era,
-                          role="user", block={"type": "text", "text": text}, model=current_model)
+                    _emit_user_text(text)
             return events
 
         if msg_role == "assistant":
@@ -390,6 +405,38 @@ def read_new_bytes(
 
     complete = chunk[: last_nl + 1]
     new_offset = offset + len(complete)
+    active_ids: set[str] | None = None
+    all_complete = p.read_bytes().splitlines()
+    all_records: list[dict[str, Any]] = []
+    for raw in all_complete:
+        try:
+            record = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(record, dict):
+            all_records.append(record)
+    identified = [
+        record for record in all_records
+        if record.get("id") is not None and "parentId" in record
+    ]
+    if identified:
+        by_id = {str(record["id"]): record for record in identified}
+        head: Mapping[str, Any] | None = None
+        for record in reversed(identified):
+            if str(record.get("type") or "") == "message":
+                head = record
+                break
+        if head is not None:
+            active_ids = set()
+            current: Mapping[str, Any] | None = head
+            while current is not None:
+                record_id = str(current.get("id"))
+                if record_id in active_ids:
+                    break
+                active_ids.add(record_id)
+                parent_id = current.get("parentId")
+                current = by_id.get(str(parent_id)) if parent_id is not None else None
+
     events: list[ManifestEvent] = []
     for raw_line in complete.splitlines():
         if not raw_line.strip():
@@ -401,6 +448,9 @@ def read_new_bytes(
             line_index += 1
             continue
         if not isinstance(record, dict):
+            line_index += 1
+            continue
+        if active_ids is not None and record.get("id") is not None and str(record["id"]) not in active_ids:
             line_index += 1
             continue
         rec_type = str(record.get("type") or "")

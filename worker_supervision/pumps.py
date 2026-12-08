@@ -36,7 +36,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 try:
     import fcntl
@@ -84,7 +84,7 @@ def _shell_write_counts_as_edit(tool_name: str, params: Any) -> bool:
     """A shell/terminal tool call whose command writes files counts as an edit for the progress guard."""
     if not _is_terminal_tool(tool_name):
         return False
-    from permissions import _command_writes, _terminal_command
+    from security.permissions import _command_writes, _terminal_command
     cmd = _terminal_command(params)
     return bool(cmd and _command_writes(cmd))
 
@@ -154,7 +154,7 @@ def _is_test_run_command(tool_name: str, params: Any, test_commands: List[str]) 
     """True if this terminal call is a test/typecheck run (pytest, node --check, npm test, ...)."""
     if not _is_terminal_tool(tool_name):
         return False
-    from permissions import _terminal_command
+    from security.permissions import _terminal_command
     cmd = str(_terminal_command(params) or "")
     return any(t in cmd for t in test_commands)
 
@@ -200,7 +200,7 @@ def _check_git_log_clamp(run: Dict[str, Any], write: Callable[[str], None], tool
         return
     cmd = ""
     try:
-        from permissions import _terminal_command
+        from security.permissions import _terminal_command
         cmd = str(_terminal_command(params) or "")
     except Exception:
         pass
@@ -336,6 +336,28 @@ def note_read_args(
         run["calls_since_edit"] = max(0, int(run.get("calls_since_edit", 0) or 0) - 1)
 
 
+def _digest_tap(worker_or_meta: Any, kind: str, payload: Dict[str, Any]) -> None:
+    """Best-effort: record a lifecycle event into the thread digest sidecar. Never raises."""
+    try:
+        from worker_supervision import thread_digest as _td
+        if not _td.is_enabled():
+            return
+        meta = worker_or_meta
+        if not isinstance(meta, dict):
+            meta = _s._load_worker(str(worker_or_meta or "")) or {}
+        entry = _td.entry_thread_id_from(meta)
+        if not entry:
+            entry = _s._thread_root(meta) if meta else ""
+        if not entry:
+            return
+        body = {"worker_id": meta.get("id") or payload.get("worker_id"), "role": meta.get("role")}
+        body.update(payload)
+        body = {k: v for k, v in body.items() if v is not None}
+        _td.get_sidecar().record_event(entry, kind, body)
+    except Exception:
+        pass
+
+
 def _progress_guard_note_tool(
     run: Dict[str, Any],
     write: Callable[[str], None],
@@ -395,7 +417,7 @@ def _progress_guard_note_tool(
     cmd = ""
     if is_term:
         try:
-            from permissions import _terminal_command, _command_writes
+            from security.permissions import _terminal_command, _command_writes
             cmd = _terminal_command(params)
             if not _sc and not counts_as_edit and cmd and _command_writes(cmd):
                 counts_as_edit = True
@@ -524,6 +546,7 @@ def _progress_guard_note_tool(
     stale = int(run.get("stale_edit_limit") or 0)
     if stale and run.get("edits") and run["calls_since_edit"] >= stale and not run.get("stale_edit_stopped"):
         run["stale_edit_stopped"] = True
+        _digest_tap(run.get("worker_id") or "", "stall", {"reason": f"{run['calls_since_edit']} tool calls since last edit", "status": "stalled"})
         write(f"[progress guard] {run['calls_since_edit']} tool calls since the last edit")
         if run.get("on_cap"):
             run["on_cap"](f"Stopped after {run['calls_since_edit']} tool calls since its last edit: it is re-reading instead of editing. Rebrief it with the remaining exact edits.")
@@ -533,6 +556,7 @@ def _progress_guard_note_tool(
     limit = int(run.get("no_edit_limit") or 0)
     if limit and not run.get("edits") and run["tool_calls"] >= limit and not run.get("no_edit_stopped"):
         run["no_edit_stopped"] = True
+        _digest_tap(run.get("worker_id") or "", "stall", {"reason": f"{run['tool_calls']} tool calls and no edits", "status": "stalled"})
         write(f"[progress guard] {run['tool_calls']} tool calls and no edits")
         if run.get("on_cap"):
             read_desc = _read_summary(run.get("files_read") or {})
@@ -561,6 +585,7 @@ def stream_activity(emit: Callable[[str], None] = print, once: bool = False) -> 
         for r in _s._pending_permissions():
             if r["id"] not in seen:
                 seen.add(r["id"])
+                _digest_tap(r.get("worker_id") or "", "permission_request", {"tool": r.get("tool"), "detail": _s.one_line(str(r.get("detail") or ""), 200), "request_id": r.get("id")})
                 emit(f"PERMISSION {r['id']} {r['worker_id']} ({r.get('role')}) {r['tool']}: {_s.one_line(str(r['detail']), 300)}")
         for w in _s._all_workers():
             if w["id"] not in ended and w.get("status") not in _s.ACTIVE_WORKER_STATES:
@@ -568,6 +593,7 @@ def stream_activity(emit: Callable[[str], None] = print, once: bool = False) -> 
                 if not w.get("iteration_id"):
                     emit(f"WORKER_ENDED {w['id']} {w.get('status')}")
                     if w.get("verdict") and w.get("verdict") != "none":
+                        _digest_tap(w, "review_ended", {"worker_id": w.get("triggered_by") or w["id"], "verdict": w.get("verdict"), "reason": _s.one_line(str(w.get("verdict_reason") or ""), 200)})
                         emit(f"REVIEW_ENDED {w.get('triggered_by') or w['id']} {w.get('verdict')} {w.get('verdict_reason', '')}")
         if os.path.isdir(iter_dir):
             for fp in glob.glob(os.path.join(iter_dir, "iter_*.json")):

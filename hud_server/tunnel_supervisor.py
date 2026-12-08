@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Callable, List, Optional
 
-import subway_home
+from core import subway_home
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(_REPO, "bin", "subway-tunnel.mjs")

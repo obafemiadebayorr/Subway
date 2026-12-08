@@ -39,7 +39,7 @@ import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 
 try:
@@ -62,7 +62,7 @@ def concurrency_nudge(prompt_text: str) -> str:
 def hook_prompt(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Claude Code UserPromptSubmit hook: warn or block when chat budget is reached or close, and report worker events."""
     try:
-        import governor
+        import models.governor as governor
         governor.turn("claude", event.get("session_id", ""))
     except Exception:
         pass

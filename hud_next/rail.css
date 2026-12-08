@@ -980,6 +980,23 @@ a.cv-cite-pill:hover, .cv-cite-pill:focus-visible { border-color: color-mix(in s
 .cv-user > .hp-msg { max-width: min(72%, 620px); margin: 0; padding: 10px 14px; border: 0; border-radius: 18px 18px 6px 18px; background: var(--rail-enamel); color: var(--rail-enamel-ink); }
 .cv-user > .hp-msg .blk-meta, .cv-user > .hp-msg .blk-ts, .cv-user > .hp-msg .hp-mmenu { color: inherit; opacity: 0.75; }
 .cv-turn { display: flex; flex-direction: column; gap: 10px; align-items: stretch; }
+/* Wave 1 off-screen turn virtualization: skip layout/paint for off-viewport turns/rows.
+   Live streaming nodes (`.cv-live`, `.blk-live`, `.cv-live-thought`, `.cv-live-tool`) are excluded
+   so their measurements stay exact. */
+/* The newest 8 rows always lay out for real, so pinning to the bottom lands in one frame
+   instead of chasing estimated 120px heights down the thread. */
+.cv-turn:not(.cv-live):not(.cv-live-thought):not(.cv-live-tool):not(.blk-live):not(:nth-last-child(-n+8)),
+.cv-row:not(.cv-live):not(.cv-live-thought):not(.cv-live-tool):not(.blk-live):not(:nth-last-child(-n+8)) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+/* Block-committed streaming markdown containers inside a live text node. */
+.cv-live-committed, .cv-live-tail { margin: 0; }
+.cv-live-committed:empty, .cv-live-tail:empty { display: none; }
+.cv-live-committed > :first-child, .cv-live-tail > :first-child { margin-top: 0; }
+.cv-live-committed > :last-child, .cv-live-tail > :last-child { margin-bottom: 0; }
+/* Subtle live elapsed-seconds counter for actively streaming thinking / tool_input partials. */
+.cv-live-elapsed { display: inline-block; margin-left: 8px; font-size: 11px; font-weight: 500; color: var(--muted); opacity: 0.7; font-variant-numeric: tabular-nums; }
 .cv-avatar { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 .cv-avatar-face { width: 24px; height: 24px; flex: none; display: grid; place-items: center; overflow: hidden; border-radius: 50%; border: 1px solid var(--hair); background: var(--ground); color: var(--ink); font-weight: 700; font-size: 11px; }
 .cv-avatar-face img { width: 16px; height: 16px; object-fit: contain; }
@@ -1517,7 +1534,9 @@ html.low-power .blk-toolcall-chevron { transition: none; }
 /* Chat view: attachment previews */
 .cv-attach { flex-wrap: wrap; gap: 6px; }
 .cv-thumb { display: block; overflow: hidden; border: 1px solid var(--hair); border-radius: 12px; background: var(--ground); line-height: 0; }
-.cv-thumb img { display: block; max-width: 220px; max-height: 160px; width: auto; height: auto; object-fit: cover; }
+.cv-thumb img { display: block; max-width: 220px; max-height: 160px; width: auto; height: auto; object-fit: contain; }
+.cv-date-sep { display: flex; align-items: center; gap: 10px; margin: 14px 0 8px; color: var(--muted); font-size: 11px; letter-spacing: .03em; user-select: none; }
+.cv-date-sep::before, .cv-date-sep::after { content: ""; flex: 1; height: 1px; background: var(--hair); }
 .cv-file { display: flex; width: 240px; max-width: 85%; align-items: center; gap: 10px; padding: 8px 12px 8px 8px; border-radius: 16px;
   background: var(--surface); color: var(--ink); text-decoration: none; box-shadow: 0 0 0 1px var(--hair); transition: background-color 150ms; }
 .cv-file:hover { background: var(--cloud); }
@@ -1800,3 +1819,29 @@ img[src$="icons/cursor_light.svg"] { transform: scale(.78); }
 .cv-artifact-full-view { flex: 1; min-height: 0; max-height: none; overflow: auto; cursor: auto; animation: none; }
 .cv-artifact-full-view iframe { height: 100%; min-height: 60vh; }
 .cv-artifact-full-view img { margin: 0 auto; }
+
+/* Unified summary & compaction-summary cards (matching .blk-frame / .blk-split design system) */
+.blk-summary-card { padding: 0; overflow: hidden; }
+.blk-summary-toggle { display: flex; align-items: center; gap: 8px; padding: 10px 14px; font-size: 13px; color: var(--ink); cursor: pointer; list-style: none; }
+.blk-summary-toggle::-webkit-details-marker { display: none; }
+.blk-summary-toggle::after { content: "▾"; margin-left: auto; color: var(--muted); font-size: 11px; transition: transform 160ms; }
+.blk-summary-card[open] > .blk-summary-toggle::after { transform: rotate(180deg); }
+.blk-summary-body { padding: 0 14px 12px; border-top: 1px solid var(--hair); padding-top: 10px; font-size: 13px; line-height: 1.55; color: var(--ink); }
+.blk-split-summary { margin-top: 6px; font-size: 12.5px; color: var(--muted); }
+.blk-split-summary-toggle { cursor: pointer; list-style: none; color: var(--muted); }
+.blk-split-summary-toggle::-webkit-details-marker { display: none; }
+.blk-split-summary-toggle:hover { color: var(--ink); }
+.blk-split-summary-body { margin-top: 8px; padding: 8px 10px; border-radius: 10px; background: var(--surface); border: 1px solid var(--hair); color: var(--ink); font-size: 12.5px; line-height: 1.5; }
+.blk-mcp-server-pill { text-transform: uppercase; letter-spacing: 0.03em; font-size: 10.5px; }
+
+/* ---- reusable proximity-sidebar rail (SubwayProxRail) ----
+   Reuses .prox / .prox-col / .prox-dash / .prox-bar; `.prox` base rules ship in
+   index.html. Optional className keeps `.prox-threads`/`.prox-chat` from colliding
+   with `.hp-rail` (left icon rail) or help.js's own `.prox`. */
+.prox.prox-threads, .prox.prox-chat { display: flex; pointer-events: none; }
+.prox.prox-threads { left: 10px; z-index: 19; }
+.prox.prox-chat { left: 64px; z-index: 48; }
+.prox.prox-threads .prox-col, .prox.prox-chat .prox-col { margin-left: 12px; margin-right: 12px; }
+@media (prefers-reduced-motion: reduce) {
+  .prox .prox-bar { transition: none; }
+}

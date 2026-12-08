@@ -90,7 +90,7 @@ class PooledSession:
         proc_env = os.environ.copy()
         if self.profile_id:
             try:
-                import provider_profiles as _pp
+                from providers import profiles as _pp
                 _bin, _penv = _pp.resolve_profile_env(self.profile_id)
                 if _penv:
                     proc_env.update(_penv)

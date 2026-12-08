@@ -35,19 +35,27 @@ function getLatestUserMessageId(sessionId) {
 }
 
 // The installed copy lives in ~/.config/opencode/plugin, away from the repo:
-// prefer SUBWAY_CLI, then the repo layout, then `subway` on PATH.
+// prefer SUBWAY_CLI, then the repo layout, then recorded server_py/python, then `subway` on PATH.
 function governorCommand() {
   if (process.env.SUBWAY_CLI) return ['node', [process.env.SUBWAY_CLI]];
   const here = path.dirname(fileURLToPath(import.meta.url));
   const repoCli = path.join(path.dirname(here), 'bin', 'subway.js');
   if (fs.existsSync(repoCli)) return ['node', [repoCli]];
+  try {
+    const sdir = process.env.SUBWAY_DIR || (fs.existsSync(path.join(os.homedir(), '.subway')) ? path.join(os.homedir(), '.subway') : path.join(os.homedir(), '.subway-context'));
+    const cfg = JSON.parse(fs.readFileSync(path.join(sdir, 'pi_budget_guard.json'), 'utf8'));
+    if (cfg && cfg.server_py && fs.existsSync(String(cfg.server_py))) {
+      const py = (cfg.python && fs.existsSync(String(cfg.python))) ? String(cfg.python) : 'python3';
+      return [py, [String(cfg.server_py)]];
+    }
+  } catch (_e) {}
   if (process.platform === 'win32') return [process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'subway']];
   return ['subway', []];
 }
 
 function hookGuard(sessionId, toolName, toolInput, cwd) {
   const [cmd, prefix] = governorCommand();
-  const ev = JSON.stringify({ tool_name: String(toolName||''), tool_input: toolInput||{}, session_id: String(sessionId||''), cwd: cwd || process.cwd() });
+  const ev = JSON.stringify({ provider: 'opencode', tool_name: String(toolName||''), tool_input: toolInput||{}, session_id: String(sessionId||''), cwd: cwd || process.cwd() });
   const r = spawnSync(cmd, [...prefix, 'hook-guard'], { input: ev, encoding: 'utf8', timeout: 5000, shell: false, windowsHide: true });
   try { const o = JSON.parse(String(r.stdout||'{}')); const h = o.hookSpecificOutput||{}; if (h.permissionDecision==='deny') return h.permissionDecisionReason||'Blocked by Subway guard'; if (o.decision==='deny'||o.decision==='block') return o.reason||'Blocked by Subway guard'; } catch (_e) {}
   return null;

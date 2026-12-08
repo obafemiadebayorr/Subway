@@ -181,7 +181,7 @@ def _t_read_track_impl(track: str = "main", limit: int = 15, since_timestamp: fl
             return f"No entries in track '{clean_track}' since timestamp {since_timestamp}."
         return f"Track '{clean_track}' is currently empty. Broadcast decisions with broadcast_track()."
 
-    from tables import table, truncate_text
+    from core.tables import table, truncate_text
     header = f"# Shared Context Track: '{clean_track}' ({len(recent)} recent dispatches)"
     cols = ["time", "station", "message", "files", "decisions"]
     rows = []

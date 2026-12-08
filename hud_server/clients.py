@@ -71,7 +71,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import terminals
 
-import native_terminals
+from terminals import native as native_terminals
 
 import sse_stream
 
@@ -232,7 +232,7 @@ def detect_clients() -> Dict[str, Dict[str, Any]]:
     cur_agent_fn = getattr(_s, "find_cursor_agent", None)
     if cur_agent_fn is None:
         try:
-            from binary_discovery import find_cursor_agent as cur_agent_fn
+            from system.binary_discovery import find_cursor_agent as cur_agent_fn
         except ImportError:
             cur_agent_fn = lambda: None
     cur_agent_b = cur_agent_fn()

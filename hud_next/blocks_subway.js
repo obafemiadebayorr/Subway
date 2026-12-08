@@ -1375,14 +1375,18 @@
     });
   }
 
-  function renderSplit(ev) {
+  function renderSplit(ev, opts) {
     const block = ev?.block || {};
     const rawType = block.type || "split";
-    const action = firstText(block.action);
+    const action = firstText(block.action, block.subtype, block.trigger, block.reason);
     const era = block.era_to != null ? text(block.era_to) : firstText(block.era);
     const title = firstText(
       block.title,
-      era ? `${action ? action.replace(/_/g, " ") : "Compacted"} · Era ${era}` : "Split",
+      era
+        ? `${action ? action.replace(/_/g, " ") : "Compacted"} · Era ${era}`
+        : rawType === "compact" || rawType === "compaction"
+          ? "Context compacted"
+          : "Split",
     );
     const node = railCard(rawType, { live: false, extra: ["blk-split"] });
     setStandardAttrs(node, ev, rawType, title);
@@ -1397,8 +1401,21 @@
     ]);
     node.appendChild(header);
 
-    const body = pillBody(firstText(block.summary, block.detail));
-    if (body) node.appendChild(body);
+    const summaryText = firstText(block.summary, block.detail, block.text);
+    if (summaryText) {
+      if (summaryText.length > 180) {
+        const det = el("details", ["blk-split-summary"]);
+        const sum = el("summary", ["blk-split-summary-toggle"], summaryText.replace(/\s+/g, " ").trim().slice(0, 110) + "…");
+        const body = el("div", ["blk-split-summary-body"]);
+        if (typeof opts?.renderMarkdown === "function") body.innerHTML = opts.renderMarkdown(summaryText);
+        else body.textContent = summaryText;
+        appendAll(det, [sum, body]);
+        node.appendChild(det);
+      } else {
+        const body = pillBody(summaryText);
+        if (body) node.appendChild(body);
+      }
+    }
 
     const divider = el("div", ["blk-split-wave"]);
     if (divider.setAttribute) divider.setAttribute("aria-hidden", "true");
@@ -1419,6 +1436,32 @@
       });
       node.appendChild(wrap);
     }
+    return node;
+  }
+
+  function renderSummary(ev, opts) {
+    const block = ev?.block || {};
+    const title = firstText(block.title, "Summary");
+    const bodyText = firstText(block.text, block.summary, block.content, block.message);
+    const provider = firstText(block.provider, ev?.provider, ev?.source);
+    const node = railCard("summary", { live: false, extra: ["blk-frame", "blk-summary"] });
+    setStandardAttrs(node, ev, "summary", title);
+
+    const right = provider ? el("span", ["blk-frame-aside"], provider) : null;
+    node.appendChild(frameHead([el("strong", null, title)], right));
+
+    const det = el("details", ["blk-frame-card", "blk-summary-card"]);
+    const preview = bodyText ? bodyText.replace(/\s+/g, " ").trim().slice(0, 120) : "Empty summary";
+    const sum = el("summary", ["blk-summary-toggle"], preview);
+    det.appendChild(sum);
+    if (bodyText) {
+      const body = el("div", ["blk-summary-body"]);
+      if (typeof opts?.renderMarkdown === "function") body.innerHTML = opts.renderMarkdown(bodyText);
+      else body.textContent = bodyText;
+      det.appendChild(body);
+    }
+    det.open = false;
+    node.appendChild(det);
     return node;
   }
 
@@ -1492,6 +1535,9 @@
     }
     if (stats.reduction_pct != null) out.push(`${stats.reduction_pct}% smaller than the original`);
     if (stats.k != null) out.push(`Last ${stats.k} turns kept word for word`);
+    if (stats.transcript_clipped && stats.transcript_chars != null && stats.transcript_full_chars != null) {
+      out.push(`Bridge transcript clipped to ${stats.transcript_chars} of ${stats.transcript_full_chars} chars`);
+    }
     const stages = asArray(stats.stages).length;
     if (stages) out.push(`${stages} preparation stage${stages === 1 ? "" : "s"}`);
     const detail = firstText(block.detail, block.summary);
@@ -1647,6 +1693,79 @@
     return node;
   }
 
+  function renderTerminalRemote(ev) {
+    const block = ev?.block || {};
+    const station = firstText(block.station, block.station_name, block.station_id, "Unknown station");
+    const command = firstText(block.command, block.cmd);
+    const rawOutput = block.output ?? block.result ?? block.text ?? "";
+    let output = "";
+    if (typeof rawOutput === "string") {
+      output = rawOutput;
+    } else if (rawOutput != null) {
+      try { output = JSON.stringify(rawOutput, null, 2); } catch (_) { output = text(rawOutput); }
+    }
+
+    const node = railCard("terminal_remote", { extra: ["blk-tool-result"] });
+    setStandardAttrs(node, ev, "terminal_remote", `Remote terminal at ${station}`);
+
+    const header = pillHeader(["blk-tool-summary"]);
+    header.appendChild(statusDot(block.ok === false || block.exit_code > 0 ? "err" : "ok"));
+    header.appendChild(el("span", ["blk-tool-name"], station));
+    node.appendChild(header);
+
+    if (command) {
+      const commandRow = el("div", ["blk-tool-row"]);
+      commandRow.appendChild(el("span", ["blk-tool-lbl"], "CMD"));
+      commandRow.appendChild(el("pre", ["blk-tool-args"], command));
+      node.appendChild(commandRow);
+    }
+    if (output) {
+      const outputRow = el("div", ["blk-tool-row"]);
+      outputRow.appendChild(el("span", ["blk-tool-lbl"], "OUT"));
+      outputRow.appendChild(el("pre", ["blk-tool-output"], output));
+      node.appendChild(outputRow);
+    }
+
+    const media = Array.isArray(block.media) ? block.media : block.media == null ? [] : [block.media];
+    if (media.length) {
+      const mediaRow = el("div", ["blk-tool-row", "blk-terminal-remote-media"]);
+      mediaRow.appendChild(el("span", ["blk-tool-lbl"], "MEDIA"));
+      const mediaBody = el("div", ["blk-tool-body"]);
+      media.forEach((item) => {
+        const details = item && typeof item === "object" ? item : {};
+        const rawUrl = typeof item === "string" ? item : firstText(details.url, details.src, details.href);
+        const caption = typeof item === "string" ? item : firstText(details.caption, details.name, details.filename, details.path, rawUrl);
+        const url = /^(https?:\/\/|\/(?!\/)|\.{1,2}\/|data:image\/(?:png|gif|jpe?g|webp);base64,)/i.test(rawUrl)
+          ? rawUrl
+          : "";
+        if (!url) {
+          mediaBody.appendChild(el("span", ["blk-tool-desc"], caption || text(item)));
+          return;
+        }
+
+        const link = document.createElement("a");
+        applyClasses(link, ["blk-tool-name"]);
+        link.setAttribute("href", url);
+        link.setAttribute("target", "_blank");
+        link.setAttribute("rel", "noopener noreferrer");
+        const isImage = /^image\//i.test(text(details.mime || details.type)) ||
+          /\.(?:png|jpe?g|gif|webp|svg)(?:[?#]|$)/i.test(url);
+        if (isImage) {
+          const image = document.createElement("img");
+          image.src = url;
+          image.alt = caption || "Remote terminal media";
+          link.appendChild(image);
+        } else {
+          link.textContent = caption || url;
+        }
+        mediaBody.appendChild(link);
+      });
+      mediaRow.appendChild(mediaBody);
+      node.appendChild(mediaRow);
+    }
+    return node;
+  }
+
   // ---------------------------------------------------------------------------
   // Registration
   // ---------------------------------------------------------------------------
@@ -1672,8 +1791,12 @@
     budget_mark: renderBudgetMark,
     lock: renderLock,
     split: renderSplit,
+    compact: renderSplit,
+    compaction: renderSplit,
+    summary: renderSummary,
     principal: renderPrincipal,
     handoff: renderHandoff,
+    terminal_remote: renderTerminalRemote,
   };
 
   Object.keys(RENDERERS).forEach((type) => {

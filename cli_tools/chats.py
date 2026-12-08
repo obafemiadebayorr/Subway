@@ -29,7 +29,7 @@ def _t_list_chats_local(source: str = "all", project: str = "", query: str = "",
     if not chats:
         return "No chats found across Antigravity, Claude Code, OpenCode, or GitHub Copilot."
     me = _s.detect_self()
-    from tables import table, truncate_text
+    from core.tables import table, truncate_text
     cols = ["line", "id", "alias", "project", "active", "tokens", "highlight"]
     rows = []
     for c in chats:
@@ -73,10 +73,10 @@ def _t_list_chats_local(source: str = "all", project: str = "", query: str = "",
 def t_list_chats(source: str = "all", project: str = "", query: str = "", limit: int = 15,
                  include_subagents: bool = False) -> str:
     out = _t_list_chats_local(source, project, query, limit, include_subagents)
-    import peers as _peers
+    from network import peers as _peers
     if not _peers.list_peers():
         return out
-    from tables import table
+    from core.tables import table
     rows = []
     for r in _peers.remote_chats(query, limit):
         if r.get("offline"):
@@ -154,7 +154,7 @@ def t_search_chat(quote: str = "", query: str = "", source: str = "all", project
     out = _t_search_chat_local(quote, query, source, project, limit, include_subagents, segment)
     target = (quote or query or "").strip()
     if peers_too and target:
-        import peers as _peers
+        from network import peers as _peers
         extra = []
         for p in _peers.list_peers():
             peer = _peers.get(p["peer_id"])
@@ -204,7 +204,7 @@ def t_read_chat(chat_id: str, mode: str = "recent", turns: int = 6, start: Optio
                 include_thoughts: Optional[bool] = None, source: str = "all", project: str = "",
                 segment: Union[str, int] = "all", local_only: bool = False) -> str:
     if not local_only:
-        import peers as _peers
+        from network import peers as _peers
         r = _peers.split_remote(chat_id)
         if r:
             head, peer = r
@@ -510,7 +510,7 @@ def _thread_for_conversation(chat_id: str) -> Optional[str]:
     if not cid or cid.startswith("thread_"):
         return None
     try:
-        import spawn_thread
+        from threads import spawn as spawn_thread
         reg = spawn_thread.registry() or {}
     except Exception:
         return None
@@ -535,7 +535,7 @@ def _spawned_thread_turns(chat_id: str, turns: int, max_chars: int, follow: bool
     if not str(chat_id).startswith("thread_"):
         return None
     try:
-        import spawn_thread
+        from threads import spawn as spawn_thread
         reg = spawn_thread.registry()
     except Exception:
         return None

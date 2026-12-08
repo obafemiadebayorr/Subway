@@ -18,8 +18,8 @@ Usage:
 """
 
 import glob
-import subway_home
-import pi_lane
+from core import subway_home as subway_home
+import workers.pi_lane as pi_lane
 import claude_hooks
 import json
 import os
@@ -459,30 +459,40 @@ def install_governor_adapters(repo_dir: Optional[str] = None) -> bool:
     return True
 
 
-MANIFEST_AGY_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionStart")
+# Antigravity rejects the whole hooks.json if a flat event (SessionStart, Stop, PreInvocation) is grouped.
+# PreInvocation replaces the undocumented UserPromptSubmit: it carries lastUserInput and can inject context.
+MANIFEST_AGY_EVENTS = ("PreInvocation", "PreToolUse", "PostToolUse", "Stop", "SessionStart")
+MANIFEST_AGY_TOOL_EVENTS = ("PreToolUse", "PostToolUse")
 
 
 # Cursor (~/.cursor/hooks.json) and Codex (~/.codex/hooks.json) hook events that end a step.
 MANIFEST_CURSOR_EVENTS = ("afterAgentResponse", "afterAgentThought", "afterShellExecution",
                           "afterFileEdit", "afterMCPExecution", "stop", "beforeSubmitPrompt")
-# Copilot CLI (~/.copilot/hooks.json): its prompt hook cannot inject context, so
-# Subway uses the same event to send the revert notice as a follow-up message.
-MANIFEST_COPILOT_EVENTS = ("userPromptSubmitted",)
+# Copilot CLI (~/.copilot/hooks/*.json, measured on 1.0.121): sessionStart can add
+# context (the thread primer); the prompt hook cannot, so it sends a follow-up.
+# Its payloads carry no event name, so each command passes --event.
+MANIFEST_COPILOT_EVENTS = ("sessionStart", "userPromptSubmitted")
 # Devin (CLI and Desktop share it): "hooks" key in the user config, Claude Code format.
 MANIFEST_DEVIN_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "PostCompaction", "SessionStart")
 MANIFEST_CODEX_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SubagentStop",
                          "PreCompact", "PostCompact", "SessionStart")
+MANIFEST_CODEX_CONTEXT_EVENTS = ("UserPromptSubmit",)  # run in step so the thread primer can be added
 
 
-def _manifest_push_command(repo_dir: str, provider: str = "") -> str:
+def _manifest_push_command(repo_dir: str, provider: str = "", event: str = "", shell: str = "") -> str:
     """Run manifest.hook_push from any cwd with the interpreter that runs Subway.
 
     *provider* names the reader store to push from, for agents whose hook payload
-    does not identify them (Cursor, Codex)."""
-    argv = "sys.argv = ['hook_push', '--provider', %r]; " % provider if provider else ""
+    does not identify them (Cursor, Codex).  *event* is for payloads that carry no
+    event name.  *shell* "powershell" quotes for PowerShell instead of cmd.exe."""
+    args = ["hook_push"] + (["--provider", provider] if provider else []) + (["--event", event] if event else [])
+    argv = "sys.argv = %r; " % args if len(args) > 1 else ""
     code = ("import sys, runpy; sys.path.insert(0, %r); " % repo_dir + argv +
             "runpy.run_module('manifest.hook_push', run_name='__main__')")
     py = sys.executable or ("python" if os.name == "nt" else "python3")
+    if shell == "powershell":
+        q = lambda s: "'" + s.replace("'", "''") + "'"
+        return f"& {q(py)} -c {q(code)}"
     if os.name == "nt":
         return subprocess.list2cmdline([py, "-c", code])
     return f"{shlex.quote(py)} -c {shlex.quote(code)}"
@@ -519,10 +529,9 @@ def install_manifest_hooks(repo_dir: Optional[str] = None) -> Dict[str, bool]:
         if not isinstance(hooks_data, dict):
             hooks_data = {}
         cmd = _manifest_push_command(repo_dir)
-        hooks_data["subway-manifest"] = {
-            ev: [{"matcher": ".*", "hooks": [{"type": "command", "command": cmd, "timeout": 10}]}]
-            for ev in MANIFEST_AGY_EVENTS
-        }
+        h = {"type": "command", "command": cmd, "timeout": 10}  # tool events are grouped; the rest are flat lists
+        hooks_data["subway-manifest"] = {ev: ([{"matcher": ".*", "hooks": [h]}] if ev in MANIFEST_AGY_TOOL_EVENTS else [h])
+                                         for ev in MANIFEST_AGY_EVENTS}
         try:
             _atomic_write_json(hooks_path, hooks_data)
             done["antigravity"] = True
@@ -606,37 +615,21 @@ def _install_cursor_manifest_hooks(repo_dir: str) -> bool:
 
 
 def _install_copilot_manifest_hooks(repo_dir: str) -> bool:
-    """Copilot CLI hooks (~/.copilot/hooks.json): Claude-style command groups.
+    """Copilot CLI user hooks: ~/.copilot/hooks/subway-manifest.json, a file Subway owns.
 
-    The prompt event is included so a pending revert notice is taken and sent as
-    a follow-up message; the hook itself never blocks or alters the prompt.
+    Format {"version": 1, "hooks": {event: [{"type": "command", "bash"|"powershell": cmd}]}}.
+    sessionStart adds the thread primer; the prompt event sends a pending notice as
+    a follow-up.  Neither blocks or alters the prompt.
     """
     base = os.path.expanduser("~/.copilot")
     if not os.path.isdir(base):
         return False
-    path = os.path.join(base, "hooks.json")
+    key = "powershell" if os.name == "nt" else "bash"
+    hooks = {ev: [{"type": "command", key: _manifest_push_command(repo_dir, "copilot", ev, key), "timeoutSec": 10}]
+             for ev in MANIFEST_COPILOT_EVENTS}
     try:
-        data = _load_json(path)
-    except Exception:
-        return False  # never overwrite a hooks file we cannot parse
-    if not isinstance(data, dict):
-        data = {}
-    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
-    cmd = _manifest_push_command(repo_dir, "copilot")
-    for ev in MANIFEST_COPILOT_EVENTS:
-        groups = []
-        for g in hooks.get(ev) or []:
-            if isinstance(g, dict) and isinstance(g.get("hooks"), list):
-                kept = [h for h in g["hooks"] if not _is_manifest_push(h)]
-                if not kept:
-                    continue
-                g = {**g, "hooks": kept}
-            groups.append(g)
-        groups.append({"matcher": "", "hooks": [{"type": "command", "command": cmd, "timeout": 10}]})
-        hooks[ev] = groups
-    data["hooks"] = hooks
-    try:
-        _atomic_write_json(path, data)
+        os.makedirs(os.path.join(base, "hooks"), exist_ok=True)
+        _atomic_write_json(os.path.join(base, "hooks", "subway-manifest.json"), {"version": 1, "hooks": hooks})
         return True
     except Exception as e:
         print(f"  Warning: failed to write Copilot CLI manifest hooks: {e}")
@@ -667,7 +660,10 @@ def _install_codex_manifest_hooks(repo_dir: str) -> bool:
                     continue
                 g = {**g, "hooks": kept}
             groups.append(g)
-        groups.append({"hooks": [{"type": "command", "command": cmd, "timeout": 10, "async": True}]})
+        h = {"type": "command", "command": cmd, "timeout": 10}
+        if ev not in MANIFEST_CODEX_CONTEXT_EVENTS:  # an async hook's output never reaches the turn
+            h["async"] = True
+        groups.append({"hooks": [h]})
         hooks[ev] = groups
     data["hooks"] = hooks
     try:
@@ -854,8 +850,8 @@ def install_antigravity(server_py: str, py_bin: str) -> Tuple[bool, str]:
         _safe_write_marked_file(s_file, s_content)
 
     # Lifecycle hook: guard & read-budget gate
-    npx = shutil.which("npx")
-    if npx and os.path.exists(os.path.join(os.path.dirname(server_py), "bin", "subway.js")):
+    if "/_npx/" in server_py.replace("\\", "/"):
+        npx = "npx.cmd" if sys.platform == "win32" else "npx"
         hook_cmd = f"{shlex.quote(npx)} -y @obafemi_adebayorr/subway hook-guard"
     else:
         hook_cmd = f"{shlex.quote(py_bin)} {shlex.quote(server_py)} hook-guard"
@@ -1077,13 +1073,19 @@ def install_pi(server_py: str, py_bin: str) -> Tuple[bool, str]:
     if override:
         ext_dst_dirs.insert(0, os.path.join(os.path.expanduser(override), "extensions"))
     try:
-        from local_models import pi_agent_dir
+        from models.local import pi_agent_dir
 
         discovered = os.path.join(pi_agent_dir(), "extensions")
         if _norm_cmp_path(discovered) not in {_norm_cmp_path(x) for x in ext_dst_dirs}:
             ext_dst_dirs.insert(0, discovered)
     except Exception:
         pass
+    # Every app-managed pi dir too: discovery only sees the app's dir while its proxy
+    # is up, so installing with the app closed left the app on a stale copy.
+    for app_pi in glob.glob(os.path.join(os.path.expanduser("~"), ".deepai-code", "userdata", "*", "pi", "*")):
+        cand = os.path.join(app_pi, "extensions")
+        if os.path.isdir(app_pi) and _norm_cmp_path(cand) not in {_norm_cmp_path(x) for x in ext_dst_dirs}:
+            ext_dst_dirs.append(cand)
     ext_msg = ""
     written = []
     if os.path.exists(ext_src):
@@ -1210,11 +1212,50 @@ def install_devin(server_py: str, py_bin: str) -> Tuple[bool, str]:
     return True, f"Connected in {', '.join(written)}"
 
 
+def _install_antigravity_ade_plugin() -> bool:
+    """Symlink <repo>/plugins/subway-hud into ~/.gemini/config/plugins/subway-hud (Antigravity ADE plugin).
+
+    Non-fatal: returns False when ~/.gemini/config is absent, the plugin source is
+    missing, a real file/directory already occupies the target, or linking fails.
+    An existing symlink at the target is refreshed to point at this checkout.
+    """
+    try:
+        config_dir = os.path.join(_user_home(), ".gemini", "config")
+        if not os.path.isdir(config_dir):
+            return False
+        repo_dir = os.path.dirname(os.path.abspath(__file__))
+        src = os.path.join(repo_dir, "plugins", "subway-hud")
+        if not os.path.isdir(src):
+            return False
+        plugins_dir = os.path.join(config_dir, "plugins")
+        os.makedirs(plugins_dir, exist_ok=True)
+        dest = os.path.join(plugins_dir, "subway-hud")
+        if os.path.islink(dest):
+            try:
+                if os.path.realpath(dest) == os.path.realpath(src):
+                    return True
+            except OSError:
+                pass
+            os.unlink(dest)
+        elif os.path.lexists(dest):
+            # Never clobber a real directory or file the user placed there.
+            return False
+        os.symlink(src, dest, target_is_directory=True)
+        return True
+    except OSError:
+        return False
+
+
 def install_all() -> int:
     moved = subway_home.migrate()
     if moved:
         print(f"  {moved}")
     server_py, py_bin = get_default_paths()
+    # Antigravity ADE plugin (subway-hud): non-fatal when ~/.gemini/config is absent.
+    try:
+        _install_antigravity_ade_plugin()
+    except Exception:
+        pass
     envs = detect_environments()
     detected_keys = [k for k, v in envs.items() if v["detected"]]
     installers = {

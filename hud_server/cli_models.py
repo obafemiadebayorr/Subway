@@ -516,7 +516,7 @@ def parse_codex(out: str, configured: str = "") -> list:
 
 def _find_bin(name: str) -> Optional[str]:
     try:
-        import provider_lines as _pl
+        from providers import lines as _pl
         return _pl._find_headless_bin(name)
     except Exception:
         return None

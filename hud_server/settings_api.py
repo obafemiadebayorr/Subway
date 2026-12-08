@@ -6,6 +6,7 @@ own so the caller can hand them to the legacy per-key handlers.
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Optional, Tuple
 
 import server as _s
@@ -46,6 +47,21 @@ def coerce(spec: Dict[str, Any], raw: Any) -> Tuple[bool, Any]:
         if (lo is not None and number < lo) or (hi is not None and number > hi):
             return False, f"{key} out of range (must be {lo}..{hi}): {number}"
         return True, number
+    if kind == "float":
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return (True, None) if spec.get("nullable") else (False, f"{key} is required")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+            return False, f"Invalid {key}: {raw!r}"
+        try:
+            number = float(str(raw).strip())
+        except ValueError:
+            return False, f"Invalid {key}: {raw!r}"
+        if not math.isfinite(number):
+            return False, f"Invalid {key}: {raw!r}"
+        lo, hi = spec.get("min"), spec.get("max")
+        if (lo is not None and number < float(lo)) or (hi is not None and number > float(hi)):
+            return False, f"{key} out of range (must be {lo}..{hi}): {number}"
+        return True, round(number, 4)
     if kind == "enum":
         text = str(raw).strip().lower()
         if text not in spec.get("choices", []):

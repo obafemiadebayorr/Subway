@@ -2,7 +2,7 @@
    Real data only: /api/terminals, /api/terminal?id=, /api/pending_runs; writes go to /api/terminal_sharing,
    /api/terminal_opt_in and /api/terminal_log. Mirrors the old HUD's rules: a greyed switch can still be turned
    off, only not on; allowing commands and capturing output each need an inline "Allow?" first. */
-import { api } from "/hud/lib.js";
+import { api } from "./lib.js";
 
 const ROUTE = "terminal";
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);

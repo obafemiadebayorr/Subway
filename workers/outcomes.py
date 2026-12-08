@@ -36,7 +36,7 @@ import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 
 try:
@@ -380,7 +380,7 @@ def _emit_worker_manifest(meta: Dict[str, Any]) -> None:
         manifest.store.append_event(thread_id, ev)
 
         # Budget entry for this worker's exit usage (best effort, never raises).
-        from governor import emit_budget_manifest
+        from models.governor import emit_budget_manifest
 
         def _to_int(value):
             try:
@@ -478,7 +478,7 @@ def _update_worker_status(meta: Dict[str, Any]) -> Dict[str, Any]:
         # Board: tasks this worker owns move to done/stalled/blocked/dropped as it ends (before the
         # worker event, so a board reloading on that event already sees the change).
         with contextlib.suppress(Exception):
-            import thread_tasks
+            from threads import tasks as thread_tasks
             thread_tasks.worker_ended(wid, status, str(result.get("reason") or current.get("reason") or ""))
         # Roadmap 38a2: a state change on the live stream, so a phone can follow work
         # without polling /api/status. Non-blocking; a missing HUD is not an error.
@@ -493,7 +493,7 @@ def _update_worker_status(meta: Dict[str, Any]) -> Dict[str, Any]:
         # worker ended by polling or by this notification, without Subway waking the chat.
         # Terminal states are emitted once; mcp_tasks drops repeats.
         with contextlib.suppress(Exception):
-            import mcp_tasks
+            from mcp import tasks as mcp_tasks
             mcp_tasks.notify_status(wid)
         reason = result.get("reason") or current.get("reason")
         if reason:
@@ -511,7 +511,7 @@ def _update_worker_status(meta: Dict[str, Any]) -> Dict[str, Any]:
                     thread_id = current.get("thread") or current.get("thread_root")
                     if thread_id:
                         with contextlib.suppress(Exception):
-                            import thread_state
+                            from threads import state as thread_state
                             ts = thread_state.get(_s.SUBWAY_DIR, str(thread_id))
                             if ts.get("principal_id"):
                                 target_chat = ts["principal_id"]
@@ -530,6 +530,8 @@ def _update_worker_status(meta: Dict[str, Any]) -> Dict[str, Any]:
                                 data={"status": status, "role": current.get("role"), "exit_code": result.get("exit_code")}
                             )
                             wake_chat(str(target_chat), wake_ev)
+                    elif _digest_covers(current):
+                        pass  # thread digest sidecar delivers one batched [thread digest] wake instead
                     else:
                         wake_ev = WakeEvent(
                             kind=f"worker_{status}",
@@ -551,11 +553,20 @@ def _update_worker_status(meta: Dict[str, Any]) -> Dict[str, Any]:
         # Fastmail offline resume: a responder worker posts its report back as a threaded reply.
         if (current.get("fastmail_reply_to") or meta.get("fastmail_reply_to")) and str(current.get("status") or "") == "completed":
             try:
-                import fastmail_offline
+                from mail import offline as fastmail_offline
                 fastmail_offline.capture_reply(wid)
             except Exception:
                 pass
     return current
+
+def _digest_covers(meta: Dict[str, Any]) -> bool:
+    """True when the thread digest sidecar will report this worker's end (so no per-worker push)."""
+    try:
+        from worker_supervision import thread_digest as _td
+        return bool(_td.is_enabled() and _td.entry_thread_id_from(meta))
+    except Exception:
+        return False
+
 
 # Parsed worker records keyed by path, reused while the file's (mtime_ns, size) is unchanged.
 # A HUD snapshot used to scan ~1,000 records (23 MB of JSON) about 29 times; now each call
@@ -692,7 +703,7 @@ def wait_for_worker(worker_id: str, timeout_seconds: float = 600.0, poll_seconds
             return out
         rem = min(float(poll_seconds or 1.0), max(0.05, deadline - time.time()))
         try:
-            import permissions as _perm
+            import security.permissions as _perm
             _perm.wait_for_activity(timeout=rem)
         except Exception:
             time.sleep(rem)

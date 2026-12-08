@@ -19,6 +19,7 @@ CACHE_FILENAME = "manifest_sources.json"
 DEFAULT_MAX_AGE_S = 300.0
 
 _ENV_PLACEHOLDER_RE = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
+_WINENV_PLACEHOLDER_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
 _ANY_PLACEHOLDER_RE = re.compile(r"\{[^{}]+\}")
 
 _refresh_lock = threading.Lock()
@@ -91,6 +92,8 @@ def expand_store_patterns(
         s = s.replace("{xdg_data}", xdg_data)
         s = s.replace("{xdg_config}", xdg_config)
         s = _ENV_PLACEHOLDER_RE.sub(lambda m: env_map.get(m.group(1), ""), s)
+        s = _WINENV_PLACEHOLDER_RE.sub(lambda m: env_map.get(m.group(1), ""), s)
+        s = s.replace("\\", "/")
         s = _ANY_PLACEHOLDER_RE.sub("*", s)
         expanded.append(s)
     return expanded

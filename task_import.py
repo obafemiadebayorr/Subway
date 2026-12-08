@@ -201,7 +201,7 @@ def import_native(thread: str, provider: str, items: List[Dict[str, str]]) -> in
     if not thread or not items:
         return 0
     try:
-        import thread_tasks
+        from threads import tasks as thread_tasks
         existing = thread_tasks._load_unlocked()
         non_native_titles = {
             thread_tasks._normalize_title(t.get("title", ""))

@@ -10,6 +10,13 @@ const CHAT_CACHE_STALE_MS = 10000;
 const CHAT_DEFAULT_TURNS = 20;
 // Initial retry delay for SSE stream reconnection on readyState 2 (ms)
 const SSE_RETRY_DELAY_MS = 1500;
+const OLDER_PAGE_EVENTS = 200;   /* events per "Load older" request */
+const OLDER_WANT_VISIBLE = 10;   /* one click pages until this many messages were added */
+const OLDER_MAX_REQUESTS = 5;    /* ...or this many requests, whichever comes first */
+function isVisibleMessage(ev) {
+  const b = ev && ev.block;
+  return Boolean(b && b.type === "text" && !ev.hidden && !(ev.meta && ev.meta.hidden));
+}
 const MANIFEST_MAX_EVENTS = 800; /* per-thread event cap; evict lowest seqs unless pinned by loadOlderManifest */
 // Backoff factor for SSE stream reconnection
 const SSE_BACKOFF_FACTOR = 1.5;
@@ -207,16 +214,26 @@ class SubwayChatStore {
   }
 
   // Keep at most MANIFEST_MAX_EVENTS per thread; evict the lowest seqs unless pinned
-  // by loadOlderManifest. Set hasOlder=true when anything is dropped.
+  // by loadOlderManifest, but never evict the newest tail window.
   _evictManifest(ms) {
     if (!ms || ms.eventsBySeq.size <= MANIFEST_MAX_EVENTS) return;
     const pinned = ms.pinned || new Set();
     const seqs = Array.from(ms.eventsBySeq.keys()).sort((a, b) => a - b);
+    const keepNewest = new Set(seqs.slice(-60));
     for (const seq of seqs) {
       if (ms.eventsBySeq.size <= MANIFEST_MAX_EVENTS) break;
-      if (pinned.has(seq)) continue;
+      if (pinned.has(seq) || keepNewest.has(seq)) continue;
       ms.eventsBySeq.delete(seq);
       ms.hasOlder = true;
+    }
+    if (ms.eventsBySeq.size > MANIFEST_MAX_EVENTS) {
+      for (const seq of seqs) {
+        if (ms.eventsBySeq.size <= MANIFEST_MAX_EVENTS) break;
+        if (keepNewest.has(seq) || !ms.eventsBySeq.has(seq)) continue;
+        ms.eventsBySeq.delete(seq);
+        if (ms.pinned) ms.pinned.delete(seq);
+        ms.hasOlder = true;
+      }
     }
     this._recomputeSeqBounds(ms);
   }
@@ -258,7 +275,7 @@ class SubwayChatStore {
   _applyManifest(state) {
     const ms = this.getManifestState(state.id);
     const cut = ms.cut || null;
-    const evs = Array.from(ms.eventsBySeq.values()).filter(ev => !(ev && ev.hidden)).sort((a, b) => (a.seq || 0) - (b.seq || 0));
+    const evs = Array.from(ms.eventsBySeq.values()).filter(ev => !(ev && ev.hidden) && !((ev && ev.meta) && ev.meta.hidden)).sort((a, b) => (a.seq || 0) - (b.seq || 0));
     const turns = [];
     let reverted = 0;
     for (const ev of evs) {
@@ -281,31 +298,47 @@ class SubwayChatStore {
     state.d = { turns, total: state.total, live: state.live, starting: state.starting, checkpoints: [], cut, reverted };
     state.error = null;
     state._readAt = Date.now();
+    // Live stream frames land here too: advance in chat -> replying -> replied as they arrive.
+    this._updatePendingSteps(state.id);
   }
 
-  // Page one window of older events before the oldest one held.
-  async loadOlderManifest(threadId, limit = 40) {
+  // Page older events before the oldest one held. Tool calls, results and meta far
+  // outnumber messages, so one click keeps paging (bigger pages, a few requests at most)
+  // until it has added enough visible messages, then renders once.
+  async loadOlderManifest(threadId, limit = 40, opts = {}) {
     const ms = this.getManifestState(threadId);
     if (ms.minSeq == null) return { ok: false, error: "empty" };
+    const wantVisible = opts.wantVisible != null ? opts.wantVisible : OLDER_WANT_VISIBLE;
+    const maxRequests = opts.maxRequests || OLDER_MAX_REQUESTS;
+    const pageSize = Math.max(limit, OLDER_PAGE_EVENTS);
+    if (!ms.pinned) ms.pinned = new Set();
+    let added = 0, fetched = 0;
     try {
-      const res = await globalThis.fetch(`/api/manifest?thread=${encodeURIComponent(threadId)}&before_seq=${ms.minSeq}&limit=${limit}`);
-      if (!res || !res.ok) return { ok: false, error: `HTTP ${res ? res.status : "no_response"}` };
-      const data = await res.json();
-      if (!ms.pinned) ms.pinned = new Set();
-      for (const ev of data.events || []) {
-        if (ev && ev.seq != null) {
-          const seq = Number(ev.seq);
-          ms.eventsBySeq.set(seq, ev);
-          ms.pinned.add(seq);  // user-paged older events are not evicted
+      for (let i = 0; i < maxRequests && ms.minSeq != null; i++) {
+        const res = await globalThis.fetch(`/api/manifest?thread=${encodeURIComponent(threadId)}&before_seq=${ms.minSeq}&limit=${pageSize}`);
+        if (!res || !res.ok) {
+          if (i === 0) return { ok: false, error: `HTTP ${res ? res.status : "no_response"}` };
+          break;
         }
+        const data = await res.json();
+        for (const ev of data.events || []) {
+          if (ev && ev.seq != null) {
+            const seq = Number(ev.seq);
+            ms.eventsBySeq.set(seq, ev);
+            ms.pinned.add(seq);  // user-paged older events are not evicted
+            fetched += 1;
+            if (isVisibleMessage(ev)) added += 1;
+          }
+        }
+        const seqs = Array.from(ms.eventsBySeq.keys());
+        ms.minSeq = seqs.length ? Math.min(...seqs) : null;
+        ms.hasOlder = Boolean(data.has_more);
+        if (!ms.hasOlder || !(data.events || []).length || added >= wantVisible) break;
       }
-      const seqs = Array.from(ms.eventsBySeq.keys());
-      ms.minSeq = seqs.length ? Math.min(...seqs) : null;
-      ms.hasOlder = Boolean(data.has_more) && ms.minSeq > 1;
       this._evictManifest(ms);
       this._applyManifest(this.get(threadId));
       this._notifyChat(threadId);
-      return { ok: true, state: ms };
+      return { ok: true, state: ms, added, fetched };
     } catch (err) {
       return { ok: false, error: err && err.message ? err.message : String(err) };
     }
@@ -372,21 +405,36 @@ class SubwayChatStore {
       this._notifyChat(id);
     }
 
-    // Live updates come from the manifest stream; the window and the context load in parallel.
-    if (this._visible) this._attachStream(id, state.source);
-    if (isStale) {
+    // Bug fix (threads loading from the top / history replaying from seq #1):
+    // load the newest manifest tail FIRST so ms.maxSeq is set, and ONLY THEN
+    // attach the live stream — otherwise /api/manifest/stream connects without
+    // after_seq and receives historical events from seq #1 as ingest runs.
+    const ms = this.getManifestState(id);
+    const needsWindow = isStale || ms.maxSeq == null;
+    if (needsWindow) {
       const limit = Math.max(60, turns * 3);
-      const ctxPromise = request(`/api/chat_context?id=${encodeURIComponent(id)}`);
-      const [mres, ctxRes] = await Promise.all([this.openManifestWindow(id, { limit }), ctxPromise]);
-      if (mres && mres.ok) this._applyManifest(state);
-      else if (!state.d) state.error = (mres && mres.error) || "manifest unavailable";
-      if (ctxRes.ok) {
+      // The context bar must not hold back the newest entries: apply the manifest
+      // tail as soon as it lands and fill the context in when it arrives.
+      request(`/api/chat_context?id=${encodeURIComponent(id)}`).then((ctxRes) => {
+        if (!ctxRes || !ctxRes.ok) return;
         state.context = ctxRes.data;
         state._ctxAt = Date.now();
+        this._notifyChat(id);
+      }).catch(() => {});
+      const mres = await this.openManifestWindow(id, { limit });
+      if (mres && mres.ok) {
+        if (typeof mres.resolved_id === "string" && mres.resolved_id && mres.resolved_id !== id) state.resolvedId = mres.resolved_id;
+        else delete state.resolvedId;
+        this._applyManifest(state);
       }
+      else if (!state.d) state.error = (mres && mres.error) || "manifest unavailable";
       this._updatePendingSteps(id);
       this._notifyChat(id);
     }
+
+    // Live updates come from the manifest stream; attach only after
+    // openManifestWindow has resolved so after_seq=${ms.maxSeq} is always passed.
+    if (this._visible) this._attachStream(id, state.source);
 
     return state;
   }
@@ -394,6 +442,7 @@ class SubwayChatStore {
   close(id) {
     this._openChats.delete(id);
     this._detachStream(id);
+    this.closeManifestStream(id);
   }
 
   setVisible(bool) {
@@ -406,6 +455,7 @@ class SubwayChatStore {
       for (const id of Array.from(this._streams.keys())) {
         this._detachStream(id);
       }
+      this.pauseManifestStreams();
     } else {
       for (const [id, source] of this._openChats.entries()) {
         this._attachStream(id, source);
@@ -444,7 +494,7 @@ class SubwayChatStore {
 
   // --- Send and pending delivery steps ---
 
-  async send(id, { text, attachments = [], model = "", effort = "", provider = "", source = "" } = {}) {
+  async send(id, { text, attachments = [], previews = [], model = "", effort = "", provider = "", source = "" } = {}) {
     const state = this.get(id);
     const key = `send_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const at = Date.now();
@@ -457,6 +507,9 @@ class SubwayChatStore {
       baseTotal: state.total || 0,
       baseTurnsCount: (state.turns || []).length,
       baseSeq: (state.turns || []).reduce((m, t) => Math.max(m, Number(t.seq) || 0), 0),  // the window is capped, so counts stop growing; seq always does
+      // lightweight optimistic preview descriptors for staged attachments: {name, mime, previewUrl, isImage}
+      attachments: Array.isArray(previews) ? previews.slice() : [],
+      previews: Array.isArray(previews) ? previews.slice() : [],
     };
     Object.defineProperty(pendingEntry, "step", {
       get() { return this.steps[this.steps.length - 1] || null; },
@@ -494,6 +547,15 @@ class SubwayChatStore {
     }
   }
 
+  // An assistant turn newer than the send. Seqs decide when the chat had any; the
+  // count fallbacks only serve a chat that was empty at send time (a new user turn
+  // must not read as a reply just because an older assistant turn exists).
+  _assistantAfterSend(p, state, turns) {
+    if (p.baseSeq > 0) return turns.some((t) => t.role === "assistant" && Number(t.seq) > p.baseSeq);
+    return turns.slice(p.baseTurnsCount).some((t) => t.role === "assistant") ||
+      (turns.some((t) => t.role === "assistant") && (state.total || turns.length) > p.baseTotal);
+  }
+
   _updatePendingSteps(id, extra = {}) {
     const state = this.get(id);
     if (!state.pending || state.pending.length === 0) return;
@@ -526,8 +588,7 @@ class SubwayChatStore {
       if (p.steps.includes("sent") && !p.steps.includes("replying")) {
         const hasDelta = (extra.isDelta && extra.deltaText && extra.deltaText.trim()) ||
                          (live.text && live.text.trim());
-        const hasNewAssistantTurn = (p.baseSeq > 0 && turns.some((t) => t.role === "assistant" && Number(t.seq) > p.baseSeq)) || turns.slice(p.baseTurnsCount).some((t) => t.role === "assistant") ||
-                                    (turns.some((t) => t.role === "assistant") && (state.total || turns.length) > p.baseTotal);
+        const hasNewAssistantTurn = this._assistantAfterSend(p, state, turns);
         if (hasDelta || hasNewAssistantTurn) {
           if (!p.steps.includes("in chat")) {
             p.steps.push("in chat");
@@ -539,8 +600,7 @@ class SubwayChatStore {
       // 3. "replied": running false and an assistant turn newer than the send
       if (p.steps.includes("sent") && !p.steps.includes("replied")) {
         const notRunning = !live.running;
-        const hasAssistantReply = (p.baseSeq > 0 && turns.some((t) => t.role === "assistant" && Number(t.seq) > p.baseSeq)) || turns.slice(p.baseTurnsCount).some((t) => t.role === "assistant") ||
-                                  (turns.some((t) => t.role === "assistant") && (state.total || turns.length) > p.baseTotal);
+        const hasAssistantReply = this._assistantAfterSend(p, state, turns);
         if (notRunning && hasAssistantReply) {
           if (!p.steps.includes("in chat")) p.steps.push("in chat");
           if (!p.steps.includes("replying")) p.steps.push("replying");
@@ -920,25 +980,26 @@ class SubwayChatStore {
       state.starting = Boolean(data.starting);  // launched, transcript not written yet
       if (data.cut !== undefined) state.cut = data.cut || null;
       const nextEvents = new Map();
-      let minSeq = null;
-      let maxSeq = null;
       for (const ev of events) {
         if (!ev || ev.seq === undefined || ev.seq === null) continue;
         const seq = Number(ev.seq);
         if (!Number.isFinite(seq)) continue;
         nextEvents.set(seq, ev);
-        if (minSeq === null || seq < minSeq) minSeq = seq;
-        if (maxSeq === null || seq > maxSeq) maxSeq = seq;
+      }
+      const reachedBeginning = Boolean(state.pinned && state.pinned.size) && state.hasOlder === false;
+      for (const seq of state.pinned || []) {
+        if (!nextEvents.has(seq) && state.eventsBySeq.has(seq)) {
+          nextEvents.set(seq, state.eventsBySeq.get(seq));
+        }
       }
       state.eventsBySeq = nextEvents;
-      state.minSeq = minSeq;
-      state.maxSeq = maxSeq;
+      this._recomputeSeqBounds(state);
       this._evictManifest(state);
       state.headSeq = headSeqRaw === null || headSeqRaw === undefined ? null : Number(headSeqRaw);
       if (state.headSeq !== null && !Number.isFinite(state.headSeq)) state.headSeq = null;
-      state.hasOlder = Boolean(hasOlderRaw);
+      state.hasOlder = !reachedBeginning && Boolean(hasOlderRaw) && (state.minSeq === null || state.minSeq > 1);
       state.hasNewer = Boolean(hasNewerRaw);
-      return { ok: true, state };
+      return { ok: true, state, ...(typeof data.resolved_id === "string" && data.resolved_id ? { resolved_id: data.resolved_id } : {}) };
     } catch (err) {
       return { ok: false, error: err && err.message ? err.message : String(err) };
     }
@@ -1044,12 +1105,10 @@ class SubwayChatStore {
 
         const seq = Number(ev.seq);
         if (!Number.isFinite(seq)) return;
-        // Reconnect replay can redeliver events already shown: eventsBySeq is keyed by seq (dedup),
-        // and stale live partials are cleared on any final or on stream reconnect.
+        // Reconnect replay can redeliver events already shown: eventsBySeq is keyed by seq (dedup).
         if (ev.id != null) {
-          curState.partialsById.delete(ev.id);
+          curState.partialsById.delete(String(ev.id));
         }
-        curState.partialsById.clear();  // a final clears any partial whose own final never arrives
         curState.eventsBySeq.set(seq, ev);  // set() dedups replayed seqs
         if (curState.minSeq === null || seq < curState.minSeq) curState.minSeq = seq;
         if (curState.maxSeq === null || seq > curState.maxSeq) curState.maxSeq = seq;
@@ -1111,6 +1170,21 @@ class SubwayChatStore {
       }
       entry.retryDelay = SSE_RETRY_DELAY_MS;
       entry.open();
+    }
+  }
+
+  /* Hidden tab: drop every live manifest connection but keep its entry, so
+     reviveManifestStreams() reconnects from the last seq when the tab shows again. */
+  pauseManifestStreams() {
+    for (const entry of this._manifestStreams.values()) {
+      if (entry.retryTimer !== null) {
+        entry.clearTimer(entry.retryTimer);
+        entry.retryTimer = null;
+      }
+      if (entry.es) {
+        try { entry.es.close(); } catch (_) { /* ignore */ }
+        entry.es = null;
+      }
     }
   }
 

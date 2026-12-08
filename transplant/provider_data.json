@@ -27,7 +27,7 @@
       "names": ["opencode.db", "opencode.sqlite", "opencode.sqlite3", "db.sqlite", "opencode"]
     }
   },
-  "streaming_ids": ["pi", "claude", "opencode", "local"],
+  "streaming_ids": ["pi", "claude", "opencode", "local", "antigravity", "copilot", "codex", "cursor"],
   "cli_noise_re": "^(pi-deep: using subway config\\b.*|Warning: No project session found with id .*)$",
   "live_adapter": {
     "cursor": "tool_call_events",

@@ -37,7 +37,7 @@ import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 
 try:
@@ -83,7 +83,7 @@ def _pi_worker_sessions_root() -> str:
 def _pi_thread_conversations() -> set:
     out: set = set()
     try:
-        import spawn_thread
+        from threads import spawn as spawn_thread
         for ent in (spawn_thread.registry() or {}).values():
             if isinstance(ent, dict):
                 conv = str(ent.get("conversation") or "").strip()

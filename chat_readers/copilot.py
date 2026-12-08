@@ -36,7 +36,7 @@ import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 
 try:
@@ -44,7 +44,7 @@ try:
 except ImportError:  # Windows: state stays atomic per write, but not serialized across processes.
     fcntl = None  # type: ignore[assignment]
 
-from store import ttl_cached
+from core.store import ttl_cached
 import server as _s
 
 from .common import chat_turns
@@ -69,6 +69,7 @@ def _copilot_session_store() -> Dict[str, Dict[str, Any]]:
 
 
 _CWI_CACHE: list = [None, {}]  # [key, index]; key = worker dir mtimes plus a 30 s bucket
+_CWI_FILE_CACHE: Dict[str, Tuple[int, int, Optional[Tuple[str, Dict[str, Any]]]]] = {}
 
 
 def _copilot_worker_index() -> Dict[str, Dict[str, Any]]:
@@ -80,21 +81,61 @@ def _copilot_worker_index() -> Dict[str, Dict[str, Any]]:
 
 
 def _copilot_worker_index_scan() -> Dict[str, Dict[str, Any]]:
-    """Map Copilot session ids back to Subway worker records without updating worker state."""
+    """Map Copilot session ids back to Subway worker records without updating worker state.
+
+    Uses the incremental SQLite worker index (core.index_db); falls back to a direct
+    per-file scan (with (mtime_ns, size) caching) on SQLite error."""
+    dirs = [d for d in (_s.WORKERS_DIR, _s._archive_dir()) if os.path.isdir(d)]
+    try:
+        from core import index_db
+        index_db.sync_worker_dirs(dirs)
+        return index_db.get_copilot_worker_index(dirs)
+    except Exception:
+        return _copilot_worker_index_scan_direct(dirs)
+
+
+def _copilot_worker_index_scan_direct(dirs: list) -> Dict[str, Dict[str, Any]]:
+    """Original direct scan (fallback when the SQLite index is unavailable)."""
     result: Dict[str, Dict[str, Any]] = {}
-    paths = glob.glob(os.path.join(_s.WORKERS_DIR, "worker_*.json"))
-    paths.extend(glob.glob(os.path.join(_s._archive_dir(), "worker_*.json")))
-    for path in paths:
+    seen: Set[str] = set()
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                worker = json.load(f)
-        except (OSError, ValueError):
+            with os.scandir(d) as it:
+                for entry in it:
+                    name = entry.name
+                    if not (name.startswith("worker_") and name.endswith(".json")):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    path = entry.path
+                    seen.add(path)
+                    prev = _CWI_FILE_CACHE.get(path)
+                    if prev is not None and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
+                        hit = prev[2]
+                    else:
+                        hit = None
+                        try:
+                            with open(path, "r", encoding="utf-8") as f:
+                                worker = json.load(f)
+                            if isinstance(worker, dict) and worker.get("provider") == "copilot":
+                                sid = worker.get("conversation") or worker.get("thread")
+                                if sid:
+                                    hit = (str(sid), worker)
+                        except (OSError, ValueError):
+                            hit = None
+                        _CWI_FILE_CACHE[path] = (st.st_mtime_ns, st.st_size, hit)
+                    if hit is not None:
+                        result[hit[0]] = hit[1]
+        except OSError:
             continue
-        if not isinstance(worker, dict) or worker.get("provider") != "copilot":
-            continue
-        sid = worker.get("conversation") or worker.get("thread")
-        if sid:
-            result[str(sid)] = worker
+    if len(_CWI_FILE_CACHE) > len(seen) + 256:
+        for stale in list(_CWI_FILE_CACHE.keys()):
+            if stale not in seen:
+                _CWI_FILE_CACHE.pop(stale, None)
     return result
 
 

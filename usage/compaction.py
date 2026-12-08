@@ -39,7 +39,7 @@ import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 
 try:
@@ -111,7 +111,7 @@ def _pi_settings_file() -> str:
     if override:
         return os.path.join(os.path.expanduser(override), "settings.json")
     try:
-        from local_models import pi_agent_dir
+        from models.local import pi_agent_dir
 
         return os.path.join(pi_agent_dir(), "settings.json")
     except Exception:
@@ -1018,7 +1018,7 @@ def _dispatch_provider_compact(session_id: Optional[str], provider: str,
                 raise RuntimeError("opencode service not running or session not found")
             return {"ok": True, "provider": prov, "method": "opencode", "fallback": False}
         if prov == "antigravity":
-            import binary_discovery
+            from system import binary_discovery
             agy_bin = binary_discovery.find_agy_binary()
             if not agy_bin:
                 raise RuntimeError("agy binary not found")
@@ -1563,7 +1563,7 @@ def _render_compact_index(plan: Dict[str, Any]) -> str:
 def _split_parent(session_id: str) -> Tuple[str, str]:
     """(parent_thread_id, kind) for a chat: a spawned thread splits into its own children; an independent thread's splits stay independent."""
     try:
-        import spawn_thread as _st
+        from threads import spawn as _st
         reg = _st.registry()
         if session_id in reg:
             e = reg[session_id]
@@ -1596,8 +1596,8 @@ def execute_compaction_split(session_id: str, choose: Optional[List[str]] = None
     A topic that needs you becomes a continuation chat (a native chat of its provider, seeded with only that
     topic and linked back here): the ones in ``continue_ids``, and in Auto every topic with open questions."""
     import re as _re
-    import spawn_thread as _st
-    import thread_edges as _te
+    from threads import spawn as _st
+    from threads import edges as _te
     from workers import lineage as _lin
     plan = _load_split_plan(session_id) or {}
     tid = str(plan.get("thread_id") or session_id)
@@ -1685,7 +1685,7 @@ def _retire_split_thread(target_id: str) -> bool:
     if not tid:
         return False
     try:
-        import spawn_thread as _st
+        from threads import spawn as _st
         e = _st.registry().get(tid)
         if not isinstance(e, dict) or e.get("kind") == "independent":
             return False
@@ -1694,7 +1694,7 @@ def _retire_split_thread(target_id: str) -> bool:
         if len(e.get("runs") or []) > 1 or e.get("inbox") or e.get("active_run"):
             return False
         _st.t_thread_close(tid, reason="split topic done", cascade=False)
-        import thread_state as _ts
+        from threads import state as _ts
         base = getattr(_s, "SUBWAY_DIR", "")
         for cid in {tid, str(e.get("conversation") or ""), str(e.get("conversation_id") or "")} - {""}:
             with contextlib.suppress(Exception):

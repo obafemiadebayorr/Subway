@@ -36,7 +36,7 @@ import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 
 try:
@@ -186,23 +186,14 @@ def _thread_record(thread_id: str, kind: str, node: str, peer: str = "", data: O
         pass
 
 def _thread_finished(worker_id: str, meta: Dict[str, Any], result: Dict[str, Any]) -> None:
-    """Record a worker's finish once per run, using the freshest stored meta. Never breaks the caller."""
+    """Record a worker's finish, then wake its launcher. Never breaks the caller.
+
+    server._thread_finished resolves here (workers/__init__ exports lineage's name), so this must
+    run the full finish in workers.spawn: thread record, deferred parent collect, the thread digest
+    and the launcher note. A record-only copy here left every launcher unwoken."""
     try:
-        finished_meta = _s._load_worker(worker_id) or meta or {}
-        finished_at = _dt.datetime.now().astimezone()
-        duration_s = None
-        started_at = str(finished_meta.get("started_at") or "")
-        if started_at:
-            with contextlib.suppress(ValueError, TypeError):
-                duration_s = round((finished_at - _dt.datetime.fromisoformat(started_at)).total_seconds(), 1)
-        _s._thread_record(finished_meta.get("thread_root") or _s._thread_root(finished_meta), "finished", worker_id, data={
-            "status": (result or {}).get("status"), "exit_code": (result or {}).get("exit_code"),
-            "reason": _s.one_line(str((result or {}).get("reason") or ""), 300),
-            "rerouted_to": (result or {}).get("rerouted_to"),
-            "usage": dict(finished_meta.get("usage") or {}),
-            "model_used": finished_meta.get("model_used"),
-            "created_at": finished_meta.get("created_at"),
-            "completed_at": finished_at.isoformat(), "duration_s": duration_s})
+        from workers import spawn as _spawn
+        _spawn._thread_finished(worker_id, meta, result)
     except Exception:
         pass
     try:
@@ -216,7 +207,7 @@ def _thread_root(meta: Dict[str, Any], _depth: int = 0) -> str:
         if not isinstance(meta, dict):
             return str(meta or "")
         try:
-            from thread_state import get_thread_settings
+            from threads.state import get_thread_settings
             iid = str(get_thread_settings(str(meta.get("id") or "")).get("initiator_id") or "")
             if iid:
                 return iid

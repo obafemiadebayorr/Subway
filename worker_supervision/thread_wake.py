@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import os
 import re
@@ -133,6 +134,53 @@ def _park(thread_wid: str, texts: List[str]) -> None:
         _save_pending_locked(pending)
 
 
+
+
+def _permission_hold(thread_wid: str, texts: List[str], provider: str, meta: Dict[str, Any]) -> bool:
+    '''Ask-mode threads: park results behind a HUD card instead of waking headless.
+
+    A CLI print run has no channel back to the HUD, so the provider default would
+    deny the tools or answer on its own. Parking keeps every result until the user
+    allows or denies; the allow path re-enters flush_if_pending(approved=True).
+    '''
+    if not provider or not texts:
+        return False
+    from providers import lines as provider_lines
+    from security import permissions as perms
+    project_dir = str(meta.get('project_dir') or meta.get('cwd') or '')
+    if not provider_lines._ask_mode_holds(provider, thread_wid, project_dir):
+        return False
+    _park(thread_wid, texts)
+    rid = ''
+    for rec in perms._pending_permissions(station=thread_wid):
+        if rec.get('kind') == 'thread_wake':
+            rid = str(rec.get('id') or '')
+            break
+    if not rid:
+        perms.request_permission(
+            {'id': thread_wid, 'role': 'thread', 'provider': provider, 'launched_by': thread_wid,
+             'thread_root': thread_wid, 'permission_mode': 'ask', 'project_dir': project_dir},
+            'thread_wake',
+            detail=f'{provider} wake held in ask mode: {len(texts)} result(s) waiting',
+            extra={'kind': 'thread_wake', 'thread_wid': thread_wid,
+                   'provider': provider, 'title': 'Wake this thread?'},
+        )
+    return True
+
+
+def drop(thread_wid: str) -> int:
+    '''Forget parked wake results (the user denied the hold). Never raises.'''
+    try:
+        with _file_lock():
+            pending = _load_pending_locked()
+            entry = pending.pop(thread_wid, None)
+            _PENDING.pop(thread_wid, None)
+            if entry is not None:
+                _save_pending_locked(pending)
+            return len((entry or {}).get('texts') or [])
+    except Exception:
+        return 0
+
 STUCK_STREAK = 3  # builders in a row with no edits before the thread pauses and tells its launcher
 FRESH_EVERY = 6  # every Nth wake starts a fresh chat primed with the digest, so context stays bounded
 
@@ -144,7 +192,7 @@ def _thread_keys(thread_wid, meta):
 def _digest(thread_wid, meta) -> str:
     """The thread's task board, not its transcript: what a resumed run needs, bounded."""
     try:
-        import thread_tasks
+        from threads import tasks as thread_tasks
         tasks = thread_tasks.list_(thread=set(_thread_keys(thread_wid, meta)))
     except Exception:
         tasks = []
@@ -169,7 +217,7 @@ def is_thread(meta: Dict[str, Any]) -> bool:
     wid = str(meta.get("worker_id") or meta.get("id") or "")
     if wid:
         with contextlib.suppress(Exception):
-            import spawn_thread
+            from threads import spawn as spawn_thread
             reg = spawn_thread.registry()
             if isinstance(reg, dict):
                 for v in reg.values():
@@ -183,7 +231,9 @@ def is_thread(meta: Dict[str, Any]) -> bool:
 def queue(thread_wid: str, child_wid: str, text: str, status: str) -> None:
     try:
         import hud_server.settings_api as settings_api
-        mode = settings_api.value("thread_wake")
+        from core import settings_layers as _settings_layers
+        _eff = _settings_layers.effective("thread_wake", thread_wid)
+        mode = _eff["value"] if _eff["value"] is not None else settings_api.value("thread_wake")
     except Exception:
         mode = "auto"
     if mode == "off":
@@ -194,10 +244,10 @@ def queue(thread_wid: str, child_wid: str, text: str, status: str) -> None:
     if not is_thread(meta):
         return
     tid_m = str(meta.get("thread_id") or "")
-    if tid_m and __import__("spawn_thread").is_closed(tid_m):
+    if tid_m and importlib.import_module("threads.spawn").is_closed(tid_m):
         return
     with contextlib.suppress(Exception):  # N6: one native record per thread (plan/thread-wake-design.md line 10)
-        import spawn_thread
+        from threads import spawn as spawn_thread
         _root = str(meta.get("thread_root") or "")
         _tid = str(meta.get("thread_id") or "") or spawn_thread.adopt_chain(_root if _root.startswith("worker_") else thread_wid)
         if _tid:
@@ -279,7 +329,7 @@ def _on_timer(thread_wid: str) -> None:
         _resume(thread_wid, texts)
 
 
-def flush_if_pending(worker_id: str) -> None:
+def flush_if_pending(worker_id: str, approved: bool = False) -> None:
     meta = _s._load_worker(worker_id) or {}
     current_status = str(meta.get("status") or "")
     active_states = getattr(_s, "ACTIVE_WORKER_STATES", {"running", "starting", "claimed", "assigned", "active"})
@@ -303,10 +353,10 @@ def flush_if_pending(worker_id: str) -> None:
             _save_pending_locked(pending)
 
     if texts:
-        _resume(worker_id, texts)
+        _resume(worker_id, texts, approved=approved)
 
 
-def _resume(thread_wid: str, texts: Optional[List[str]] = None) -> None:
+def _resume(thread_wid: str, texts: Optional[List[str]] = None, approved: bool = False) -> None:
     if texts is None:
         with _file_lock():
             old_timer = _TIMERS.pop(thread_wid, None)
@@ -323,7 +373,7 @@ def _resume(thread_wid: str, texts: Optional[List[str]] = None) -> None:
     meta = _s._load_worker(thread_wid) or {}
     tid_m = str(meta.get("thread_id") or "")
     if tid_m:
-        import spawn_thread
+        from threads import spawn as spawn_thread
         if spawn_thread.is_closed(tid_m):
             return
     status = str(meta.get("status") or "")
@@ -341,7 +391,9 @@ def _resume(thread_wid: str, texts: Optional[List[str]] = None) -> None:
 
     try:
         import hud_server.settings_api as settings_api
-        mode = settings_api.value("thread_wake")
+        from core import settings_layers as _settings_layers
+        _eff = _settings_layers.effective("thread_wake", thread_wid, str(meta.get("project_dir") or meta.get("cwd") or ""))
+        mode = _eff["value"] if _eff["value"] is not None else settings_api.value("thread_wake")
     except Exception:
         mode = "auto"
     if mode == "off":
@@ -356,6 +408,12 @@ def _resume(thread_wid: str, texts: Optional[List[str]] = None) -> None:
                 station_id=thread_wid,
             )
         return
+
+    try:
+        if not approved and _permission_hold(thread_wid, texts, str(meta.get("provider") or ""), meta):
+            return
+    except Exception as e:
+        _s.log(f"thread wake permission hold failed: {e}")
 
     active_states = getattr(_s, "ACTIVE_WORKER_STATES", {"running", "starting", "claimed", "assigned", "active"})
     with _file_lock():  # Claim the run: two supervisors waking it at once must not fork the thread.
@@ -442,7 +500,7 @@ def _resume(thread_wid: str, texts: Optional[List[str]] = None) -> None:
             _save_pending_locked(pending)
 
         with contextlib.suppress(Exception):
-            import spawn_thread
+            from threads import spawn as spawn_thread
             reg = spawn_thread.registry()
             if isinstance(reg, dict):
                 updated = False
@@ -464,7 +522,7 @@ def _resume(thread_wid: str, texts: Optional[List[str]] = None) -> None:
 
 def queue_thread(tid: str) -> None:
     """Debounce delivery of a native thread's inbox; one timer per thread."""
-    import spawn_thread
+    from threads import spawn as spawn_thread
     if spawn_thread.is_closed(tid):
         return
     with _LOCK:
@@ -487,7 +545,7 @@ def cancel_thread(tid: str) -> None:
 def _deliver_safe(tid: str) -> None:
     with _LOCK:
         _TIMERS.pop(tid, None)
-    import spawn_thread
+    from threads import spawn as spawn_thread
     held = list((spawn_thread.registry().get(tid) or {}).get("inbox") or [])
     try:
         _deliver(tid)
@@ -523,7 +581,7 @@ _WEEKLY_HINTS = ("week", "7d", "7-day")
 def _alias(provider: str) -> str:
     p = str(provider or "").strip().lower()
     with contextlib.suppress(Exception):
-        import local_models
+        from models import local as local_models
         return local_models._provider_alias(p)
     return p
 
@@ -742,7 +800,7 @@ def _choose_principal(ent: Dict[str, Any], last: Dict[str, Any], provider: str, 
 
 
 def _record_transfer(tid: str, ent: Dict[str, Any], tr: Dict[str, Any], brief: str) -> None:
-    import spawn_thread
+    from threads import spawn as spawn_thread
     origin = ent.get("transfer_origin") or tr["from"]
 
     def fn(e: Dict[str, Any]) -> None:
@@ -753,7 +811,7 @@ def _record_transfer(tid: str, ent: Dict[str, Any], tr: Dict[str, Any], brief: s
 
     spawn_thread._entry_update(tid, fn)
     with contextlib.suppress(Exception):
-        import threadlog
+        from threads import log as threadlog
         threadlog.record_event(thread_id=tid, kind="principal_transfer",
                                detail={"from": tr["from"], "to": tr["to"], "reason": tr["reason"], "brief": brief[:1200]})
 
@@ -766,7 +824,7 @@ def _handback_offer(tid: str, ent: Dict[str, Any], native: bool = False) -> str:
     prov, _, model = origin.partition("/")
     if not above_floor(prov, model)[0]:
         return ""
-    import spawn_thread
+    from threads import spawn as spawn_thread
     spawn_thread._entry_update(tid, lambda e: e.update(handback_offered=True))
     if native:
         return (f"[HANDBACK] The original principal {origin} is back above the quota floor. "
@@ -778,7 +836,7 @@ def _handback_offer(tid: str, ent: Dict[str, Any], native: bool = False) -> str:
 def _deliver(tid: str) -> str:
     """Hand the inbox to the thread: into its open window if there is one, else resume the same conversation."""
     import re
-    import spawn_thread
+    from threads import spawn as spawn_thread
     ent = (spawn_thread.registry() or {}).get(tid) or {}
     if not ent or spawn_thread.is_closed(tid) or str(ent.get("status") or "") in ("stopped", "rejected"):
         return "closed" if spawn_thread.is_closed(tid) else "missing"

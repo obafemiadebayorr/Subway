@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 GROUPS = ("workers", "tasks", "tokens", "git", "storage", "notifications", "startup", "chats", "hud", "mail", "delegation", "sandbox")
-TYPES = ("bool", "int", "enum", "str", "multi", "dict")
+TYPES = ("bool", "int", "float", "enum", "str", "multi", "dict")
 SCOPES = ("global", "thread")
 
 
@@ -39,6 +39,15 @@ SCHEMA: List[Dict[str, Any]] = [
     _e("thread_rotate_models", "bool", True, "workers", "Rotate models between a thread's wakes", managed=True),
     _e("thread_fresh_every", "int", 6, "workers", "Threads: start a fresh chat from the task board every N wakes (0 = never)", managed=True, min=0, max=100),
     _e("thread_stuck_streak", "int", 3, "workers", "Threads: pause after N builders in a row make no edits (0 = never)", managed=True, min=0, max=20),
+    _e("auto_review_isolated", "bool", False, "workers", "Auto-Reviewer after isolated workers", managed=True,
+       help="Automatically spawn a Reviewer worker after every isolated worker finishes."),
+    _e("auto_resume_after_limit", "bool", False, "workers", "Auto-resume after limit reset", managed=True,
+       help="Automatically schedule a 'Resume after limit reset' cronjob when a provider limit hits 0%."),
+    _e("thread_digest_sidecar", "bool", True, "workers", "Standby thread digest",
+       managed=True, help="Batch worker completions, verdicts, and stalls into one digest per thread instead of per-worker pings."),
+    _e("thread_digest_debounce_sec", "int", 30, "workers", "Digest batch window (seconds)", managed=True, min=0, max=300),
+    _e("thread_digest_tier1_model", "str", "", "workers", "Digest Tier 1 summary model", managed=True,
+       help="Optional cheap model for ambiguity/conflict summaries. Blank keeps 0-token Tier 0 rollups."),
     _e("worker_budget_mode", "enum", "auto", "workers", "Token cap per worker", managed=True,
        choices=["none", "auto", "range"],
        help="none: workers run with no token cap, even if the principal sets one. auto: the principal picks a cap per task (default). range: every worker's token cap is clamped between the two numbers below; a worker spun with no cap gets the upper one."),
@@ -50,6 +59,9 @@ SCHEMA: List[Dict[str, Any]] = [
        help="When a chat's own provider drops to 10% left, a one-shot note wakes that chat a minute after the reset. Off = no automatic resume."),
     _e("tasks_enabled", "bool", True, "tasks", "Task board", managed=True),
     _e("task_auto_archive_days", "int", 7, "tasks", "Auto-archive done tasks after (days)", managed=True, min=0, max=90),
+    _e("thread_primer", "bool", True, "chats", "Give provider apps the thread's context", managed=True,
+       help="When you continue a Subway thread in a provider's own app or IDE, its next prompt gets a short digest of what happened in the HUD and other providers. Off = provider apps see only their own chat."),
+    _e("thread_primer_max_chars", "int", 2000, "chats", "Thread context size (characters)", managed=True, min=300, max=8000),
     _e("tasks_in_chat_panel", "bool", True, "tasks", "Show tasks in the chat panel", managed=True),
     _e("tasks_agents_may_add", "bool", True, "tasks", "Agents may add tasks", managed=True),
     _e("link_default_preset", "enum", "personal", "workers", "Permissions for newly linked stations",
@@ -67,6 +79,9 @@ SCHEMA: List[Dict[str, Any]] = [
     _e("doctor_budget_mode", "enum", "dynamic", "workers", "Doctor budget", managed=True, choices=["fixed", "dynamic"]),
     _e("doctor_budget_tokens", "int", 150000, "workers", "Doctor max tokens (fixed budget)", managed=True, min=20000, max=2000000),
     _e("doctor_model", "str", "", "workers", "Doctor model (empty = pick a cheap one)", managed=True),
+    _e("decision_backend", "enum", "none", "workers", "Decision backend", managed=True, choices=["none", "local", "gemini_decision", "jev"]),
+    _e("decision_min_confidence", "float", 0.7, "workers", "Min confidence", managed=True, min=0.0, max=1.0),
+    _e("decision_auto_act", "bool", False, "workers", "Act on failures automatically", managed=True),
     _e("reroute_avoid_models", "str", "", "workers", "Never reroute to (comma-separated model names or parts, e.g. argon)", managed=True),
     _e("spin_deny_providers", "str", "copilot", "workers", "Agents may not spin these providers (comma-separated)", managed=True),
     _e("spin_deny_models", "str", "gemma4,argon", "workers", "Agents may not spin these models (comma-separated names or parts)", managed=True),
@@ -128,7 +143,7 @@ SCHEMA: List[Dict[str, Any]] = [
     _e("reply_style", "dict", None, "chats", "Reply style", nullable=True, help="Own handler: hud_server/data.py _get_reply_style_settings"),
     _e("wake_rules", "dict", None, "chats", "Wake rules", nullable=True, help="Own handler: wake_driver.py"),
     _e("wake_rules_by_provider", "dict", None, "chats", "Wake rules per provider", nullable=True, help="Own handler: wake_driver.py"),
-    _e("governor", "dict", None, "workers", "Per-turn tool-call governor", nullable=True, help="Own handler: governor.py"),
+    _e("models.governor", "dict", None, "workers", "Per-turn tool-call governor", nullable=True, help="Own handler: governor.py"),
     _e("budgets", "dict", None, "workers", "Per-provider budgets", nullable=True, help="Own handler: cli_tools"),
     _e("model_prices", "dict", None, "workers", "Model price overrides", nullable=True, help="Own handler: composer_context.py"),
     _e("hud_autostart", "bool", True, "startup", "Start the HUD automatically", managed=True),
@@ -154,16 +169,16 @@ SCHEMA: List[Dict[str, Any]] = [
     _e("hub_browser_visible", "bool", False, "chats", "Show the browser for lent DevTools", managed=True,
        help="Off: lent Chrome DevTools runs headless. On: the browser window is visible"),
     _e("headless_deepai", "bool", False, "chats", "DeepAI models in HUD-started chats", managed=True,
-       help="off (default): chats the HUD starts itself cannot use DeepAI-app-managed models — they fail with the reason (the bare pi CLI has no deepai provider). on: HUD-started pi chats may use DeepAI models through the app's own local proxy, billed exactly like in-app chats; fails loudly when the app (and its proxy) is closed. Billing semantics are the app's; this toggle only allows using the same path."),
+       help="off (default): HUD-started pi chats reach DeepAI models through bin/pi-deep's own lane shim (your pi config key — the same path a terminal pi-deep run takes), or fail loudly with the reason when that wrapper is unavailable (the bare pi CLI has no deepai provider). on: also borrow the DeepAI app's env snapshot and local proxy, billed exactly like in-app chats; fails loudly when the app (and its proxy) is closed."),
     _e("mail_slow_check_seconds", "int", 30, "chats", "Re-check for file-change and chat-idle triggers while one is waiting (seconds)", managed=True, min=5, max=600),
     # delegation (multi = a non-empty list drawn from choices)
     _e("delegation.shapes", "multi", ["star", "bus", "pipeline", "tree", "ring", "mesh", "hybrid", "adaptive"], "delegation", "Allowed delegation shapes",
        managed=True, choices=["star", "bus", "pipeline", "tree", "ring", "mesh", "hybrid", "adaptive"]),
-    _e("iteration.threshold_pct", "int", 85, "delegation", "Goal threshold (percent)", managed=True, min=1, max=100),
-    _e("iteration.max_rounds", "int", 4, "delegation", "Max rounds (0 = no limit)", managed=True, min=0, max=20),
-    _e("iteration.stall_rounds", "int", 2, "delegation", "Stop after rounds without gain (0 = never)", managed=True, min=0, max=10),
-    _e("iteration.round_seconds", "int", 600, "delegation", "Seconds per round (0 = no cap)", managed=True, min=0, max=7200),
-    _e("iteration.round_tokens", "int", 350000, "delegation", "Tokens per round (0 = no cap)", managed=True, min=0, max=5000000),
+    _e("workers.iteration.threshold_pct", "int", 85, "delegation", "Goal threshold (percent)", managed=True, min=1, max=100),
+    _e("workers.iteration.max_rounds", "int", 4, "delegation", "Max rounds (0 = no limit)", managed=True, min=0, max=20),
+    _e("workers.iteration.stall_rounds", "int", 2, "delegation", "Stop after rounds without gain (0 = never)", managed=True, min=0, max=10),
+    _e("workers.iteration.round_seconds", "int", 600, "delegation", "Seconds per round (0 = no cap)", managed=True, min=0, max=7200),
+    _e("workers.iteration.round_tokens", "int", 350000, "delegation", "Tokens per round (0 = no cap)", managed=True, min=0, max=5000000),
     # mail
     _e("mail.mode", "enum", "fast", "mail", "Delivery mode for direct notes", managed=True, choices=["normal", "fast"]),
     _e("mail.wake_offline", "enum", "ask", "mail", "Offline behaviour", managed=True, choices=["off", "ask", "on"]),
@@ -176,11 +191,11 @@ SCHEMA: List[Dict[str, Any]] = [
     _e("mail.mute", "bool", False, "mail", "Mute this thread's mailbox (queue only)", scope="thread", managed=False),
     _e("mail.muted_senders", "str", "", "mail", "Comma-separated station ids that are never woken", managed=True),
     # sandbox
-    _e("sandbox.exec_default", "enum", "os", "sandbox", "Default execution sandbox", managed=True, choices=["off", "worktree", "os", "vm"]),
-    _e("sandbox.net_default", "enum", "off", "sandbox", "Default sandbox network policy", managed=True, choices=["off", "allowlist", "open"]),
-    _e("sandbox.allow_domains", "str", "pypi.org,registry.npmjs.org,api.github.com", "sandbox", "Comma-separated domains allowed in allowlist mode", managed=True),
-    _e("sandbox.unsandboxed_fallback", "bool", False, "sandbox", "Allow permission-prompted fallback outside sandbox", managed=True),
-    _e("sandbox.state_mode", "enum", "live", "sandbox", "Thread state mode (live or dry_run playground)", scope="thread", choices=["live", "dry_run"]),
+    _e("security.sandbox.exec_default", "enum", "os", "sandbox", "Default execution sandbox", managed=True, choices=["off", "worktree", "os", "vm"]),
+    _e("security.sandbox.net_default", "enum", "off", "sandbox", "Default sandbox network policy", managed=True, choices=["off", "allowlist", "open"]),
+    _e("security.sandbox.allow_domains", "str", "pypi.org,registry.npmjs.org,api.github.com", "sandbox", "Comma-separated domains allowed in allowlist mode", managed=True),
+    _e("security.sandbox.unsandboxed_fallback", "bool", False, "sandbox", "Allow permission-prompted fallback outside sandbox", managed=True),
+    _e("security.sandbox.state_mode", "enum", "live", "sandbox", "Thread state mode (live or dry_run playground)", scope="thread", choices=["live", "dry_run"]),
 ]
 
 _BY_KEY: Dict[str, Dict[str, Any]] = {s["key"]: s for s in SCHEMA}

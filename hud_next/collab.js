@@ -3,7 +3,7 @@
    Mobile first: base = phone, 768px = tablet, 1200px = desktop. */
 
 const ROUTE = "collab";
-import { api } from "/hud/lib.js";
+import { api } from "./lib.js";
 import { securityTab, SECCSS } from "./collab_security.js";
 /* Prototype toast: lib.js notifications need the HUD stylesheet, which the prototype does not load. */
 function toast(msg) {

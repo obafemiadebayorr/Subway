@@ -78,8 +78,10 @@
     }
 
     let durationMs = block.duration_ms;
-    if (durationMs == null && block.started_ts != null && block.ended_ts != null) {
-      durationMs = block.ended_ts - block.started_ts;
+    const startedAt = block.started_ts ?? block.started_at;
+    const endedAt = block.ended_ts ?? block.ended_at;
+    if (durationMs == null && startedAt != null && endedAt != null) {
+      durationMs = endedAt - startedAt;
     }
 
     if (isLive) {
@@ -314,6 +316,148 @@
       el.appendChild(restoreBtn);
     }
 
+    return el;
+  }
+
+  /* A compaction boundary: a quiet horizontal rule with a one-line label, no card frame. When the
+     provider attached a compaction summary, the rule becomes a collapsible notice holding it. */
+  function renderCompactBlock(ev, opts) {
+    const block = ev?.block || {};
+    const summaryText = String(block.summary || block.text || "").trim();
+    const el = document.createElement(summaryText ? "details" : "section");
+    applyClasses(el, ["blk-compact", "blk-compact-divider", "blk-settled"]);
+    if (ev?.id) el.dataset.eventId = String(ev.id);
+    el.dataset.blockType = "compact";
+    if (ev?.seq != null) el.dataset.seq = String(ev.seq);
+    if (el.setAttribute) {
+      el.setAttribute("role", summaryText ? "group" : "separator");
+      el.setAttribute("aria-label", "Compaction boundary");
+    }
+
+    const head = summaryText ? document.createElement("summary") : el;
+    if (summaryText) {
+      applyClasses(head, ["blk-compact-sum"]);
+      el.appendChild(head);
+    }
+    head.setAttribute?.("style",
+      "display:flex;align-items:center;gap:10px;margin:12px 0;color:var(--muted);" +
+      "font-size:11px;letter-spacing:0.04em;text-transform:uppercase;list-style:none;");
+
+    const rule = (side) => {
+      const r = document.createElement("span");
+      applyClasses(r, ["blk-compact-rule"]);
+      if (side) r.dataset.side = side;
+      r.setAttribute?.("aria-hidden", "true");
+      r.setAttribute?.("style", "flex:1;height:0;border-top:1px solid var(--hair);");
+      return r;
+    };
+    head.appendChild(rule("start"));
+
+    const label = document.createElement("span");
+    applyClasses(label, ["blk-compact-label"]);
+    const trigger = block.subtype || block.trigger || block.reason || block.kind || "";
+    label.textContent = trigger ? "Context compacted · " + String(trigger) : "Context compacted";
+    head.appendChild(label);
+    head.appendChild(rule("end"));
+
+    if (summaryText) {
+      const body = document.createElement("div");
+      applyClasses(body, ["blk-compact-body", "blk-tool-body"]);
+      if (typeof opts?.renderMarkdown === "function") body.innerHTML = opts.renderMarkdown(summaryText);
+      else body.textContent = summaryText;
+      el.appendChild(body);
+      el.open = false;
+    }
+    return el;
+  }
+
+  /* A provider's continuation summary: collapsed by default, body readable when opened. */
+  function renderSummaryBlock(ev, opts) {
+    const block = ev?.block || {};
+    const text = String(block.text || block.summary || block.content || block.message || "");
+    const el = document.createElement("details");
+    applyClasses(el, ["blk-card", "blk-summary", "rail-track", "blk-settled"]);
+    if (ev?.id) el.dataset.eventId = String(ev.id);
+    el.dataset.blockType = "summary";
+    if (ev?.seq != null) el.dataset.seq = String(ev.seq);
+
+    const summary = document.createElement("summary");
+    applyClasses(summary, ["blk-tool-summary"]);
+    const nameEl = document.createElement("span");
+    applyClasses(nameEl, ["blk-tool-name"]);
+    nameEl.textContent = String(block.title || "Summary");
+    summary.appendChild(nameEl);
+    if (text) {
+      const descEl = document.createElement("span");
+      applyClasses(descEl, ["blk-tool-desc"]);
+      descEl.textContent = text.replace(/\s+/g, " ").trim().slice(0, 120);
+      summary.appendChild(descEl);
+    }
+    el.appendChild(summary);
+
+    if (text) {
+      const body = document.createElement("div");
+      applyClasses(body, ["blk-tool-body", "blk-summary-body"]);
+      if (typeof opts?.renderMarkdown === "function") body.innerHTML = opts.renderMarkdown(text);
+      else body.textContent = text;
+      el.appendChild(body);
+    }
+    el.open = false;
+    return el;
+  }
+
+  /* A spawned child thread: id, title and status at a glance. */
+  function renderChildThreadBlock(ev) {
+    const block = ev?.block || {};
+    const threadId = String(block.thread_id || block.thread || block.id || "");
+    const title = String(block.title || block.name || block.role || "Child thread");
+    const status = String(block.status || "").toLowerCase();
+    const el = document.createElement("section");
+    applyClasses(el, ["blk-card", "blk-thread-spawn", "blk-child-thread", "rail-track", "blk-settled"]);
+    if (ev?.id) el.dataset.eventId = String(ev.id);
+    el.dataset.blockType = "child_thread";
+    if (ev?.seq != null) el.dataset.seq = String(ev.seq);
+    if (threadId) el.dataset.threadId = threadId;
+
+    const header = document.createElement("div");
+    applyClasses(header, ["blk-worker-header", "blk-thread-spawn-header"]);
+
+    const pill = document.createElement("span");
+    applyClasses(pill, ["blk-pill-badge"]);
+    pill.textContent = "thread";
+    header.appendChild(pill);
+
+    const titleEl = document.createElement("span");
+    applyClasses(titleEl, ["blk-pill-title"]);
+    titleEl.textContent = title;
+    header.appendChild(titleEl);
+
+    if (threadId) {
+      const idEl = document.createElement("code");
+      applyClasses(idEl, ["blk-thread-id"]);
+      idEl.textContent = threadId;
+      idEl.title = threadId;
+      header.appendChild(idEl);
+    }
+
+    if (status) {
+      const chip = document.createElement("span");
+      const tone = /^(error|failed|fail|cancelled|stopped)$/.test(status) ? "err"
+        : /^(done|complete|completed|success|closed)$/.test(status) ? "ok"
+          : /^(running|live|active|working)$/.test(status) ? "live" : "warn";
+      applyClasses(chip, ["blk-status-chip", "blk-status-" + tone]);
+      chip.textContent = status.replace(/[_-]+/g, " ");
+      header.appendChild(chip);
+    }
+    el.appendChild(header);
+
+    const bodyText = String(block.prompt || block.task || block.text || "");
+    if (bodyText) {
+      const body = document.createElement("div");
+      applyClasses(body, ["blk-pill-body"]);
+      body.textContent = bodyText;
+      el.appendChild(body);
+    }
     return el;
   }
 

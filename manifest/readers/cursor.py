@@ -12,12 +12,15 @@ import json
 import math
 import os
 import sqlite3
+
+from manifest.readers._sqlite import open_ro
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from manifest.envelope import ManifestEvent, make_envelope
 
 PROVIDER_ID: str = Path(__file__).stem
+READER_VERSION = 1
 
 
 def _normalize_ts(raw: Any) -> float:
@@ -111,6 +114,26 @@ def _blocks_for(bubble, model):
     return blocks
 
 
+def _is_user_bubble(bubble) -> bool:
+    """True for a Cursor user bubble: numeric type 1 (Cursor's own marker), a
+    string type containing 'user', or an explicit role. Assistant (type 2) and
+    unknown types are not user bubbles."""
+    if not isinstance(bubble, Mapping):
+        return False
+    typ = bubble.get("type")
+    if isinstance(typ, bool):
+        return False
+    if isinstance(typ, (int, float)):
+        return typ == 1
+    s = str(typ if typ is not None else "").strip().lower()
+    if s in ("user", "human", "1"):
+        return True
+    if "user" in s:
+        return True
+    role = str(bubble.get("role") or "").strip().lower()
+    return role in ("user", "human")
+
+
 def bubble_to_events(bubble, *, thread, composer_id="", bubble_id="", provider=PROVIDER_ID, era=0, model=""):
     ts = 0.0
     if bubble.get("createdAt") is not None:
@@ -124,6 +147,24 @@ def bubble_to_events(bubble, *, thread, composer_id="", bubble_id="", provider=P
         if t > 0 and ts == 0:
             ts = t
     blocks = _blocks_for(bubble, model)
+    # Render user bubbles on the user side and assistant bubbles on the agent side.
+    role = "user" if _is_user_bubble(bubble) else "assistant"
+    # The HUD appends the files it attached to the prompt text; emit them as
+    # attachments, or a pasted screenshot arrives as a wall of paths and no image.
+    if role == "user":
+        from manifest import attach_section
+        expanded: list[dict[str, Any]] = []
+        for blk in blocks:
+            if blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                body, atts = attach_section.split(blk["text"])
+                if atts:
+                    if body.strip():
+                        expanded.append({**blk, "text": body})
+                    for _path, _name in atts:
+                        expanded.append(attach_section.block(_path, thread))
+                    continue
+            expanded.append(blk)
+        blocks = expanded
     events = []
     for i, b in enumerate(blocks):
         ev = make_envelope(
@@ -135,6 +176,7 @@ def bubble_to_events(bubble, *, thread, composer_id="", bubble_id="", provider=P
             model=model,
             ts=ts if ts > 0 else None,
             origin="native",
+            role=role,
             validate=True,
         )
         events.append(ev)
@@ -165,10 +207,7 @@ def read_new_bubbles(db_path, *, composer_id=None, thread="", cursor=None, provi
     cursor = dict(cursor or {})
 
     def _open():
-        try:
-            return sqlite3.connect(f"file:{os.fspath(db_path)}?mode=ro", uri=True)
-        except Exception:
-            return sqlite3.connect(f"file:{os.fspath(db_path)}?immutable=1", uri=True)
+        return open_ro(db_path)
 
     def _composer_model(cur, cid):
         try:

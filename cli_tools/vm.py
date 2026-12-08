@@ -5,7 +5,7 @@ import argparse
 import sys
 from typing import List, Optional
 
-import vm_station
+from system import vm_station
 
 
 def _parser() -> argparse.ArgumentParser:

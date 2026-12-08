@@ -9,6 +9,7 @@ from typing import Any, Iterable, Mapping
 from manifest.envelope import ManifestEvent, make_envelope
 
 PROVIDER_ID = Path(__file__).stem
+READER_VERSION = 2
 COCOA_EPOCH_OFFSET = 978307200
 MAX_RECORD_BYTES = 256 * 1024
 SEGB_MAGIC = b"SEGB"
@@ -442,6 +443,25 @@ def record_to_events(
         text = "" if text is None else str(text)
     if text == "" and not record.get("emit_empty", False):
         return events
+    # The HUD appends the files it attached to the prompt text; emit them as
+    # attachments, or a pasted screenshot arrives as a wall of paths and no image.
+    if role == "user":
+        from manifest import attach_section
+        body, atts = attach_section.split(text)
+        if atts:
+            confidence = record.get("confidence")
+            if body.strip():
+                tblock: dict[str, Any] = {"type": "text", "text": body}
+                if isinstance(confidence, str) and confidence:
+                    tblock["confidence"] = confidence
+                _emit(events, base=base, part=part, thread=thread, provider=provider, era=era,
+                      role=role, block=tblock, model=current_model)
+                part += 1
+            for _path, _name in atts:
+                _emit(events, base=base, part=part, thread=thread, provider=provider, era=era,
+                      role=role, block=attach_section.block(_path, thread), model=current_model)
+                part += 1
+            return events
     block: dict[str, Any] = {"type": "text", "text": text}
     confidence = record.get("confidence")
     if isinstance(confidence, str) and confidence:
@@ -538,7 +558,7 @@ def _load_siri_events(index_path: Path, stream_dir: Path, *, min_event_ts: float
             ts_f = float(row.get("eventTimestamp") or 0.0)
         except Exception:
             ts_f = 0.0
-        if ts_f <= min_event_ts:
+        if ts_f < min_event_ts:
             continue
         sid = _session_id_hex(row.get("sessionId"))
         if sid not in sessions:
@@ -610,9 +630,16 @@ def read_new_bytes(
         last_event_ts = float(cur.get("last_event_ts", 0.0) or 0.0)
     except Exception:
         last_event_ts = 0.0
+    has_last_event_keys = "last_event_keys" in cur
+    last_event_keys = {
+        str(key) for key in cur.get("last_event_keys", [])
+    } if isinstance(cur.get("last_event_keys", []), (list, tuple, set)) else set()
+    initial_cursor: dict[str, Any] = {"last_event_ts": last_event_ts}
+    if has_last_event_keys:
+        initial_cursor["last_event_keys"] = sorted(last_event_keys)
 
     if not _is_macos():
-        return [], {"last_event_ts": last_event_ts}
+        return [], initial_cursor
 
     index_path = _index_path_from_env()
     stream_dir = _stream_dir_from_env()
@@ -631,23 +658,29 @@ def read_new_bytes(
 
     try:
         if not index_path.exists() or not stream_dir.exists():
-            return [], {"last_event_ts": last_event_ts}
+            return [], initial_cursor
     except (PermissionError, OSError):
-        return [], {"last_event_ts": last_event_ts}
+        return [], initial_cursor
 
     decoded = _load_siri_events(index_path, stream_dir, min_event_ts=last_event_ts)
     if not decoded:
-        return [], {"last_event_ts": last_event_ts}
+        return [], initial_cursor
 
     events: list[ManifestEvent] = []
     new_last_ts = last_event_ts
+    new_last_keys = set(last_event_keys)
+    include_last_event_keys = has_last_event_keys
     for ev in decoded:
         ev_ts = float(ev.get("event_ts", 0.0) or 0.0)
-        if ev_ts <= last_event_ts:
-            continue
         ev_sid = str(ev.get("session_id", "") or "")
         ev_order = int(ev.get("order", 0) or 0)
-        base = f"{ev_sid}:{ev_order}:{int(ev_ts * 1000)}"
+        key = f"{ev_sid}:{ev_order}:{int(ev_ts * 1000)}"
+        if ev_ts < last_event_ts or (
+            ev_ts == last_event_ts
+            and (not has_last_event_keys or key in last_event_keys)
+        ):
+            continue
+        base = key
         block: dict[str, Any] = {"type": "text", "text": ev["text"], "confidence": ev.get("confidence", "heuristic")}
         _emit(
             events,
@@ -661,6 +694,10 @@ def read_new_bytes(
         )
         if ev_ts > new_last_ts:
             new_last_ts = ev_ts
+            new_last_keys = {key}
+            include_last_event_keys = True
+        elif ev_ts == new_last_ts:
+            new_last_keys.add(key)
 
     if sync_tasks is None:
         sync_tasks = os.environ.get("SUBWAY_SIRI_TASK_SYNC", "").strip().lower() in ("1", "true", "yes")
@@ -672,4 +709,7 @@ def read_new_bytes(
         except Exception:
             pass
 
-    return events, {"last_event_ts": new_last_ts}
+    new_cursor: dict[str, Any] = {"last_event_ts": new_last_ts}
+    if include_last_event_keys:
+        new_cursor["last_event_keys"] = sorted(new_last_keys)
+    return events, new_cursor

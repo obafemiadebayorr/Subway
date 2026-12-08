@@ -8,6 +8,7 @@ from typing import Any, Mapping
 from manifest.envelope import ManifestEvent, make_envelope
 
 PROVIDER_ID = Path(__file__).stem
+READER_VERSION = 1
 
 
 def _content_text(content: Any) -> str:
@@ -100,19 +101,37 @@ def record_to_events(
 
     # user message from prompt
     if isinstance(prompt, str):
-        if prompt != "":
-            _emit(
-                events,
-                base=base,
-                part=part,
-                thread=thread,
-                provider=provider,
-                era=era,
-                role="user",
-                block={"type": "text", "text": prompt},
-                model=current_model,
-            )
-            part += 1
+        # The HUD appends the files it attached to the prompt text; emit them as
+        # attachments, or a pasted screenshot arrives as a wall of paths and no image.
+        from manifest import attach_section
+        body, atts = attach_section.split(prompt)
+        if atts:
+            if body.strip():
+                _emit(
+                    events,
+                    base=base,
+                    part=part,
+                    thread=thread,
+                    provider=provider,
+                    era=era,
+                    role="user",
+                    block={"type": "text", "text": body},
+                    model=current_model,
+                )
+                part += 1
+            for _path, _name in atts:
+                _emit(
+                    events,
+                    base=base,
+                    part=part,
+                    thread=thread,
+                    provider=provider,
+                    era=era,
+                    role="user",
+                    block=attach_section.block(_path, thread),
+                    model=current_model,
+                )
+                part += 1
         else:
             _emit(
                 events,

@@ -11,6 +11,7 @@ Source sessions are only ever read.
 
 import copy
 import json
+import contextlib
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any
 
 from transplant import ir, probe, registry, writer
 
@@ -37,6 +39,7 @@ MIN_K, MAX_K, DEFAULT_K = 5, 20, 12
 CHARS_PER_TOKEN = 4
 CHARS_PER_EXCHANGE = 1500
 CONTEXT_SHARE = 0.25
+DEFAULT_CONTEXT_TOKENS = 128000 # unmapped provider (primer): no adapter to ask, so bound at the swap default
 EARLY_EXIT_SECONDS = 2.0
 PROBE_RETRY_SECONDS = 3600
 DELTA_MAX_CHARS = 24000
@@ -141,10 +144,18 @@ def _load():
 def _save(data):
     path = _conv_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, ensure_ascii=False)
-    os.replace(tmp, path)
+    # One temp file per writer: the HUD, the MCP server and run wrappers all save
+    # here, and a shared ".tmp" let two of them interleave into a corrupt file that
+    # then read back as "no conversations" (segment events landed outside their thread).
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     with _lock:
         _conv_cache["sig"] = _file_sig(path)
         _conv_cache["data"] = copy.deepcopy(data)
@@ -226,6 +237,38 @@ def current_segment(rec):
     segs = rec.get("segments") or []
     i = rec.get("current", len(segs) - 1)
     return segs[i] if 0 <= i < len(segs) else (segs[-1] if segs else None)
+
+
+def routing_state():
+    """Read-only: pointers that disagree with the current segment, and runs still pending.
+
+    Both provider-swap incident classes leave their mark here and nowhere else: a
+    stale `current_provider` silently rerouted a plain send, and a `pending_run`
+    that never cleared kept a segment marked as awaiting forever. This reports
+    them without touching either store.
+    """
+    data = _load()
+    out = {"mismatched": [], "pending": []}
+    now = time.time()
+    for root, rec in (data.get("conversations") or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        seg = current_segment(rec) or {}
+        cur = str(seg.get("provider") or "").lower()
+        ptr = str(rec.get("current_provider") or "").lower()
+        if cur and ptr and cur != ptr:
+            out["mismatched"].append({"thread": str(root), "pointer": ptr, "current": cur})
+        for s in rec.get("segments") or []:
+            pr = s.get("pending_run") if isinstance(s, dict) else None
+            if not isinstance(pr, dict) or not pr:
+                continue
+            try:
+                age = max(0.0, now - float(pr.get("ts") or now))
+            except Exception:
+                age = 0.0
+            out["pending"].append({"thread": str(root), "session": str(s.get("session_id") or ""),
+                                   "provider": str(s.get("provider") or ""), "age_s": int(age)})
+    return out
 
 
 def segment_for(rec, provider):
@@ -365,6 +408,25 @@ def note_sent(root, session_id, text, log_path, offset=0):
                 return
 
 
+def set_segment_model(root: str, session_id: str, model: str = "", effort: str = "") -> Optional[dict]:
+    """Remember the model/effort a segment is currently running on (provenance for swaps)."""
+    with _lock:
+        data = _load()
+        rec = data["conversations"].get(root)
+        if not rec:
+            return None
+        sid = _norm_id(session_id)
+        for seg in rec.get("segments") or []:
+            if seg.get("session_id") == sid:
+                if model:
+                    seg["model"] = str(model)
+                if effort:
+                    seg["effort"] = str(effort)
+                _save(data)
+                return seg
+    return None
+
+
 def pending_run(seg):
     """The run launched into this segment and not yet cleared, or None."""
     run = (seg or {}).get("pending_run")
@@ -388,6 +450,22 @@ def clear_pending_run(root, session_id):
 def budget(adapter, model="", turns=DEFAULT_K):
     """(k exchanges, char budget): k = clamp(5, 20, min(turns, what 25% of the context fits))."""
     chars = int(adapter.context_tokens(model) * CONTEXT_SHARE * CHARS_PER_TOKEN)
+    fit = max(MIN_K, chars // CHARS_PER_EXCHANGE)
+    want = int(turns) if turns else DEFAULT_K
+    return max(MIN_K, min(MAX_K, want, fit)), chars
+
+
+def hop_budget(provider, model="", turns=DEFAULT_K, full=False):
+    """(k exchanges, chars) for a context bridge into provider.
+
+    Same turn rules as budget() (k = clamp(5, 20, user's turns)), but the char budget follows the
+    target's own window (25%, 80% in full mode) rather than the flat DELTA_MAX_CHARS digest cap:
+    a bridge that carries the transcript needs room for turns, not only decisions. An unmapped
+    provider has no adapter to ask, so it falls back to DEFAULT_CONTEXT_TOKENS and stays bounded."""
+    adapter = registry.for_provider(provider)
+    ctx = adapter.context_tokens(model) if adapter is not None else DEFAULT_CONTEXT_TOKENS
+    share = FULL_SHARE if full else CONTEXT_SHARE
+    chars = int(ctx * share * CHARS_PER_TOKEN)
     fit = max(MIN_K, chars // CHARS_PER_EXCHANGE)
     want = int(turns) if turns else DEFAULT_K
     return max(MIN_K, min(MAX_K, want, fit)), chars
@@ -450,7 +528,7 @@ def _launch(argv, cwd, log_path):
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "DETACHED_PROCESS", 0)
     else:
         kwargs["start_new_session"] = True
-    from subway_env import headless_env
+    from core.subway_env import headless_env
     env = headless_env()
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env["PYTHONPATH"] = repo + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -497,13 +575,71 @@ def _align_utf8(raw: bytes) -> bytes:
     return raw
 
 
+def _drain_after(prev: Any, adapter: Any, ref: str, qsid: str, binary: str, cwd: str,
+                 model: str = "", effort: str = "", launcher: Any = None, thread_root: str = "") -> None:
+    """Deliver the texts queued behind a running resume turn once it finishes.
+
+    Mirrors providers.lines._wait_and_drain so a queued send reaches the same transcript
+    bookkeeping (note_sent) the synchronous path would have used."""
+    def _run() -> None:
+        try:
+            prev.wait()
+        except Exception:
+            pass
+        try:
+            from chat import queue as chat_queue
+            texts = chat_queue.take_all(adapter.id, qsid)
+        except Exception:
+            return
+        if not texts:
+            return
+        joined = "\n\n---\n\n".join(texts)
+        try:
+            from providers import lines as _fl
+            _fl.send_to_chat(str(thread_root or qsid), joined, source=adapter.id,
+                             project_dir=cwd, model=model, effort=effort)
+            return
+        except Exception:
+            pass
+        try:
+            resume(adapter, ref, joined, binary=binary, cwd=cwd, model=model, effort=effort,
+                   launcher=launcher, thread_root=thread_root)
+        except Exception:
+            pass
+    threading.Thread(target=_run, daemon=True, name="subway-engine-queue-drain").start()
+
+
 def resume(adapter, ref, text, *, binary, cwd, model="", effort="", launcher=None, thread_root: str = ""):
     """Run the adapter's resume argv for an existing session, detached."""
     key = "%s:%s" % (adapter.id, ref)
     prev = _runs.get(key)
     if prev is not None and prev.poll() is None:
-        return False, "still replying to the previous message", {"pid": prev.pid}
+        # A resumed CLI cannot take two turns at once. Queue the text exactly like the
+        # headless path does (providers.lines._continue_headless) so the HUD send is not
+        # dropped; the watcher delivers it as soon as this turn finishes.
+        from chat import queue as chat_queue
+        qsid = key.split(":", 1)[-1]
+        try:
+            chat_queue.put(adapter.id, qsid, text)
+        except Exception:
+            return False, "still replying to the previous message", {"pid": prev.pid}
+        _drain_after(prev, adapter, ref, qsid, binary, cwd, model, effort, launcher, thread_root)
+        return True, "queued", {"pid": prev.pid, "queued": chat_queue.pending(adapter.id, qsid)}
     argv = adapter.resume_argv(binary, ref, text, model=model, effort=effort)
+    # The adapter data knows the CLI shape but not Subway's permission mode. A resumed session
+    # is still unattended, so carry the same flags the native launch gets; the adapter already
+    # appends model/effort flags after the prompt, so trailing flags are the proven shape here.
+    # This is the discovered/adopted-session path: without it a handed-off map provider fell
+    # back to its own approval default while the HUD mode said otherwise.
+    try:
+        from providers import lines as _fl # lazy: providers.lines imports this module
+        # The adapter data knows the CLI shape but not Subway's permission mode, and the
+        # native builder is where that mode becomes flags. Reuse it so a resumed (discovered
+        # or adopted) session obeys the same mode as a freshly launched one.
+        extra = _fl._headless_mode_args(adapter.id, str(ref))
+        argv = _fl._attach_headless_flags(adapter.id, list(argv), text, extra)
+    except Exception:
+        pass
     streaming_ids = set(_PROVIDER_DATA.get("streaming_ids") or [])
     sid_str = os.path.basename(str(ref))
     if adapter.id in streaming_ids:
@@ -517,7 +653,7 @@ def resume(adapter, ref, text, *, binary, cwd, model="", effort="", launcher=Non
     if proc is not None:
         _runs[key] = proc
         try:
-            import provider_lines as _fl
+            from providers import lines as _fl
             with _fl._headless_lock:
                 _fl._headless_runs[key] = proc
                 _fl._record_headless_meta(key, proc, log_path, info.get("offset") or 0, text)
@@ -629,13 +765,22 @@ def unwrap_seed(text):
     return s[j + 2:].strip() if j > 0 else ""
 
 
-def delta_text(turns, max_chars=DELTA_MAX_CHARS):
-    """Plain text of IR turns, newest kept when over budget."""
+def _delta_blocks(turns):
     blocks = []
     for t in turns:
         body = writer.render_assistant_text(t) if t.get("role") == "assistant" else unwrap_seed(t.get("text") or "")
         if body.strip():
             blocks.append("%s: %s" % ("User" if t.get("role") == "user" else "Assistant", body.strip()))
+    return blocks
+
+
+def delta_parts(turns, max_chars=DELTA_MAX_CHARS):
+    """(text, full_chars): newest-kept delta text and its size before the clip.
+
+    A caller can compare full_chars with max_chars to say when a hop dropped older turns,
+    instead of letting a large interlude shrink silently."""
+    blocks = _delta_blocks(turns)
+    full = sum(len(b) for b in blocks)
     out = []
     total = 0
     for b in reversed(blocks):
@@ -643,7 +788,12 @@ def delta_text(turns, max_chars=DELTA_MAX_CHARS):
             break
         out.append(b)
         total += len(b)
-    return "\n\n".join(reversed(out))
+    return "\n\n".join(reversed(out)), full
+
+
+def delta_text(turns, max_chars=DELTA_MAX_CHARS):
+    """Plain text of IR turns, newest kept when over budget."""
+    return delta_parts(turns, max_chars=max_chars)[0]
 
 
 def turns_since(chat, since):
@@ -763,7 +913,7 @@ def transplant(chat, to_provider, text, *, model="", effort="", project_dir="", 
     }
     if root:
         add_segment(root, adapter.id, result["session_id"], ref, TRANSPLANT, path=result["path"],
-                    exchanges=n, cwd=cwd)
+                    exchanges=n, cwd=cwd, model=model, effort=effort)
         if run_ok:
             note_sent(root, result["session_id"], text, info.get("log", ""), info.get("offset", 0))
     return out
@@ -866,7 +1016,7 @@ def take_cut_notice(chat_id):
     serialized on disk: whichever path arrives first consumes the notice.
     """
     try:
-        from store import _state_lock
+        from core.store import _state_lock
         lock = _state_lock("cut_notice")
     except Exception:
         lock = _lock
@@ -887,7 +1037,8 @@ def take_cut_notice(chat_id):
             pass
         mark_cut_sent(chat_id, hidden)
         return ("[The user reverted this conversation. Disregard every message after this one: "
-                f"\u00ab{last}\u00bb. Code changes made since are not undone.]")
+                f"\u00ab{last}\u00bb. Code changes made since are not undone. "
+                "A clean reverted session for this chat is available in the HUD.]")
 
 
 def fork_conversation(chat_id, tid, provider):

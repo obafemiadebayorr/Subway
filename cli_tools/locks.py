@@ -160,7 +160,7 @@ def t_claim_file(filepath: str, holder: str = "", duration_seconds: int = 300, p
 
     head = _s._git_head(path)
     try:
-        import peers as _peers
+        from network import peers as _peers
         remote = _peers.remote_claim_conflict(path, holder)
     except Exception:
         remote = ""

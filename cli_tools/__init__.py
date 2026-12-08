@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 
 import terminals
 import threads
-import mcp_tasks
+from mcp import tasks as mcp_tasks
 
 import server as _s
 sys.modules.setdefault("server", sys.modules[__name__])  # one module object when run as a script
@@ -68,7 +68,7 @@ def _t_collect_reports_impl(track: str = "main", wait: bool = False) -> str:
         while time.time() < deadline and any(m.get("status") in ("running", "stopping") for m in on_track()):
             rem = min(1.0, max(0.05, deadline - time.time()))
             try:
-                import permissions as _perm
+                import security.permissions as _perm
                 _perm.wait_for_activity(timeout=rem)
             except Exception:
                 time.sleep(rem)
@@ -587,7 +587,7 @@ def hook_precompact(event: Dict[str, Any]) -> None:
 
     if sid:
         try:
-            import guard as _guard
+            import security.guard as _guard
             _, _, _, read_budget = _guard._principal_settings()
             if _guard.resolve_read_reset(read_budget, "claude") == "compaction":
                 _guard.reset_principal_reads(sid)
@@ -615,7 +615,7 @@ def run_hook_session() -> int:
         sid = str(event.get("session_id") or "")
         if not sid:
             return 0
-        import state_card
+        from core import state_card
         card = state_card.build(sid)
         if card:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": card}}))
@@ -629,6 +629,17 @@ def _hud_url_for_folder(port: Optional[int] = None) -> str:
     """HUD URL scoped to the directory this CLI was launched from."""
     from urllib.parse import quote
     return f"{_s._hud_url(port or _s.HUD_PORT)}/?folder={quote(os.getcwd())}"
+
+
+def _open_hud_for_folder(port: int) -> None:
+    """Open through the normal opener with the folder URL; restore the helper afterwards."""
+    url = _hud_url_for_folder(port)
+    original = _s._hud_url
+    _s._hud_url = lambda _p, _url=url: _url
+    try:
+        _s._open_hud(port)
+    finally:
+        _s._hud_url = original
 
 
 def run_cli(argv: List[str]) -> int:
@@ -677,12 +688,13 @@ def run_cli(argv: List[str]) -> int:
             else:
                 print(f"[SUBWAY] Could not bind {_s.HUD_HOST}:{port}.", file=sys.stderr)
             return 1
-        print(f"[SUBWAY] Live HUD running at {_hud_url_for_folder(port)}")
+        folder_url = _hud_url_for_folder(port)
+        print(f"[SUBWAY] Live HUD running at {folder_url}")
         if not no_open:
-            _s._open_hud(port)
+            _open_hud_for_folder(port)
         else:
             with contextlib.suppress(Exception):
-                _s._write_json_atomic(os.path.join(_s.SUBWAY_DIR, "hud.json"), {"port": port, "url": _s._hud_url(port), "pid": os.getpid()})
+                _s._write_json_atomic(os.path.join(_s.SUBWAY_DIR, "hud.json"), {"port": port, "url": folder_url, "pid": os.getpid()})
         try:
             while True:
                 time.sleep(1)
@@ -820,7 +832,7 @@ WantedBy=default.target
         print(res.get("line") if isinstance(res, dict) else str(res))
         return 0 if (isinstance(res, dict) and res.get("status") == "PASS") else 1
     if arg == "land":
-        import landing_queue
+        from landing import queue as landing_queue
         if "--list" in rest:
             for e in landing_queue.list_queue():
                 print(f"{e.get('branch')}\t{e.get('repo')}\t{e.get('role') or 'worker'}\t{e.get('worker_id') or ''}")
@@ -856,10 +868,10 @@ WantedBy=default.target
         print(note)
         return 0 if ok else 1
     if arg == "mcp":
-        import mcp_hub
+        from mcp import hub as mcp_hub
         verb = rest[0] if rest else ""
         if verb in ("connect", "disconnect", "status", "client"):
-            import oauth_cli
+            from oauth import cli as oauth_cli
             return oauth_cli.run(rest)
         if verb == "list":
             project = rest[rest.index("--project") + 1] if "--project" in rest and rest.index("--project") + 1 < len(rest) else ""
@@ -972,7 +984,7 @@ WantedBy=default.target
         print(_s.t_list_locks())
         return 0
     if arg in ("cleanup", "--cleanup"):
-        import worktree_cleanup
+        import workers.worktree_cleanup as worktree_cleanup
         return worktree_cleanup.run_cli(rest)
     if arg in ("track", "--track"):
         print(_s.t_read_track(track=rest[0] if rest else "main"))
@@ -981,7 +993,7 @@ WantedBy=default.target
         print(_s.t_quota_status(source=rest[0] if rest else "all"))
         return 0
     if arg in ("pair", "--pair", "devices", "--devices"):
-        import pairing as _pair
+        from network import pairing as _pair
         verb = (rest[0].lower() if rest else "list")
         if verb in ("list", "ls", "pending"):
             pending = _pair.list_requests()
@@ -1022,7 +1034,7 @@ WantedBy=default.target
             # An 8-character uppercase alphanumeric token is a device approval code (M6 T1);
             # anything else is a pairing request_id and keeps the old behaviour.
             if len(token) == 8 and token.isalnum() and token.isupper():
-                import device_approval
+                from network import device_approval as device_approval
                 try:
                     res = device_approval.approve(token)
                 except (KeyError, ValueError) as exc:
@@ -1049,7 +1061,7 @@ WantedBy=default.target
               "pair deny <request_id> | pair revoke <device_id>")
         return 2
     if arg in ("link", "--link"):
-        import peers as _peers
+        from network import peers as _peers
         return _peers.link_cli(rest)
     if arg in ("wake", "--wake"):
         import wake as _wake
@@ -1075,7 +1087,7 @@ WantedBy=default.target
               "[delete <off|3|7|30|60|90>] | archive maintain")
         return 2
     if arg == "copilot":
-        import copilot_lsp as _cl
+        from providers import copilot_lsp as _cl
         sub = rest[0] if rest else "status"
         if sub == "signin":
             r = _cl.sign_in()
@@ -1098,6 +1110,12 @@ WantedBy=default.target
         at = int(float(rest[1].lower().rstrip("km")) * (1000 if rest[1].lower().endswith("k") else
                  1000000 if rest[1].lower().endswith("m") else 1)) if len(rest) > 1 else None
         print(_s.set_compaction(rest[0], at))
+        return 0
+    if arg == "session-context":  # revert notice + thread primer, for provider-app hooks
+        from threads import primer as _primer
+        prov = rest[rest.index("--provider") + 1] if "--provider" in rest[:-1] else ""
+        out = _primer.take_session_context(rest[0], prov) if rest else ""
+        print(out) if out else None
         return 0
     if arg == "cut-notice":
         if not rest:
@@ -1203,8 +1221,10 @@ WantedBy=default.target
         print(output_projector.project(" ".join(argv), p.returncode, (p.stdout or "") + (p.stderr or "")))
         return p.returncode
 
-    if arg == "governor":
-        import governor as _gov
+    # The pi extension (extensions/subway-wake.js checkGovernor) shells out to
+    # `subway governor check|turn`; keep the dotted settings name as the older alias.
+    if arg in ("models.governor", "governor"):
+        import models.governor as _gov
         sub = rest[0] if rest else ""
         tail = rest[1:]
         if sub == "check":
@@ -1242,7 +1262,13 @@ WantedBy=default.target
             tool_input = payload.get("input")
             res = _gov.check(provider, session_id, tool_name, tool_input, turn_key, idle_reset_seconds=idle_reset)
             print(json.dumps(res))
-            return 0 if res.get("allow") else 2
+            if not res.get("allow"):
+                # Exit 2 also means "the governor did not answer" to the pi extension
+                # (extensions/subway-wake.js checkGovernor), which then shows a bare
+                # "Blocked by governor". Say why on stderr so both paths carry the reason.
+                sys.stderr.write(str(res.get("reason") or "governor: blocked") + "\n")
+                return 2
+            return 0
 
         if sub == "turn":
             provider = ""
@@ -1280,10 +1306,10 @@ WantedBy=default.target
                     provider = tail[idx + 1]
             with _s._state_lock("config"):
                 cfg = _s._load_json("config.json") or {}
-                gov = cfg.setdefault("governor", {})
+                gov = cfg.setdefault("models.governor", {})
                 if not isinstance(gov, dict):
                     gov = {}
-                    cfg["governor"] = gov
+                    cfg["models.governor"] = gov
                 if provider:
                     provs = gov.setdefault("providers", {})
                     if not isinstance(provs, dict):
@@ -1301,7 +1327,7 @@ WantedBy=default.target
         return 2
 
     if arg == "read-budget":
-        import guard as _guard
+        import security.guard as _guard
         sub = rest[0] if rest else ""
         if sub == "reset":
             tail = rest[1:]
@@ -1357,7 +1383,17 @@ WantedBy=default.target
 def main() -> None:
     argv = sys.argv[1:]
     if argv and argv[0] == "__supervise":
-        sys.exit(_s.supervise_worker(argv[1]))
+        try:
+            code = _s.supervise_worker(argv[1])
+        finally:
+            # The digest batches completions on a timer thread that dies with this short-lived
+            # supervisor; send whatever it holds before exiting, or the launcher is never woken.
+            try:
+                from worker_supervision import thread_digest as _td
+                _td.flush_pending()
+            except Exception:
+                pass
+        sys.exit(code)
     if argv and argv[0] == "__permit_server":
         sys.exit(_s.run_permit_server(argv[1]))
     if argv and argv[0] == "hook-guard":

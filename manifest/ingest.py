@@ -23,6 +23,8 @@ import manifest.store as store
 
 _LOG = logging.getLogger(__name__)
 _FAILED: dict[str, str] = {}  # key -> last error; a trace is logged once per new error
+MAX_EVENTS_PER_TICK = 200
+_INGEST_BATCH_START = 0
 
 
 def _log_failure(key: str, e: BaseException) -> None:
@@ -30,6 +32,34 @@ def _log_failure(key: str, e: BaseException) -> None:
     if _FAILED.get(key) != sig:
         _LOG.warning("manifest ingest failed for %s: %s", key, sig, exc_info=e)
     _FAILED[key] = sig
+
+
+def _resolve_root(session_id: str) -> str | None:
+    """Conversation root for *session_id* if it is a segment of a swapped conversation.
+
+    Returns ``None`` when the session is not part of any conversation, is itself
+    the root, or the transplant engine cannot be consulted.  The per-source read
+    offset cursor stays keyed by source path, independent of this root.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    try:
+        from transplant import engine as _engine
+
+        root, _rec = _engine.conversation_for(sid)
+    except Exception:
+        return None
+    root = str(root or "").strip()
+    try:
+        from transplant import engine as _engine
+
+        sid_norm = _engine._norm_id(sid)
+    except Exception:
+        sid_norm = sid
+    if root and root != sid and root != sid_norm:
+        return root
+    return None
 
 
 def _normalize_watch_path(path: str) -> str:
@@ -84,6 +114,30 @@ def _derive_thread_id(provider: str, path: str) -> str:
         return stem or provider
 
 
+def _canon_event_block(ev: Any, prov: str) -> None:
+    """Canonicalize ev.block in place: tool_call gains a semantic ``kind``; ``unknown``
+    or typeless blocks become canonical unknown. Every other type passes through untouched."""
+    try:
+        blk = getattr(ev, "block", None)
+        if not isinstance(blk, dict) or not blk:
+            return
+        btype = str(blk.get("type") or "")
+        import manifest.canonical as _canon
+
+        if btype == "tool_call":
+            tname = str(blk.get("tool") or blk.get("name") or "").strip().lower()
+            if tname == "notify_user":
+                ev.block = _canon.normalize_block(blk, provider=getattr(ev, "provider", "") or prov)
+            elif not blk.get("kind"):
+                blk["kind"] = _canon.classify_tool_kind(blk.get("tool") or blk.get("name"), blk,
+                                                        origin_tool=str(blk.get("origin_tool") or ""))
+        elif btype in ("", "unknown", "config_change", "session_meta", "branch_summary",
+                       "decision", "patch", "citations", "media_preview", "timeline_marker"):
+            ev.block = _canon.normalize_block(blk, provider=getattr(ev, "provider", "") or prov)
+    except Exception:
+        pass
+
+
 def _ingest_path_unlocked(
     path: str,
     *,
@@ -94,6 +148,7 @@ def _ingest_path_unlocked(
     broker: Any = None,
     bus: Any = None,
     skip_live: bool = False,
+    event_budget: int = MAX_EVENTS_PER_TICK,
 ) -> int:
     """Ingest incremental updates from a source file into the manifest store."""
     try:
@@ -133,6 +188,13 @@ def _ingest_path_unlocked(
                 return 0
 
         thread_id = thread or _derive_thread_id(prov, norm_path)
+        # Bug 2: multi-segment (provider-swapped) conversations — write events
+        # into the conversation ROOT thread, not the per-segment session id.
+        # `session_id` here is this source's own id; `root` != session_id means
+        # this source is a segment.  The per-source read offset cursor below
+        # stays keyed by source path, independent of the root's cursor.
+        session_id = thread_id
+        root = _resolve_root(session_id)
         if skip_live:
             # The watcher must not do second-hand work for a thread a live
             # adapter already fed. On-demand first-open catch-up calls
@@ -146,9 +208,19 @@ def _ingest_path_unlocked(
         fn = _sources.reader_function(prov, specs)
         if fn is None:
             return 0
-        rv = int(getattr(sys.modules.get(getattr(fn, "__module__", ""), None), "READER_VERSION", 0) or 0)
+        reader_rv = int(getattr(sys.modules.get(getattr(fn, "__module__", ""), None), "READER_VERSION", 0) or 0)
+        store_rv = int(getattr(store, "READER_VERSION", 0) or 0)
+        rv = reader_rv + store_rv if reader_rv else reader_rv  # +store bump only for versioned readers
         if cursor and int(cursor.get("rv", 0) or 0) != rv and spec and spec.get("thread_from") != "row":
-            store.reset_thread(thread_id, keep=lambda ev: getattr(ev, "origin", "native") != "native", base_dir=base_dir)
+            # Drop only THIS provider's native events: a swapped conversation's root
+            # holds other providers' segments too, and their sources are not re-read
+            # here (their cursors stay at the end), so wiping them loses that history.
+            store.reset_thread(
+                root or thread_id,
+                keep=lambda ev, _p=prov: (getattr(ev, "origin", "native") != "native"
+                                          or str(getattr(ev, "provider", "") or "") not in (_p, "")),
+                base_dir=base_dir,
+            )
             cursor = None  # decoder changed: re-read this source from the start
         events, new_cursor = _sources.call_reader(fn, norm_path, thread=thread_id, cursor=cursor)
         try:
@@ -157,10 +229,48 @@ def _ingest_path_unlocked(
             pass
 
         appended = 0
+        budget_exhausted = False
+        # A shared store (one db for every session) hands back events already filed
+        # under each one's own session: route each by ITS session's conversation, never
+        # by the session this read was asked for, or opening one switched chat pulls
+        # every other session's new rows into it.
+        own_roots: dict[str, str] = {}
+
+        def _route(ev_thread: str) -> tuple[str, str]:
+            if not ev_thread or ev_thread == session_id:
+                return root or (ev_thread or thread_id), session_id
+            if ev_thread not in own_roots:
+                own_roots[ev_thread] = _resolve_root(ev_thread) or ev_thread
+            return own_roots[ev_thread], ev_thread
+
         for ev in events:
-            target_thread = ev.thread or thread_id
+            if appended >= event_budget:
+                budget_exhausted = True
+                break
+            _canon_event_block(ev, prov)
+            # Route every event into the conversation root when its session is a
+            # segment; ev.thread = root.  Dedup by event id via append_event.
+            target_thread, ev_session = _route(str(getattr(ev, "thread", "") or ""))
+            try:
+                ev.thread = target_thread  # ev["thread"] = root for swapped segments
+            except Exception:
+                pass
             existed = store.has_event_id(target_thread, ev.id, base_dir=base_dir)
             stored = store.append_event(target_thread, ev, base_dir=base_dir)
+            if str(getattr(stored, "role", "") or "") == "assistant":
+                # The reply is in: whatever send was in flight for this session is no
+                # longer pending. Done on the reply, not on the sender, because a
+                # dispatch that was delivered but never answered must stay pending
+                # (that is the receipt the HUD needs); the reply is what ends the wait.
+                try:
+                    from transplant import engine as _engine
+                    _aroot, _arec = _engine.conversation_for(ev_session)
+                    _asid = _engine._norm_id(ev_session)
+                    if _arec and any(str(s.get("session_id") or "") == _asid and s.get("pending_run")
+                                     for s in _arec.get("segments") or []):
+                        _engine.clear_pending_run(_aroot, ev_session)
+                except Exception:
+                    pass
             if not existed:
                 try:
                     state.update_state(target_thread, stored, base_dir=base_dir)
@@ -183,6 +293,9 @@ def _ingest_path_unlocked(
                     pass
                 appended += 1
 
+        if budget_exhausted:
+            return appended
+
         if rv and isinstance(new_cursor, Mapping):
             new_cursor = {**new_cursor, "rv": rv}
         if isinstance(new_cursor, Mapping) and new_cursor != cursor:
@@ -190,7 +303,8 @@ def _ingest_path_unlocked(
             if new_cursor.get("more") or int(new_cursor.get("offset") or 0) < int(new_cursor.get("size") or 0):  # bounded reader: next chunk
                 return appended + ingest_path(path, provider=prov, thread=thread, base_dir=base_dir,
                                               root_providers=root_providers, broker=broker, bus=bus,
-                                              skip_live=skip_live)
+                                              skip_live=skip_live,
+                                              event_budget=max(0, event_budget - appended))
 
         return appended
     except Exception as e:
@@ -206,10 +320,13 @@ def ingest_path(path: str, **kw: Any) -> int:
         _DIRTY.add(path)
         return 0
     try:
+        event_budget = min(MAX_EVENTS_PER_TICK, max(0, int(kw.get("event_budget", MAX_EVENTS_PER_TICK))))
         n = 0
         while True:
+            if n >= event_budget:
+                return n
             _DIRTY.discard(path)
-            n += _ingest_path_unlocked(path, **kw)
+            n += _ingest_path_unlocked(path, **{**kw, "event_budget": event_budget - n})
             if path not in _DIRTY:
                 return n
     finally:
@@ -227,19 +344,40 @@ def ingest_batch(
 ) -> int:
     """Deduplicate normalized paths, call ingest_path on each, return total appended."""
     seen: set[str] = set()
-    total_appended = 0
-    for p in paths:
-        norm = _normalize_watch_path(p)
+    unique_paths: list[str] = []
+    for path in paths:
+        norm = _normalize_watch_path(path)
         if norm not in seen:
             seen.add(norm)
-            total_appended += ingest_path(
-                norm,
-                root_providers=root_providers,
-                base_dir=base_dir,
-                broker=broker,
-                bus=bus,
-                skip_live=skip_live,
-            )
+            unique_paths.append(norm)
+
+    if unique_paths:
+        global _INGEST_BATCH_START
+        with _BUSY_LOCK:
+            start = _INGEST_BATCH_START % len(unique_paths)
+            _INGEST_BATCH_START = (
+                start + min(MAX_EVENTS_PER_TICK, len(unique_paths))
+            ) % len(unique_paths)
+        unique_paths = unique_paths[start:] + unique_paths[:start]
+
+    total_appended = 0
+    remaining = MAX_EVENTS_PER_TICK
+    for index, path in enumerate(unique_paths):
+        if remaining <= 0:
+            break
+        paths_left = len(unique_paths) - index
+        quota = max(1, remaining // paths_left)
+        appended = ingest_path(
+            path,
+            root_providers=root_providers,
+            base_dir=base_dir,
+            broker=broker,
+            bus=bus,
+            skip_live=skip_live,
+            event_budget=quota,
+        )
+        total_appended += appended
+        remaining -= appended
     return total_appended
 
 
@@ -247,6 +385,16 @@ def ingest_for_thread(thread: str, provider: str, *, base_dir: str | None = None
     """Ingest source files for a thread when resolve() has no path. Never raises."""
     try:
         import manifest.sources as _sources
+
+        # Bug 2: resolve conversation root; events for a segment land in root
+        # (ingest_path -> _ingest_path_unlocked routes target_thread into root).
+        session_id = thread
+        try:
+            from transplant import engine as _engine
+
+            root, rec = _engine.conversation_for(session_id)
+        except Exception:
+            root, rec = (None, None)
 
         specs = _sources.reader_specs()
         spec = specs.get(provider) if isinstance(specs, dict) else None
@@ -289,8 +437,9 @@ def ingest_for_thread(thread: str, provider: str, *, base_dir: str | None = None
             return total
 
         for f in candidates:
-            if _derive_thread_id(provider, f) == thread:
-                total += ingest_path(f, provider=provider, thread=thread, base_dir=base_dir)
+            _derived = _derive_thread_id(provider, f)
+            if _derived == session_id or (root and _derived == root):
+                total += ingest_path(f, provider=provider, thread=session_id, base_dir=base_dir)
                 break
         return total
     except Exception as e:
@@ -312,7 +461,7 @@ def backfill_thread(thread_id: str, *, base_dir: str | None = None) -> int:
 
         _root, rec = _eng.conversation_for(thread_id)
         if rec is not None:
-            import conversation_swap
+            from chat import swap as conversation_swap
 
             raw = conversation_swap.full_turns(rec, None)
             if isinstance(raw, list):

@@ -158,8 +158,10 @@ function healthCard(){
   const g=D.diag;
   if(!g)return `<a class="bc" href="#usage/diagnostics"><div class="bc-top"><span class="bc-lab">HUD health</span></div><div class="bc-body"><p class="bc-empty">${D.loaded?"Diagnostics unavailable.":"Loading…"}</p></div></a>`;
   const trend=(g.history||[]).slice(-24).map(h=>Number(h.cpu||0));
+  const r=g.routing||{}, rm=Number(r.mismatched_count||0), rp=Number(r.pending_count||0);
+  const route=(rm||rp)?`<p class="bc-empty">Routing: ${rm} mismatched · ${rp} pending</p>`:"";
   return `<a class="bc" href="#usage/diagnostics"><div class="bc-top"><span class="bc-lab">HUD health</span><span class="bc-meta">${g.healthy?"healthy":"needs a look"}</span></div>
-    <div class="bc-body"><div class="stats"><div><b>${Math.round(g.cpu_pct||0)}<small>%</small></b><span>CPU</span></div><div><b>${esc(fmtB(g.rss_bytes).split(" ")[0])}<small>${esc(fmtB(g.rss_bytes).split(" ")[1])}</small></b><span>memory</span></div><div><b>${g.process_count||0}</b><span>processes</span></div></div>${spark(trend)}</div>
+    <div class="bc-body"><div class="stats"><div><b>${Math.round(g.cpu_pct||0)}<small>%</small></b><span>CPU</span></div><div><b>${esc(fmtB(g.rss_bytes).split(" ")[0])}<small>${esc(fmtB(g.rss_bytes).split(" ")[1])}</small></b><span>memory</span></div><div><b>${g.process_count||0}</b><span>processes</span></div></div>${spark(trend)}${route}</div>
     <div class="bc-foot"><span class="bc-title">Machine</span><span class="bc-desc">CPU over the last samples.</span></div></a>`;}
 
 const cards=()=>[limitsCard(),tightestCard(),workersCard(),landingCard(),chatsCard(),healthCard()].join("");

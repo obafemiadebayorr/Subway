@@ -10,7 +10,7 @@ import uuid
 import tempfile
 from typing import Any, Dict, List
 
-import subway_home as _sh
+from core import subway_home as _sh
 
 _THREAD_LOCKS: Dict[str, threading.Lock] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
@@ -46,7 +46,7 @@ def _board_lock(track: str):
     tlock.acquire()
     try:
         try:
-            import store as _store
+            from core import store as _store
             flock_cm = _store._state_lock("board-" + clean)
         except Exception:
             import server as _s

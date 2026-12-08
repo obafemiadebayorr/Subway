@@ -34,7 +34,7 @@ def t_answer_permission(request_id: str, decision: str) -> str:
         dec = str(decision or "").strip()
         if dec not in ("allow", "allow_always", "deny"):
             return "Error: decision must be allow, allow_always, or deny."
-        import peers as _peers
+        from network import peers as _peers
         peer = _peers.by_slug(station_name)
         if not peer:
             return f"Error: no linked station called {station_name}."

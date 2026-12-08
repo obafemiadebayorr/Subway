@@ -1,9 +1,9 @@
 /* Usage page: provider limits and Stats come from the HUD's own modules (rendered in a shadow root with the
    HUD stylesheet, re-themed to the prototype); Diagnostics is new UI built here. */
-import { h } from "/hud/lib.js";
-import { providerCard } from "/hud/usage.js";
-import { statsPage } from "/stats.js";
-import { barChart } from "/hud/charts.js";
+import { h, api, toast, providerColour } from "./lib.js";
+import { providerCard } from "./provider_card.js";
+import { statsPage } from "./stats.js";
+import { barChart } from "./charts.js";
 
 const ROUTE = "usage";
 const RANK = { live: 0, stale: 1, detected: 2, unavailable: 3 };
@@ -49,7 +49,7 @@ const ago = (t) => { if (!t) return "never"; const s = Math.max(0, Math.round(Da
 let hudCss = null, hudOver = "";
 export async function hudSheet() {
   if (hudCss) return hudCss;
-  const [a, b] = await Promise.all(["/hud/styles.css", "/stats.css"].map((u) => fetch(u, { cache: "no-store" }).then((r) => r.text())));
+  const [a, b] = await Promise.all(["./hud_shadow.css", "./stats.css"].map((u) => fetch(u, { cache: "no-store" }).then((r) => r.text())));
   // One <style> per file: each HUD stylesheet ends inside an unclosed block, which would swallow the next file.
   const host = (css) => css
     .replace(/:root\[data-theme="dark"\]|:root:not\(\[data-theme="light"\]\)/g, ":host(.never)")
@@ -167,54 +167,218 @@ async function usageSection(slot) {
 }
 
 /* ---------- Stats (the HUD's stats page) ---------- */
-/* ---------- Models (the HUD's models page) ---------- */
-let modelsCache = null;   // Last /api/status?view=next&models=1 payload, so a metric-tab click re-renders in place instead of refetching.
-let modelsSlot = null;    // The .slot currently showing the models card.
-async function modelsSection(slot) {
-  modelsSlot = slot;
-  const { host, root } = shadowHost("us-hud");
-  slot.replaceChildren(host);
-  const box = h("div", {}, h("div", { class: "empty" }, "Loading models…"));
-  root.append(box);
-  const paint = (d) => {
-    const out = modelsPage(d);
-    box.replaceChildren(...(Array.isArray(out) ? out : [out]).filter(Boolean));
+/* ---------- Models: native leaderboard over /api/status?view=next&models=1 ---------- */
+const md = { metric: "overall", filter: "", dir: "best", refreshing: false };
+const MD_LABEL = {
+  arena_agent: "Agent index", arena_capability: "Capability", arena_steerability: "Steerability",
+  arena_task_outcome: "Task outcome", arena_tool_efficiency: "Tool efficiency", arena_webdev: "Web dev",
+  arena_search: "Search", arena_vision: "Vision",
+};
+const mdLabel = (k) => MD_LABEL[k] || String(k).replace(/^arena_/, "").replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+const mdNum = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+const mdUsd = (v) => (v == null ? "—" : "$" + Number(v).toFixed(2));
+const mdProviders = (d) => {
+  const map = new Map(((d.quotas || {}).providers || []).map((p) => [String(p.id || "").toLowerCase(), p.name || ""]));
+  return (id) => {
+    const k = String(id || "").toLowerCase();
+    return map.get(k) || (k ? k.charAt(0).toUpperCase() + k.slice(1) : "");
   };
-  let modelsPage;
+};
+
+/* One tab per axis the payload actually carries, so an axis that stopped arriving
+   disappears instead of showing an empty chart. */
+function mdAxes(models) {
+  const axes = {
+    overall: { label: "Overall", value: (f) => f.overall, fmt: (v) => String(Math.round(v * 10) / 10) },
+    coding: { label: "Coding", value: (f) => f.coding, fmt: (v) => String(v) },
+    reasoning: { label: "Reasoning", value: (f) => f.reasoning, fmt: (v) => String(v) },
+    writing: { label: "Writing", value: (f) => f.writing, fmt: (v) => String(v) },
+  };
+  const keys = new Set();
+  for (const m of models) {
+    for (const [k, v] of Object.entries(m.axes && typeof m.axes === "object" ? m.axes : {})) {
+      if (mdNum(v) != null) keys.add(k);
+    }
+  }
+  for (const k of [...keys].sort()) axes[k] = { label: mdLabel(k), value: (f) => (f.axes || {})[k], fmt: (v) => String(v) };
+  if (models.some((m) => mdNum(m.cost_per_task) != null)) {
+    axes.cost_per_task = { label: "$/task", asc: true, value: (f) => f.cost, fmt: mdUsd };
+  }
+  if (models.some((m) => mdNum(m.tokens_per_task) != null)) {
+    axes.tokens_per_task = { label: "Tokens/task", asc: true, value: (f) => f.tokens, fmt: (v) => tnum(v) };
+  }
+  axes.track = { label: "Track record", value: (f) => (f.track ? f.track.rate : null), fmt: (v) => Math.round(v) + "%" };
+  return axes;
+}
+
+function mdFacts(m, d) {
+  const axes = {};
+  for (const [k, v] of Object.entries(m.axes && typeof m.axes === "object" ? m.axes : {})) {
+    const n = mdNum(v);
+    if (n != null) axes[k] = n;
+  }
+  const coding = mdNum(m.coding), reasoning = mdNum(m.reasoning), writing = mdNum(m.writing);
+  const trio = [coding, reasoning, writing].filter((v) => v != null);
+  const overall = trio.length ? trio.reduce((a, b) => a + b, 0) / trio.length : null;
+  const tracks = (d.models_track || []).filter((t) => t && t.model && m.model
+    && String(t.model).toLowerCase() === String(m.model).toLowerCase()
+    && (!t.provider || !m.provider || String(t.provider).toLowerCase() === String(m.provider).toLowerCase()));
+  let track = null;
+  if (tracks.length) {
+    const sum = (k) => tracks.reduce((a, x) => a + (Number(x[k]) || 0), 0);
+    const landed = sum("landed");
+    const runs = landed + sum("no_change") + sum("failed") + sum("budget_stopped");
+    track = { rate: runs > 0 ? (landed / runs) * 100 : 0, landed, runs };
+  }
+  const exhausted = (d.exhausted_models || []).find((x) => x && x.model && m.model
+    && String(x.model).toLowerCase() === String(m.model).toLowerCase());
+  return { axes, coding, reasoning, writing, overall, cost: mdNum(m.cost_per_task), tokens: mdNum(m.tokens_per_task), track, exhausted };
+}
+
+async function modelsSection(slot) {
+  ensureCss("md-css", MD_CSS);
+  slot.innerHTML = `<h2>Models</h2><p class="us-note">Loading model rankings…</p>`;
+  let d;
   try {
-    const [{ modelsPage: mp }, d] = await Promise.all([import("/hud/views.js"), modelsCache ? Promise.resolve(modelsCache) : fetch("/api/status?view=next&models=1", { cache: "no-store" }).then((r) => r.json())]);
-    modelsPage = mp;
-    modelsCache = d;
-    paint(d);
+    const r = await fetch("/api/status?view=next&models=1", { cache: "no-store" });
+    d = await r.json();
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
   } catch (e) {
-    box.replaceChildren(h("div", { class: "empty" }, `Couldn't load models: ${e.message || e}`));
+    slot.innerHTML = `<h2>Models</h2><p class="us-note">Couldn't load models: ${esc(e.message || e)}</p>`;
     return;
   }
-  /* The models card dispatches `subway:rerender` when its metric/provider tabs are
-     clicked. Nothing else on this page listens for it (the classic app.js isn't
-     loaded here), so without this the click changed state but the chart never
-     followed. Rebuild from the cached payload: module state inside views.js
-     (modelMetric / modelFilter) survives, so the pressed tab and the ranking
-     both follow the click. A periodic refresh still refetches below. */
-  const onRerender = () => {
-    if (modelsSlot !== slot || !modelsCache) return;
-    try { paint(modelsCache); } catch (e) { /* keep the last good card */ }
+  const models = Array.isArray(d.settings?.models) ? d.settings.models : [];
+  if (!models.length) {
+    slot.innerHTML = `<h2>Models</h2><p class="us-note">No models are configured on this station yet.</p>`;
+    return;
+  }
+  const axes = mdAxes(models);
+  if (!axes[md.metric]) md.metric = "overall";
+  const provName = mdProviders(d);
+
+  const sub = h("p", { class: "md-sub" });
+  const refresh = h("button", {
+    class: "md-btn", type: "button",
+    title: "Recalibrate every leaderboard axis now (about 10 seconds)",
+    on: { click: async () => {
+      if (md.refreshing) return;
+      md.refreshing = true;
+      refresh.disabled = true;
+      refresh.setAttribute("aria-busy", "true");
+      refresh.textContent = "Calibrating…";
+      try {
+        const res = await api("/api/benchmarks/refresh", {});
+        const failed = res && res.error && !res.ok;
+        toast(failed ? `Calibration failed: ${res.error}` : `Calibrated ${res.rows || 0} benchmark rows`);
+        if (!failed) {
+          document.dispatchEvent(new CustomEvent("subway:benchmarks-refreshed", { detail: res }));
+          modelsSection(slot);
+        }
+      } catch (e) {
+        toast(`Calibration failed: ${e.message || e}`);
+      } finally {
+        md.refreshing = false;
+        if (refresh.isConnected) {
+          refresh.disabled = false;
+          refresh.removeAttribute("aria-busy");
+          refresh.textContent = "Refresh";
+        }
+      }
+    } },
+  }, "Refresh");
+  const head = h("div", { class: "md-head" }, h("div", {}, h("h2", {}, "Model rankings"), sub), refresh);
+
+  const axisBar = h("div", { class: "md-axes", role: "group", "aria-label": "Leaderboard axis" });
+  const search = h("input", {
+    type: "search", class: "md-search", placeholder: "Filter by model or provider",
+    "aria-label": "Filter models", value: md.filter,
+    on: { input: (e) => { md.filter = e.target.value; draw(); } },
+  });
+  const sortBtn = h("button", {
+    class: "md-btn", type: "button", title: "Reverse the ranking order",
+    on: { click: () => { md.dir = md.dir === "best" ? "worst" : "best"; draw(); } },
+  });
+  const count = h("span", { class: "md-note" });
+  const scroll = h("div", { class: "md-scroll" });
+  const foot = h("p", { class: "md-note" });
+  slot.replaceChildren(h("div", { class: "md" }, head, axisBar,
+    h("div", { class: "md-filter" }, search, sortBtn, count), scroll, foot));
+
+  const draw = () => {
+    const metric = axes[md.metric] || axes.overall;
+    const q = md.filter.trim().toLowerCase();
+    const shown = models.filter((m) => !q
+      || String(m.model || "").toLowerCase().includes(q)
+      || String(m.provider || "").toLowerCase().includes(q)
+      || provName(m.provider).toLowerCase().includes(q));
+    const entries = shown.map((m) => ({ m, f: mdFacts(m, d) })).map((x) => ({ ...x, v: metric.value(x.f) }));
+    const sign = (metric.asc ? 1 : -1) * (md.dir === "worst" ? -1 : 1);
+    entries.sort((a, b) => (a.v == null && b.v == null ? 0 : a.v == null ? 1 : b.v == null ? -1 : (a.v - b.v) * sign)
+      || String(a.m.model || "").localeCompare(String(b.m.model || "")));
+
+    axisBar.replaceChildren(...Object.entries(axes).map(([id, ax]) => h("button", {
+      type: "button", "aria-pressed": String(id === md.metric),
+      title: ax.asc ? "Lower is better" : "Higher is better",
+      on: { click: () => { md.metric = id; draw(); } },
+    }, ax.label)));
+    sortBtn.textContent = md.dir === "worst" ? "Reversed" : "Best first";
+    sortBtn.setAttribute("aria-pressed", String(md.dir === "worst"));
+    count.textContent = `${entries.length} of ${models.length} models · ${metric.label}`;
+
+    const th = (label, cls, title) => h("th", { class: cls || null, title: title || null }, label);
+    const thead = h("thead", {}, h("tr", {},
+      th("#", "md-rank"),
+      th("Model"),
+      th("Provider"),
+      th(metric.label, "num", metric.asc ? "Lower is better" : "Higher is better"),
+      th("$/task", "num md-hide-sm", "Median cost per successful task (p50), from benchmark calibration"),
+      th("Tokens/task", "num md-hide-sm", "Median output tokens per task (p50), from benchmark calibration"),
+      th("Track", "num md-hide-sm", "Share of routed workers that landed a change"),
+      th("Source", "md-hide-sm")));
+    const body = h("tbody");
+    if (!entries.length) {
+      body.append(h("tr", {}, h("td", { colspan: "8", class: "md-empty" },
+        q ? `No model matches “${md.filter.trim()}”.` : `No model carries a ${metric.label} value yet.`)));
+    }
+    entries.forEach(({ m, f, v }, i) => {
+      const color = providerColour(m.provider);
+      const badges = [];
+      if (m.exhausted || f.exhausted) badges.push(h("span", { class: "md-badge md-bad", title: f.exhausted?.until ? `Out of quota until ${new Date(Number(f.exhausted.until) * 1000).toLocaleTimeString()}` : "Out of quota" }, "Out of quota"));
+      if (m.scarce) badges.push(h("span", { class: "md-badge md-warn", title: "Low remaining allowance" }, "Scarce"));
+      body.append(h("tr", {},
+        h("td", { class: "md-rank" }, String(i + 1)),
+        h("td", {}, h("div", { class: "md-model" },
+          h("span", { class: "md-swatch", style: `background:${color}`, "aria-hidden": "true" }),
+          h("b", { title: m.model || "" }, m.model || "Default"),
+          badges.length ? h("span", { class: "md-cell-badges" }, badges) : null)),
+        h("td", { class: "md-prov" }, provName(m.provider) || "—"),
+        h("td", { class: "num md-val", style: `color:${color}` }, v == null ? "—" : metric.fmt(v)),
+        h("td", { class: "num md-hide-sm", title: f.cost == null ? "No cost calibration for this model" : `${m.model || "Default"} · median $${Number(f.cost).toFixed(2)} per task` }, mdUsd(f.cost)),
+        h("td", { class: "num md-hide-sm", title: f.tokens == null ? "No token calibration for this model" : `${m.model || "Default"} · median ${tnum(f.tokens)} tokens per task` }, f.tokens == null ? "—" : tnum(f.tokens)),
+        h("td", { class: "num md-hide-sm", title: f.track ? `${f.track.landed} of ${f.track.runs} routed workers landed a change` : "No routed runs yet" }, f.track ? `${Math.round(f.track.rate)}%` : "—"),
+        h("td", { class: "md-hide-sm" }, h("span", { class: "md-tag" },
+          m.source === "benchmark" ? "Benchmark" : m.source === "measured" ? "Measured" : m.source === "owner" ? "Yours" : "Default"))));
+    });
+    scroll.replaceChildren(h("table", { class: "md-table" }, thead, body));
+
+    const bm = d.settings?.benchmarks || {};
+    const age = bm.fetched_at ? (Date.now() / 1000 - Number(bm.fetched_at)) / 86400 : null;
+    const stale = age != null && age > 7;
+    sub.replaceChildren(...[
+      h("span", {}, `${entries.length} model${entries.length === 1 ? "" : "s"}`),
+      h("span", {}, `· ${metric.asc ? "lowest" : "highest"} first`),
+      bm.fetched_at
+        ? h("span", { class: "md-badge" + (stale ? " md-stale" : ""), title: stale ? `Calibration is ${Math.round(age)} days old — refresh overdue` : "Calibration age" },
+            stale ? `Calibration stale · ${Math.round(age)}d` : `Calibrated ${bm.fetched_at_iso || new Date(Number(bm.fetched_at) * 1000).toLocaleDateString()}`)
+        : h("span", { class: "md-badge md-stale", title: "No calibration recorded yet" }, "Not calibrated"),
+      bm.error ? h("span", { class: "md-badge md-bad", title: String(bm.error) }, "Calibration error") : null,
+    ].filter(Boolean));
+
+    const missing = entries.filter((x) => x.v == null).length;
+    foot.textContent = "Rankings measure model strength from the weekly benchmark refresh, not remaining allowance. $/task and tokens/task are medians across calibrated tasks."
+      + (missing ? ` ${missing} model${missing === 1 ? "" : "s"} without a ${metric.label} value are listed last.` : "");
   };
-  document.addEventListener("subway:rerender", onRerender);
-  /* A forced calibration invalidates the cached payload: refetch and repaint. */
-  const onBmRefreshed = () => {
-    if (modelsSlot !== slot) return;
-    modelsCache = null;
-    slot.replaceChildren(host);
-    modelsSection(slot);
-  };
-  document.addEventListener("subway:benchmarks-refreshed", onBmRefreshed);
-  const stop = () => {
-    document.removeEventListener("subway:rerender", onRerender);
-    document.removeEventListener("subway:benchmarks-refreshed", onBmRefreshed);
-    modelsSlot = null;
-  };
-  new MutationObserver(() => { if (!slot.isConnected) stop(); }).observe(document.getElementById("page") || document.body, { childList: true, subtree: false });
+  draw();
 }
 
 /* Combined budget across own linked devices (GET /api/peers/allowance). */
@@ -247,8 +411,8 @@ function fmtUsd(v) {
   return "$" + (n >= 10 ? n.toFixed(2) : n.toFixed(4).replace(/0+$/, "").replace(/\.$/, ".00"));
 }
 
-async function combinedBudgetSection(root, hostSlot) {
-  root.append(cbEl("style", "", CB_CSS));
+async function combinedBudgetSection(hostSlot) {
+  if (!document.getElementById("cb-css")) document.head.append(Object.assign(document.createElement("style"), { id: "cb-css", textContent: CB_CSS }));
   const card = cbEl("section", "cb-card");
   card.setAttribute("aria-label", "Combined budget");
   const head = cbEl("div", "cb-head");
@@ -335,22 +499,154 @@ async function combinedBudgetSection(root, hostSlot) {
   }
 }
 
-/* Budgets: the HUD's own card, view only here; budgets are changed in the HUD. */
-async function budgetsSection(slot) {
-  const { host, root } = shadowHost("us-hud");
-  slot.replaceChildren(host);
-  root.append(h("style", {}, ".bud-ro input,.bud-ro button,.bud-ro form{display:none!important}.bud-note{margin:0 0 10px;color:var(--muted);font-size:13px}"));
-  const cbSlot = document.createElement("div");
-  const box = h("div", { class: "bud-ro" }, h("div", { class: "empty" }, "Loading budgets…"));
-  root.append(cbSlot, box);
-  combinedBudgetSection(root, cbSlot);
-  try {
-    const [{ budgetsCard }, d] = await Promise.all([import("/hud/views.js"), fetch("/api/status?view=next", { cache: "no-store" }).then((r) => r.json())]);
-    const card = budgetsCard(d);
-    box.replaceChildren(h("p", { class: "bud-note" }, "Budgets are changed in the HUD."), card || h("div", { class: "empty" }, "No budgets set"));
-  } catch (e) {
-    box.replaceChildren(h("div", { class: "empty" }, `Couldn't load budgets: ${e.message || e}`));
+/* ---------- Budgets: native scope editor, hourly spend and Copilot inline estimate ---------- */
+const bdJson = async (url) => {
+  const r = await fetch(url, { cache: "no-store" });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+  return d;
+};
+const bdScopeName = (scope) => {
+  const k = String(scope || "").toLowerCase();
+  const names = { claude: "Claude", antigravity: "Antigravity", opencode: "OpenCode", copilot: "Copilot", pi: "Pi", local: "Local", custom: "Custom", chat: "Chat", deepai: "DeepAI" };
+  return names[k] || (k ? k.charAt(0).toUpperCase() + k.slice(1) : "Budget");
+};
+
+function budgetCard(rows, slot) {
+  const card = h("section", { class: "bd-card", "aria-labelledby": "bd-budgets-title" },
+    h("div", { class: "bd-head" }, h("h3", { id: "bd-budgets-title" }, "Token budgets"), h("p", { class: "bd-note" }, "Per scope · 5-hour window")));
+  if (!rows.length) {
+    card.append(h("p", { class: "bd-note" }, "No budget scopes are available."));
+    return card;
   }
+  const list = h("div", { class: "bd-list" });
+  for (const b of rows) {
+    const scope = String(b.scope || "");
+    const limit = Number(b.limit || 0), used = Number(b.used || 0);
+    const pct = limit > 0 ? Math.min(100, Math.max(0, b.pct != null ? Number(b.pct) : (used / limit) * 100)) : 0;
+    const color = providerColour(scope);
+    const input = h("input", {
+      type: "number", min: "0", step: "1000", class: "bd-input", inputmode: "numeric",
+      placeholder: "Tokens", value: limit > 0 ? String(limit) : "",
+      "aria-label": `${bdScopeName(scope)} budget in tokens`,
+    });
+    const btn = h("button", { class: "bd-btn", type: "submit" }, "Set");
+    const form = h("form", { class: "bd-form", on: { submit: async (e) => {
+      e.preventDefault();
+      const raw = input.value.trim();
+      if (!/^\d+$/.test(raw)) { toast("Enter a token number"); input.focus(); return; }
+      const tokens = parseInt(raw, 10);
+      btn.disabled = true;
+      input.disabled = true;
+      try {
+        const res = await api("/api/budget", { scope, tokens });
+        toast(res.result || `${bdScopeName(scope)} budget ${tokens > 0 ? "set" : "cleared"}`);
+        document.dispatchEvent(new Event("subway:refresh"));
+        budgetsSection(slot);
+      } catch (err) {
+        toast(err.message || String(err));
+      } finally {
+        btn.disabled = false;
+        input.disabled = false;
+      }
+    } } }, input, btn);
+    const tag = b.status === "reached" ? h("span", { class: "md-badge md-bad" }, "Reached")
+      : b.status === "warning" ? h("span", { class: "md-badge md-warn" }, "Almost gone")
+      : limit > 0 ? h("span", { class: "bd-note" }, "Within budget") : null;
+    list.append(h("div", { class: "bd-row" },
+      h("div", { class: "bd-name" },
+        h("b", {}, bdScopeName(scope)),
+        h("small", {}, limit > 0 ? `${tnum(used)} of ${tnum(limit)} tokens` : `${tnum(used)} used · no limit`),
+        h("div", {
+          class: "bd-bar", role: "progressbar", "aria-valuenow": String(Math.round(pct)),
+          "aria-valuemin": "0", "aria-valuemax": "100", "aria-label": `${bdScopeName(scope)} budget used`,
+        }, h("div", { class: "bd-fill", style: `width:${pct}%;background:${color}` }))),
+      h("div", { class: "bd-status" }, h("span", { class: "bd-pct" }, Math.round(pct) + "%"), tag),
+      form));
+  }
+  card.append(list, h("p", { class: "bd-note" }, "Enter 0 to clear a budget. Tokens are counted over each scope's 5-hour window."));
+  return card;
+}
+
+function hourlyCard(d) {
+  const series = Array.isArray(d?.series) ? d.series.filter((s) => s && Array.isArray(s.values)) : [];
+  const hours = Math.max(1, Number(d?.hours) || 24);
+  const totals = Array.from({ length: hours }, (_, i) => series.reduce((n, s) => n + (Number(s.values[i]) || 0), 0));
+  const max = Math.max(0, ...totals);
+  const card = h("section", { class: "bd-card", "aria-labelledby": "bd-spend-title" },
+    h("div", { class: "bd-head" }, h("h3", { id: "bd-spend-title" }, "Hourly token spend"), h("p", { class: "bd-note" }, `Last ${hours} hours`)));
+  if (!series.length || !max) {
+    card.append(h("p", { class: "bd-note" }, `No token usage recorded in the last ${hours} hours.`));
+    return card;
+  }
+  const bars = h("div", { class: "bd-bars", role: "img", "aria-label": `Tokens per hour over the last ${hours} hours` });
+  totals.forEach((v, i) => {
+    const when = i === hours - 1 ? "this hour" : `${hours - 1 - i}h ago`;
+    const parts = series.map((s) => `${s.name || s.id}: ${tnum(Number(s.values[i]) || 0)}`).join(" · ");
+    bars.append(h("div", { class: "bd-col", title: `${when} · ${tnum(v)} tokens · ${parts}` },
+      h("i", { style: `height:${Math.max(1, Math.round((v / max) * 100))}%` })));
+  });
+  const legend = h("div", { class: "bd-legend" }, series.map((s) => {
+    const total = s.values.reduce((n, v) => n + (Number(v) || 0), 0);
+    return h("span", { class: "bd-lg" },
+      h("i", { style: `background:${providerColour(s.id)}`, "aria-hidden": "true" }),
+      h("b", {}, s.name || s.id), ` ${tnum(total)}`);
+  }));
+  card.append(bars,
+    h("div", { class: "bd-axis" }, h("span", {}, `${hours - 1}h ago`), h("span", {}, `peak ${tnum(max)}/h`), h("span", {}, "now")),
+    legend);
+  return card;
+}
+
+function copilotEstimateCard(d) {
+  const days = d && d.days && typeof d.days === "object" && !Array.isArray(d.days) ? d.days : {};
+  const entries = Object.entries(days).sort(([a], [b]) => String(b).localeCompare(String(a))).slice(0, 7);
+  const card = h("section", { class: "bd-card", "aria-labelledby": "bd-copilot-title" },
+    h("div", { class: "bd-head" }, h("h3", { id: "bd-copilot-title" }, "Copilot inline estimate"), h("p", { class: "bd-note" }, "Completions counted per file")));
+  if (!entries.length) {
+    card.append(h("p", { class: "bd-note" }, "No Copilot inline completions have been estimated yet."));
+    return card;
+  }
+  const list = h("div", { class: "bd-list" });
+  for (const [day, files] of entries) {
+    const parts = Object.entries(files || {}).filter(([, v]) => Number(v) > 0);
+    const total = parts.reduce((n, [, v]) => n + Number(v || 0), 0);
+    const tags = parts.slice(0, 4).map(([f, v]) => h("span", { class: "md-tag", title: `${f} (${v})` },
+      `${String(f).split("/").pop() || f}: ${v}`));
+    list.append(h("div", { class: "bd-cop-row" },
+      h("span", { class: "bd-cop-day" }, String(day)),
+      h("span", { class: "bd-cop-n" }, `${total} est.`),
+      h("span", { class: "bd-cop-files" }, tags)));
+  }
+  card.append(list, h("p", { class: "bd-note" },
+    d.estimate === false ? "Reported directly by Copilot, not estimated." : "Estimates only; no prompt text is stored."));
+  return card;
+}
+
+async function budgetsSection(slot) {
+  ensureCss("md-css", MD_CSS);
+  const cbSlot = document.createElement("div");
+  const cards = h("div", { class: "bd-cards" }, h("p", { class: "bd-note" }, "Loading budgets…"));
+  slot.replaceChildren(
+    h("h2", {}, "Budgets"),
+    h("p", { class: "us-note" }, "Token caps per scope, hourly spend, and Copilot inline estimates."),
+    cbSlot, cards);
+  combinedBudgetSection(cbSlot);
+  const [st, hist, cp] = await Promise.allSettled([
+    bdJson("/api/status?view=next"),
+    bdJson("/api/token_history?hours=24"),
+    bdJson("/api/copilot_inline_estimate"),
+  ]);
+  const blocks = [];
+  if (st.status === "fulfilled") {
+    blocks.push(budgetCard(Array.isArray(st.value?.settings?.budgets) ? st.value.settings.budgets : [], slot));
+  } else {
+    blocks.push(h("section", { class: "bd-card" }, h("p", { class: "bd-note" }, `Couldn't load budgets: ${esc(st.reason?.message || st.reason)}`)));
+  }
+  if (hist.status === "fulfilled") blocks.push(hourlyCard(hist.value));
+  else blocks.push(h("section", { class: "bd-card" }, h("p", { class: "bd-note" }, `Couldn't load token history: ${esc(hist.reason?.message || hist.reason)}`)));
+  if (cp.status === "fulfilled") blocks.push(copilotEstimateCard(cp.value));
+  cards.replaceChildren(...blocks);
 }
 
 /* Stats: token savings first (its own shadow host), then the HUD's stats page. */
@@ -365,9 +661,31 @@ function statsSection(slot) {
 }
 
 /* ---------- Diagnostics: new UI ---------- */
-const dg = { data: null, digest: null, error: "", loading: false, local: [], win: 900, view: "tree", live: true, timer: 0, es: null, tl: null, tick: 0 };
+const dg = { data: null, digest: null, error: "", loading: false, local: [], win: 900, view: "tree", live: true, timer: 0, es: null, tl: null, tick: 0,
+  gov: undefined, budgets: undefined, weights: undefined, extrasAt: 0, weightsOpen: false };
 
-async function loadDiag() {
+async function loadDiagExtras(force = false) {
+  const now = Date.now();
+  if (!force && now - dg.extrasAt < 30000) return false;   // governor/weights move slowly; one fetch per 30 s is plenty
+  dg.extrasAt = now;
+  const get = async (url) => {
+    const r = await fetch(url, { cache: "no-store" });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    return d;
+  };
+  const [g, w, b] = await Promise.allSettled([
+    get("/api/governor_status"),
+    get("/api/routing_weights"),
+    get("/api/status?view=next"),
+  ]);
+  dg.gov = g.status === "fulfilled" && Array.isArray(g.value?.sessions) ? g.value.sessions : null;
+  dg.weights = w.status === "fulfilled" && w.value && typeof w.value === "object" ? w.value : null;
+  dg.budgets = b.status === "fulfilled" && Array.isArray(b.value?.settings?.budgets) ? b.value.settings.budgets : null;
+  return true;
+}
+
+async function loadDiag(force = false) {
   dg.loading = true; paintDiag();
   try {
     const r = await fetch("/api/diagnostics", { cache: "no-store" });
@@ -380,6 +698,7 @@ async function loadDiag() {
       if (dg.local.length > 720) dg.local.shift();
     }
   } catch (e) { dg.error = e.message || String(e); }
+  await loadDiagExtras(force);
   dg.loading = false; paintDiag();
 }
 async function loadDigest() {
@@ -517,6 +836,79 @@ function failuresCard() {
   return `<div class="dg-card dg-c-fail"><div class="dg-head"><h3>Latest failures</h3><span class="dg-note">workers, grouped by pattern</span></div>${body}</div>`;
 }
 
+function governorCard() {
+  const sessions = dg.gov, budgets = dg.budgets;
+  const loading = `<div class="dg-empty">${ic("pulse", 18)}<span>Loading governor status…</span></div>`;
+  let body;
+  if (sessions === undefined) body = loading;
+  else if (sessions === null) body = `<div class="dg-empty">${ic("warn", 18)}<span>Governor status unavailable.</span></div>`;
+  else if (!sessions.length) body = `<div class="dg-empty">${ic("check", 18)}<span>No principal is holding a governor allowance right now.</span></div>`;
+  else body = `<div class="dg-list">${sessions.map((x) => {
+    const used = Number(x.used) || 0, limit = Number(x.limit) || 0;
+    const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+    const tone = pct >= 100 ? "#A23A2C" : pct >= 80 ? "#D4A64A" : "var(--accent)";
+    return `<div class="dg-li"><span class="dg-ico">${ic("gauge")}</span>
+      <span class="dg-li-l"><b>${esc(x.key || "session")}</b><small>${used} of ${limit || "—"} probe calls this turn${x.at ? ` · ${ago(Number(x.at))}` : ""}</small></span>
+      <span class="dg-gov"><i class="dg-meter"><b style="width:${pct}%;background:${tone}"></b></i><em>${limit ? pct + "%" : "—"}</em></span></div>`;
+  }).join("")}</div>`;
+  let guard;
+  if (budgets === undefined) guard = loading;
+  else if (budgets === null) guard = `<div class="dg-empty">${ic("warn", 18)}<span>Budget guard unavailable.</span></div>`;
+  else if (!budgets.length) guard = `<div class="dg-empty">${ic("minus", 18)}<span>No token budgets set.</span></div>`;
+  else guard = `<div class="dg-list">${budgets.map((b) => {
+    const used = Number(b.used) || 0, limit = Number(b.limit) || 0;
+    const pct = limit > 0 ? Math.round(b.pct != null ? Number(b.pct) : (used / limit) * 100) : 0;
+    const tone = b.status === "reached" ? "fail" : b.status === "warning" ? "warn" : "ok";
+    const text = b.status === "reached" ? "Reached" : b.status === "warning" ? "Almost gone" : limit > 0 ? "Within budget" : "No limit";
+    return `<div class="dg-li"><span class="dg-ico">${ic("bolt")}</span>
+      <span class="dg-li-l"><b>${esc(b.scope || "budget")}</b><small>${limit > 0 ? `${used} of ${limit} tokens (${pct}%)` : `${used} used · no limit`}</small></span>
+      <span class="dg-pill" data-s="${tone}">${text}</span></div>`;
+  }).join("")}</div>`;
+  return `<div class="dg-card dg-c-gov"><div class="dg-head"><h3>Governor & budget guard</h3><span class="dg-note">per-turn probe allowance and token caps</span></div>
+    ${body}<div class="dg-subhead">Budget guard</div>${guard}</div>`;
+}
+
+function weightsCard() {
+  const w = dg.weights;
+  const loading = `<div class="dg-card dg-c-weights"><div class="dg-head"><h3>Learned routing weights</h3></div><div class="dg-empty">${ic("pulse", 18)}<span>Loading routing weights…</span></div></div>`;
+  if (w === undefined) return loading;
+  const edges = w && w.edges && typeof w.edges === "object" ? w.edges : {};
+  const seen = new Set();
+  const rows = [];
+  for (const e of Object.values(edges)) {
+    if (!e || typeof e !== "object") continue;
+    const sig = [e.role_category || e.role || "", e.complexity || e.tier || "", e.provider || "", e.model || ""].join("|");
+    if (seen.has(sig)) continue;   // slash and arrow keys can point at the same learned edge
+    seen.add(sig);
+    rows.push(e);
+  }
+  rows.sort((a, b) => (Number(b.weight) || 0) - (Number(a.weight) || 0));
+  const updated = w && w.updated_at ? ago(Number(w.updated_at)) : "never";
+  const toggle = `<button type="button" class="dg-btn" data-wg aria-pressed="${dg.weightsOpen}" aria-label="${dg.weightsOpen ? "Hide" : "Show"} learned routing weights">${ic(dg.weightsOpen ? "minus" : "tree", 14)}${dg.weightsOpen ? "Hide" : "Show"} table</button>`;
+  const head = `<div class="dg-head"><h3>Learned routing weights</h3><span class="dg-note">${rows.length} route${rows.length === 1 ? "" : "s"} · updated ${esc(updated)}</span>${toggle}</div>`;
+  if (w === null) return `<div class="dg-card dg-c-weights">${head}<div class="dg-empty">${ic("warn", 18)}<span>Routing weights unavailable.</span></div></div>`;
+  if (!rows.length) return `<div class="dg-card dg-c-weights">${head}<div class="dg-empty">${ic("minus", 18)}<span>No routed workers have recorded an outcome yet. Weights appear after the first landed or failed run.</span></div></div>`;
+  if (!dg.weightsOpen) return `<div class="dg-card dg-c-weights">${head}<div class="dg-empty">${ic("tree", 18)}<span>Weights are learned from worker outcomes. Open the table to inspect every route.</span></div></div>`;
+  const table = `<div class="dg-wt-scroll"><table class="dg-wt"><thead><tr>
+      <th scope="col">Route</th><th scope="col">Model</th><th scope="col" class="num">Weight</th><th scope="col" class="num">Runs</th>
+      <th scope="col" class="num">Landed</th><th scope="col" class="num">Avg tokens</th><th scope="col">Updated</th></tr></thead><tbody>${rows.map((e) => {
+    const runs = Number(e.runs ?? e.run_count ?? 0) || 0;
+    const landed = Number(e.successes) || 0;
+    const rate = runs > 0 ? Math.round((landed / runs) * 100) : null;
+    const weight = Number(e.weight);
+    const route = `${e.role_category || e.role || "*"}/${e.complexity || e.tier || "*"}`;
+    const handoff = e.from_role && e.to_role && e.from_role !== "*" ? `${e.from_role} → ${e.to_role}` : "handoff";
+    return `<tr><td><span class="dg-wt-route"><b>${esc(route)}</b><small>${esc(handoff)}</small></span></td>
+      <td>${esc(`${e.provider || "—"}/${e.model || "—"}`)}</td>
+      <td class="num">${Number.isFinite(weight) ? weight.toFixed(2) : "—"}</td>
+      <td class="num">${runs}</td>
+      <td class="num">${rate == null ? "—" : rate + "%"}</td>
+      <td class="num">${e.ema_tokens != null ? tnum(Number(e.ema_tokens)) : "—"}</td>
+      <td>${e.updated_at ? esc(ago(Number(e.updated_at))) : "—"}</td></tr>`;
+  }).join("")}</tbody></table></div>`;
+  return `<div class="dg-card dg-c-weights">${head}${table}</div>`;
+}
+
 function tempBadge(val) {
   if (val == null) return `<span class="dg-pill" data-s="unsupported">Not reported</span>`;
   const c = +val;
@@ -592,7 +984,8 @@ function paintDiag() {
   }
   const hist = history();
   diagEl.innerHTML = head + (dg.error ? `<div class="dg-card dg-err" role="alert">${ic("warn", 18)}<span>Last refresh failed: ${esc(dg.error)}. Showing the previous sample.</span></div>` : "")
-    + tiles(d, hist) + overhead(d) + timeline(hist) + processes(d) + hostCard(d) + thermalsCard(d) + collectionCard(d) + failuresCard();
+    + tiles(d, hist) + overhead(d) + timeline(hist) + processes(d) + hostCard(d) + thermalsCard(d) + collectionCard(d) + failuresCard()
+    + governorCard() + weightsCard();
   const slot = diagEl.querySelector(".dg-chart-slot");
   if (slot && tlRows.length) {
     if (!dg.tl) dg.tl = shadowHost("us-hud dg-bars");
@@ -606,7 +999,8 @@ function onDiagClick(e) {
   const b = e.target.closest("button"); if (!b) return;
   if (b.dataset.win) { dg.win = +b.dataset.win; paintDiag(); }
   else if (b.dataset.view) { dg.view = b.dataset.view; paintDiag(); }
-  else if ("refresh" in b.dataset) loadDiag();
+  else if ("wg" in b.dataset) { dg.weightsOpen = !dg.weightsOpen; paintDiag(); }
+  else if ("refresh" in b.dataset) loadDiag(true);
   else if ("live" in b.dataset) { dg.live = !dg.live; schedule(); paintDiag(); }
 }
 function schedule() {
@@ -627,6 +1021,7 @@ function schedule() {
       const hist = Array.isArray(d?.history) ? d.history : null;
       if (!hist && d && !dg.local.some((x) => x?.t === d.t)) { dg.local.push(d); if (dg.local.length > 720) dg.local.shift(); }
       paintDiag();
+      loadDiagExtras().then((fresh) => { if (fresh && diagEl?.isConnected) paintDiag(); });
     } catch { /* malformed sample: ignore */ }
   });
   es.onerror = () => {
@@ -763,10 +1158,118 @@ body.on-usage .us-sec{min-height:0}
 @media (prefers-reduced-motion:reduce){.dg-btn[aria-busy="true"] .dg-i{animation:none}.us-hud{transition:none}}
 `;
 
+/* Models leaderboard + budget editor: plain hud_next DOM, same tokens as the rest of the page. */
+const MD_CSS = `.md{display:flex;flex-direction:column;gap:12px;min-width:0}
+.md-head{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:10px}
+.md-head h2{margin:0;font:500 22px/1.2 "Newsreader",Georgia,serif;color:var(--ink)}
+.md-sub{margin:2px 0 0;font-size:12px;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.md-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:10.5px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;white-space:nowrap}
+.md-stale{color:#8A6100;background:#FBF0D6}
+.md-warn{color:#8A6100;background:#FBF0D6}
+.md-bad{color:#A23A2C;background:#F9E3DE}
+.md-tag{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;color:var(--muted);background:var(--cloud);white-space:nowrap}
+.md-note{margin:0;font-size:12px;color:var(--muted)}
+.md-btn{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 12px;border:1px solid var(--hair);border-radius:var(--radius);background:var(--surface);color:var(--ink);font:500 13px "Instrument Sans",system-ui,sans-serif;cursor:pointer}
+.md-btn:hover{background:var(--cloud)}
+.md-btn:focus-visible,.md-axes button:focus-visible,.bd-input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.md-btn[aria-busy="true"]{opacity:.7;cursor:progress}
+.md-btn[aria-pressed="true"]{background:var(--sky-chip-hi);color:var(--sky-ink)}
+.md-axes{display:flex;gap:4px;padding:4px;border:1px solid var(--hair);border-radius:var(--radius);background:var(--surface);overflow-x:auto;max-width:100%}
+.md-axes button{border:0;background:none;padding:6px 10px;border-radius:8px;font:500 12px "Instrument Sans",system-ui,sans-serif;color:var(--muted);cursor:pointer;white-space:nowrap}
+.md-axes button:hover{color:var(--ink)}
+.md-axes button[aria-pressed="true"]{background:var(--sky-chip-hi);color:var(--sky-ink)}
+.md-filter{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.md-search{height:34px;min-width:160px;flex:1 1 220px;max-width:320px;padding:0 10px;border:1px solid var(--hair);border-radius:var(--radius);background:var(--surface);color:var(--ink);font:400 13px "Instrument Sans",system-ui,sans-serif}
+.md-scroll{overflow:auto;border:1px solid var(--hair);border-radius:var(--radius);background:var(--surface);max-width:100%}
+.md-table{width:100%;border-collapse:collapse;font-size:13px;min-width:760px}
+.md-table th,.md-table td{padding:8px 10px;border-bottom:1px solid var(--hair);text-align:left;white-space:nowrap}
+.md-table thead th{position:sticky;top:0;z-index:1;background:var(--surface);font-size:10.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+.md-table tbody tr:last-child td{border-bottom:0}
+.md-table .num{text-align:right;font:12px "JetBrains Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}
+.md-rank{width:34px;color:var(--muted);font:12px "JetBrains Mono",ui-monospace,monospace}
+.md-val{font-weight:600}
+.md-model{display:flex;align-items:center;gap:8px;min-width:0}
+.md-swatch{width:8px;height:8px;border-radius:2px;flex:none}
+.md-model b{font-weight:500;max-width:280px;overflow:hidden;text-overflow:ellipsis}
+.md-cell-badges{display:inline-flex;gap:4px;flex-wrap:wrap}
+.md-prov{color:var(--muted);font-size:12px}
+.md-empty{padding:18px;text-align:center;color:var(--muted);font-size:13px}
+@media (max-width:700px){.md-table .md-hide-sm{display:none}}
+
+.bd{display:grid;gap:14px;min-width:0}
+.bd-cards{display:grid;gap:14px;min-width:0}
+.bd-card{background:var(--surface);border:1px solid var(--hair);border-radius:var(--radius);padding:14px 16px;min-width:0}
+.bd-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:10px}
+.bd-head h3{margin:0;font-size:14px;font-weight:600;color:var(--ink)}
+.bd-note{margin:0;font-size:12px;color:var(--muted)}
+.bd-list{display:grid;gap:12px}
+.bd-row{display:grid;grid-template-columns:minmax(130px,1.2fr) minmax(80px,auto) minmax(150px,auto);gap:10px 12px;align-items:center;padding-top:10px;border-top:1px solid var(--hair);min-width:0}
+.bd-row:first-child{border-top:0;padding-top:0}
+.bd-name{display:flex;flex-direction:column;min-width:0}
+.bd-name b{font-size:13px;font-weight:500;color:var(--ink)}
+.bd-name small{font:11px "JetBrains Mono",ui-monospace,monospace;color:var(--muted);font-variant-numeric:tabular-nums}
+.bd-bar{height:6px;margin-top:5px;border-radius:999px;background:var(--cloud);overflow:hidden}
+.bd-fill{height:100%;border-radius:999px;background:var(--accent);transition:width .2s ease}
+.bd-status{display:flex;flex-direction:column;gap:4px;align-items:flex-start;min-width:0}
+.bd-pct{font:600 13px "JetBrains Mono",ui-monospace,monospace;color:var(--ink);font-variant-numeric:tabular-nums}
+.bd-form{display:flex;gap:6px;align-items:center;justify-self:end}
+.bd-input{height:32px;width:112px;padding:0 8px;border:1px solid var(--hair);border-radius:8px;background:var(--ground);color:var(--ink);font:12px "JetBrains Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}
+.bd-btn{height:32px;padding:0 11px;border:1px solid var(--hair);border-radius:8px;background:var(--surface);color:var(--ink);font:500 12px "Instrument Sans",system-ui,sans-serif;cursor:pointer}
+.bd-btn:hover{background:var(--cloud)}
+.bd-bars{display:flex;align-items:flex-end;gap:2px;height:110px;padding-top:4px}
+.bd-col{flex:1 1 0;display:flex;flex-direction:column;justify-content:flex-end;height:100%;min-width:0}
+.bd-col i{display:block;background:var(--accent);border-radius:2px 2px 0 0;min-height:1px}
+.bd-col:hover i{background:var(--sky-ink)}
+.bd-axis{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font:11px "JetBrains Mono",ui-monospace,monospace;color:var(--muted)}
+.bd-legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px}
+.bd-lg{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);white-space:nowrap}
+.bd-lg i{width:8px;height:8px;border-radius:2px;flex:none}
+.bd-lg b{color:var(--ink);font-weight:500}
+.bd-cop-row{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:baseline;padding-top:8px;border-top:1px solid var(--hair);min-width:0}
+.bd-cop-row:first-child{border-top:0;padding-top:0}
+.bd-cop-day{font:12px "JetBrains Mono",ui-monospace,monospace;color:var(--ink);font-variant-numeric:tabular-nums}
+.bd-cop-n{font-size:12px;color:var(--muted)}
+.bd-cop-files{display:flex;flex-wrap:wrap;gap:4px;min-width:0}
+.bd-cop-files .md-tag{font:11px "JetBrains Mono",ui-monospace,monospace;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+@media (min-width:900px){
+  .bd-cards{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}
+  .bd-cards>.bd-card:first-child{grid-row:span 2}
+}
+@media (prefers-reduced-motion:reduce){.bd-fill{transition:none}}`;
+
+/* Diagnostics cards added natively: governor/budget guard and learned routing weights. */
+const DGX_CSS = `.dg-gov{display:flex;align-items:center;gap:8px;min-width:110px;flex:none}
+.dg-gov .dg-meter{display:block;width:64px;height:4px;border-radius:2px;background:var(--cloud);overflow:hidden}
+.dg-gov em{font:11px "JetBrains Mono",ui-monospace,monospace;color:var(--muted);font-style:normal;font-variant-numeric:tabular-nums}
+.dg-subhead{font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:14px 0 0}
+.dg-wt-scroll{overflow:auto;max-height:320px;margin-top:2px}
+.dg-wt{width:100%;border-collapse:collapse;font-size:12px;min-width:560px}
+.dg-wt th,.dg-wt td{padding:7px 8px;text-align:left;white-space:nowrap;border-bottom:1px solid var(--cloud)}
+.dg-wt thead th{position:sticky;top:0;background:var(--surface);z-index:1;font-size:10.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+.dg-wt tbody tr:last-child td{border-bottom:0}
+.dg-wt td.num,.dg-wt th.num{text-align:right;font-family:"JetBrains Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}
+.dg-wt-route{display:flex;flex-direction:column;min-width:0}
+.dg-wt-route small{font-size:11px;color:var(--muted)}
+@media (min-width:1024px){
+  #dg>.dg-c-gov{grid-column:span 5}
+  #dg>.dg-c-weights{grid-column:span 7}
+}`;
+
+function ensureCss(id, css) {
+  if (document.getElementById(id)) return;
+  document.head.append(Object.assign(document.createElement("style"), { id, textContent: css }));
+}
+ensureCss("md-css", MD_CSS);
+ensureCss("dgx-css", DGX_CSS);
+
 let wrap = null;
+function closeDiagStream() {
+  if (dg.es) { try { dg.es.close(); } catch (_) {} dg.es = null; }
+  clearInterval(dg.timer); dg.timer = 0;
+}
 function unmount() {
   document.body.classList.remove("on-usage");
-  if (dg.es) { dg.es.close(); dg.es = null; }
+  closeDiagStream();
   wrap?.remove(); wrap = null; diagEl = null; schedule();
 }
 /* ---------- Tokens: what code packets, skeletons and symbol reads saved ---------- */
@@ -937,4 +1440,7 @@ function mount() {
   }
 }
 document.addEventListener("page:render", mount);
+// Ensure the secondary diagnostics SSE stream is closed on navigation away and on unload.
+window.addEventListener("pagehide", closeDiagStream);
+window.addEventListener("beforeunload", closeDiagStream);
 mount();

@@ -8,6 +8,9 @@ the copy is idempotent, and the HUD's paging and live stream work unchanged.
 
 History the handoff copied into the new session keeps its original timestamps,
 which fall before the segment's start: those are skipped, so nothing shows twice.
+A late copy (a segment mirrored when the chat is next opened) lands after newer
+events; a user turn the first chat already holds from the same moment (the handoff
+primer) is skipped too, or it would show again at the bottom.
 """
 
 from __future__ import annotations
@@ -16,6 +19,33 @@ from typing import Any, Mapping
 
 # Events Subway itself writes about the switch: the first chat already has its own.
 _SKIP_ROLES = ("subway",)
+# A user turn in the first chat within this many seconds of the copy is the same turn.
+_SAME_TURN_S = 10 * 60
+
+
+def _tail_ts(root: str, base_dir: str | None) -> float:
+    import os
+
+    from manifest import store
+
+    path = os.path.join(store.get_thread_dir(root, base_dir), "manifest.jsonl")
+    for ev in reversed(store._recent_events(path, 5)):
+        ts = store._event_ts(ev)
+        if ts:
+            return ts
+    return 0.0
+
+
+def _user_turns(root: str, base_dir: str | None) -> dict[str, list[float]]:
+    from manifest import store
+
+    out: dict[str, list[float]] = {}
+    for ev in store.read_events(root, base_dir=base_dir):
+        text = store._user_text_value(ev)
+        ts = store._event_ts(ev)
+        if text is not None and ts:
+            out.setdefault(text, []).append(ts)
+    return out
 
 
 def _segment_of(rec: Mapping[str, Any], session_id: str) -> Mapping[str, Any] | None:
@@ -58,6 +88,8 @@ def mirror_segment(session_id: str, provider: str = "", *, base_dir: str | None 
     except Exception:
         return 0
     copies = []
+    tail: float | None = None
+    root_users: dict[str, list[float]] | None = None
     for ev in events:
         d = ev.to_dict() if hasattr(ev, "to_dict") else dict(ev)
         if str(d.get("role") or "") in _SKIP_ROLES:
@@ -71,6 +103,16 @@ def mirror_segment(session_id: str, provider: str = "", *, base_dir: str | None 
             continue
         if store.has_event_id(root, str(d["id"]), base_dir=base_dir):
             continue
+        text = store._user_text_value(d)
+        if text is not None:
+            ts = float(d.get("ts") or 0.0)
+            if tail is None:
+                tail = _tail_ts(root, base_dir)
+            if ts < tail:  # a late copy: only then is the whole first chat read
+                if root_users is None:
+                    root_users = _user_turns(root, base_dir)
+                if any(abs(t - ts) <= _SAME_TURN_S for t in root_users.get(text, ())):
+                    continue
         d.pop("seq", None)
         d["thread"] = root
         copies.append(d)

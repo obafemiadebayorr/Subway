@@ -1,5 +1,5 @@
 /* Global Lineage & Work-Graph Atlas (Canvas-First) + Timeline view for #threads. */
-import { h, api, toast } from "/hud/lib.js";
+import { h, api, toast } from "./lib.js";
 import { shadowHost, hudSheet } from "./usage.js";
 
 const ROUTE = "threads";
@@ -23,6 +23,7 @@ let root = null;
 let box = null;
 let timer = 0;
 let lastSig = "";
+let threadsProx = null;
 
 const state = {
   scope: "subway",
@@ -42,6 +43,11 @@ const state = {
   hoverId: "",
   pinnedLocal: new Set(),
   settledLocal: new Set(),
+  exclOpen: false,
+  excl: null,
+  logFor: "",
+  logText: "",
+  logLoading: false,
 };
 
 const CSS = `
@@ -58,6 +64,26 @@ const CSS = `
 .seg button[aria-pressed="true"]{background:var(--sky-chip-hi);color:var(--sky-ink);font-weight:600}
 .atlas-search{min-width:170px;max-width:240px;padding:6px 10px;border-radius:8px;border:1px solid var(--hair);background:var(--ground);color:var(--ink);font:inherit;font-size:12.5px}
 .atlas-search:focus{outline:2px solid var(--ochre);outline-offset:1px}
+.excl-card{background:var(--surface);border:1px solid var(--hair);border-radius:var(--radius);padding:14px 16px;display:flex;flex-direction:column;gap:12px}
+.excl-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.excl-head h3{margin:0;font-size:14px;font-weight:600}
+.excl-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+.excl-col{display:flex;flex-direction:column;gap:6px}
+.excl-col label{font-size:11.5px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.excl-add{display:flex;gap:6px}
+.excl-add input{flex:1;min-width:0;padding:5px 9px;border:1px solid var(--hair);border-radius:8px;background:var(--ground);color:var(--ink);font:inherit;font-size:12.5px}
+.excl-chips{display:flex;flex-wrap:wrap;gap:6px}
+.excl-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;background:var(--ground);border:1px solid var(--hair);font-size:12px;color:var(--ink)}
+.excl-chip button{border:0;background:none;color:var(--muted);cursor:pointer;padding:0 2px;font:inherit;line-height:1}
+.excl-chip button:hover{color:#B42318}
+.qp-log{margin-top:8px;max-height:180px;overflow:auto;padding:8px 10px;border-radius:8px;background:var(--ground);border:1px solid var(--hair);font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;color:var(--ink)}
+.excl-panel{display:flex;flex-direction:column;gap:10px;padding:12px 14px;background:var(--surface);border:1px solid var(--hair);border-radius:var(--radius)}
+.excl-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.excl-chips{display:flex;gap:6px;flex-wrap:wrap}
+.excl-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;background:var(--ground);border:1px solid var(--hair);font-size:12px;color:var(--ink)}
+.excl-chip button{border:0;background:none;color:var(--muted);cursor:pointer;font:inherit;padding:0 2px}
+.excl-chip button:hover{color:var(--ink)}
+.qp-log{margin-top:8px;max-height:180px;overflow:auto;padding:8px 10px;border-radius:8px;background:var(--ground);border:1px solid var(--hair);font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;color:var(--ink)}
 .zoom-bar{display:inline-flex;align-items:center;gap:4px;padding:3px;border-radius:10px;background:var(--ground);border:1px solid var(--hair)}
 .btn{border:1px solid var(--hair);background:var(--surface);color:var(--ink);border-radius:8px;padding:5px 9px;font:inherit;font-size:12.5px;font-weight:500;cursor:pointer;white-space:nowrap}
 .btn:hover{background:var(--cloud)}
@@ -444,6 +470,109 @@ function loadQpTasks(id) {
     .finally(() => { qpTasksLoading.delete(id); paint(); });
 }
 
+async function loadExclusions() {
+  try {
+    const r = await fetch("/api/exclusions", { cache: "no-store" });
+    if (r.ok) {
+      const d = await r.json();
+      const raw = (d && d.exclusions) || d || {};
+      state.excl = {
+        apps: Array.isArray(raw.apps) ? raw.apps : [],
+        projects: Array.isArray(raw.projects) ? raw.projects : [],
+      };
+    }
+  } catch (_) {}
+  paint();
+}
+
+async function saveExclusions(next) {
+  try {
+    const r = await fetch("/api/exclusions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(next),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const d = await r.json();
+    const raw = (d && d.exclusions) || next;
+    state.excl = {
+      apps: Array.isArray(raw.apps) ? raw.apps : [],
+      projects: Array.isArray(raw.projects) ? raw.projects : [],
+    };
+    await loadData(true);
+    paint();
+  } catch (e) {
+    toast?.(e.message || "Failed to save exclusions");
+  }
+}
+
+function renderExclusionsPanel() {
+  const ex = state.excl || { apps: [], projects: [] };
+  const makeSection = (title, key, placeholder) => {
+    const items = ex[key] || [];
+    const inp = h("input", { class: "atlas-search", type: "text", placeholder, "aria-label": `Add excluded ${title}` });
+    const add = () => {
+      const v = inp.value.trim();
+      if (!v || items.includes(v)) return;
+      inp.value = "";
+      saveExclusions({ ...ex, [key]: [...items, v] });
+    };
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } });
+    return h("div", { class: "excl-row" },
+      h("strong", { style: "font-size:12px;min-width:72px" }, title),
+      h("div", { class: "excl-chips" },
+        ...items.map((v) => h("span", { class: "excl-chip" },
+          v,
+          h("button", { type: "button", "aria-label": `Remove ${v}`, onclick: () => saveExclusions({ ...ex, [key]: items.filter((x) => x !== v) }) }, "×")
+        )),
+        !items.length ? h("span", { style: "font-size:12px;color:var(--muted)" }, "None") : null
+      ),
+      inp,
+      h("button", { class: "btn", type: "button", onclick: add }, "Add")
+    );
+  };
+  return h("div", { class: "excl-panel" },
+    h("div", { class: "excl-row", style: "justify-content:space-between" },
+      h("strong", { style: "font-size:13px" }, "Excluded apps & projects"),
+      h("button", { class: "btn", type: "button", onclick: () => { state.exclOpen = false; paint(); } }, "Done")
+    ),
+    makeSection("Apps", "apps", "e.g. cursor, devin"),
+    makeSection("Projects", "projects", "e.g. /tmp/scratch")
+  );
+}
+
+async function toggleThreadLog(node) {
+  const tid = node.chatId || node.id;
+  if (state.logFor === tid) {
+    state.logFor = "";
+    state.logText = "";
+    paint();
+    return;
+  }
+  state.logFor = tid;
+  state.logLoading = true;
+  state.logText = "";
+  paint();
+  try {
+    const r = await fetch(`/api/thread_log_read?id=${encodeURIComponent(tid)}`, { cache: "no-store" });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      state.logText = d.error || `No thread log (${r.status})`;
+    } else if (Array.isArray(d.entries)) {
+      state.logText = d.entries.length
+        ? d.entries.slice(-40).map((e) => `${e.ts || ""} [${e.kind || e.type || "event"}] ${e.summary || e.message || JSON.stringify(e)}`).join("\n")
+        : "Thread log is empty.";
+    } else {
+      state.logText = JSON.stringify(d, null, 2).slice(0, 6000);
+    }
+  } catch (e) {
+    state.logText = `Failed to load log: ${e.message || e}`;
+  } finally {
+    state.logLoading = false;
+    paint();
+  }
+}
+
 function renderQuickPeek(node) {
   if (!node) return null;
   const pinned = node.pinned || state.pinnedLocal.has(node.id);
@@ -470,8 +599,12 @@ function renderQuickPeek(node) {
     h("div", { class: "qp-actions" },
       h("button", { class: "btn primary", type: "button", onclick: () => openInHome(node.chatId || node.id) }, "Open in Home"),
       h("button", { class: "btn", type: "button", onclick: () => togglePin(node) }, pinned ? "Unpin" : "Pin"),
-      h("button", { class: "btn", type: "button", onclick: () => settleThread(node) }, "Settle")
-    )
+      h("button", { class: "btn", type: "button", onclick: () => settleThread(node) }, "Settle"),
+      h("button", { class: "btn", type: "button", onclick: () => toggleThreadLog(node) }, state.logFor === (node.chatId || node.id) ? "Hide log" : "Log")
+    ),
+    state.logFor === (node.chatId || node.id)
+      ? h("pre", { class: "qp-log" }, state.logLoading ? "Loading thread log…" : (state.logText || "No log entries."))
+      : null
   );
 }
 
@@ -617,6 +750,12 @@ function paint() {
         value: state.query,
         oninput: (e) => { state.query = e.target.value; paint(); },
       }),
+      h("button", {
+        class: "btn",
+        type: "button",
+        "aria-pressed": String(state.exclOpen),
+        onclick: () => { state.exclOpen = !state.exclOpen; if (state.exclOpen && !state.excl) loadExclusions(); else paint(); },
+      }, "Exclusions"),
       state.view === "canvas" ? h("div", { class: "zoom-bar", role: "group", "aria-label": "Zoom controls" },
         h("button", { class: "btn", type: "button", "aria-label": "Zoom out", onclick: () => { state.zoom = Math.max(0.25, Number((state.zoom - 0.15).toFixed(2))); paint(); } }, "-"),
         h("span", { class: "zoom-pct" }, `${Math.round(state.zoom * 100)}%`),
@@ -634,10 +773,37 @@ function paint() {
   );
 
   const parts = [toolbar, legend];
+  if (state.exclOpen) parts.push(renderExclusionsPanel());
   if (state.error) parts.push(h("div", { class: "err" }, state.error));
   parts.push(stageEl);
   box.replaceChildren(...parts);
   lastSig = JSON.stringify({ t: state.threads.length, h: state.history.length, w: state.workers.length, s: state.scope, e: state.error });
+  syncThreadsProxRail();
+}
+
+/* proximity-sidebar scroller rail for #threads (visible thread rows / lifecycle groups) */
+function collectThreadsProxItems(root) {
+  if (!root || !root.querySelectorAll) return [];
+  const els = [...root.querySelectorAll(".atlas-node,.tl-item,.legend-item")].filter((el) => {
+    if (!el || el.hidden) return false;
+    try { return !!(el.offsetWidth || el.offsetHeight || (el.getClientRects && el.getClientRects().length)); } catch (_) { return true; }
+  });
+  return els.map((el, i) => {
+    const titleEl = el.querySelector && (el.querySelector(".node-title,.tl-title,.legend-item") || el.querySelector(".node-title,.tl-title"));
+    const raw = (titleEl ? titleEl.textContent : (el.textContent || "")).replace(/\s+/g, " ").trim();
+    const kind = el.classList && el.classList.contains("legend-item") ? "title" : "body";
+    return { id: "th-prox-" + i, kind, label: raw.slice(0, 80) || "Thread", el };
+  });
+}
+function syncThreadsProxRail() {
+  if (!window.SubwayProxRail) return;
+  const scope = box || wrap;
+  if (!scope) { if (threadsProx) { threadsProx.destroy(); threadsProx = null; } return; }
+  const items = collectThreadsProxItems(scope);
+  if (!items.length) { if (threadsProx) { threadsProx.destroy(); threadsProx = null; } return; }
+  if (threadsProx) threadsProx.update(items);
+  else threadsProx = window.SubwayProxRail.mount({ scrollEl: window, className: "prox-threads", ariaLabel: "Threads", items });
+  if (threadsProx) threadsProx.syncScroll();
 }
 
 async function tick() {

@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 try:
-    import os_wake as _os_wake
+    from system import os_wake as _os_wake
 except Exception:  # pragma: no cover
     _os_wake = None  # type: ignore
 
@@ -840,18 +840,76 @@ def t_schedule_toggle(id: str = "", enabled: Any = None) -> str:
     return "%s %s" % ("Enabled" if on else "Disabled", sid)
 
 
-def arm_resume(chat_id: str, resets_at: float, provider_name: str = "") -> Optional[Dict[str, Any]]:
-    """One-shot note into `chat_id` a minute after its usage limit resets, so the chat picks up
-    its work by itself. Idempotent per (chat, reset time). Never raises."""
+def _resume_enabled() -> bool:
     try:
+        from hud_server import settings_api
+        return bool(settings_api.value("auto_resume_after_limit"))
+    except Exception:
+        return False
+
+
+def _resume_group(rec: Dict[str, Any]) -> tuple:
+    m = re.match(r"^Your (.*?)\s?usage limit", str(rec.get("prompt") or ""))
+    prov = (m.group(1).strip().lower() if m else "") or "default"
+    return (prov, str(rec.get("cron") or ""))
+
+
+def _pid_dead(target: str) -> bool:
+    m = re.match(r"^agy-(\d+)$", str(target or ""))
+    if not m:
+        return False
+    try:
+        os.kill(int(m.group(1)), 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except Exception:
+        return False
+
+
+def _is_resume(r: Dict[str, Any]) -> bool:
+    return str(r.get("key") or "").startswith("resume|")
+
+
+def prune_stale_resume_schedules(keep_group: Optional[tuple] = None) -> int:
+    """Remove dead-PID and duplicate `Resume after limit reset` schedules; returns how many."""
+    removed = 0
+    try:
+        seen = set()
+        if keep_group is not None:
+            seen.add(keep_group)
+        for r in list(list_()):
+            if not _is_resume(r):
+                continue
+            grp = _resume_group(r)
+            if _pid_dead(r.get("to")) or grp in seen:
+                if remove(str(r.get("id"))):
+                    removed += 1
+            else:
+                seen.add(grp)
+    except Exception:
+        pass
+    return removed
+
+
+def arm_resume(chat_id: str, resets_at: float, provider_name: str = "") -> Optional[Dict[str, Any]]:
+    """One-shot note into `chat_id` a minute after its usage limit resets. Opt-in
+    (auto_resume_after_limit); deduped per (provider, reset minute). Never raises."""
+    try:
+        if not _resume_enabled():
+            return None
         chat_id = str(chat_id or "").strip()
         if not chat_id or not resets_at:
             return None
-        key = "resume|%s|%d" % (chat_id, int(resets_at))
-        if any(r.get("key") == key for r in list_()):
-            return None
         at = datetime.fromtimestamp(float(resets_at) + 60)
         cron = "%d %d %d %d *" % (at.minute, at.hour, at.day, at.month)
+        prov = (provider_name or "").strip().lower() or "default"
+        key = "resume|%s|%s" % (prov, at.strftime("%Y-%m-%d %H:%M"))
+        if any(r.get("key") == key for r in list_()):
+            return None
+        prune_stale_resume_schedules(keep_group=None)
+        if any(_is_resume(r) and _resume_group(r) == (prov, cron) for r in list_()):
+            return None
         text = ("Your %susage limit has reset. Continue the work you were doing when the limit hit: "
                 "check the task board (task_list) and your last turn, then carry on." % (provider_name + " " if provider_name else ""))
         return add("Resume after limit reset", cron, text, to=chat_id, once=True, key=key)

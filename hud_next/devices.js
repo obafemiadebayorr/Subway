@@ -327,7 +327,16 @@ let stationData = null, pairData = null, peersData = null;
 let peerModels = null, peerMcps = null, vmsData = [];
 const activityData = {}; // peer_id -> /api/peers/activity payload
 let activityTimer = 0;
-const ACTIVITY_POLL_MS = 5000;
+// Linked stations have no push channel to this HUD, so their activity is fetched: on a
+// local push (peer_watch republishes remote worker changes), when the page is shown again,
+// and on a slow fallback that stops while the page is hidden. No 5s polling.
+const ACTIVITY_FALLBACK_MS = 60000;
+const PUSH_REFRESH_GAP_MS = 3000; // a burst of pushes reloads once
+let pushTimer = 0, onVisible = null;
+function startActivityFallback() {
+  clearInterval(activityTimer);
+  activityTimer = (!document.hidden && (peersData?.peers || []).length) ? setInterval(refreshActivity, ACTIVITY_FALLBACK_MS) : 0;
+}
 let linkFormOpen = false, myLinkInfo = null, phoneLink = null;
 const tickers = new Set();
 
@@ -539,7 +548,7 @@ function openIdeFor(p, name) {
   activeIdePeer = { peer_id: p.peer_id, name };
   ideData = null;
   stopIdePoll();
-  ideTimer = setInterval(refreshIde, IDE_POLL_MS);
+  if (!document.hidden) ideTimer = setInterval(refreshIde, IDE_POLL_MS);
   renderAll();
   refreshIde();
 }
@@ -1218,10 +1227,9 @@ async function load() {
     stationData = s; pairData = p; peersData = pr;
     vmsData = Array.isArray(vmr?.vms) ? vmr.vms : [];
     renderAll();
-    clearInterval(activityTimer);
+    startActivityFallback();
     if ((pr?.peers || []).length) {
       refreshActivity();
-      activityTimer = setInterval(refreshActivity, ACTIVITY_POLL_MS);
       fetch("/api/peers/models").then((r) => r.json()).then((m) => {
         peerModels = {};
         for (const st of (m.stations || [])) if (st) for (const k of [st.station, st.peer_id]) if (k) peerModels[k] = st;
@@ -1252,7 +1260,9 @@ let onPush = null;
 function unmount() {
   clearInterval(timer); clearInterval(tickTimer); tickTimer = 0;
   clearInterval(activityTimer); activityTimer = 0;
+  clearTimeout(pushTimer); pushTimer = 0; stopIdePoll();
   if (onPush) { window.removeEventListener("subway:push", onPush); onPush = null; }
+  if (onVisible) { document.removeEventListener("visibilitychange", onVisible); onVisible = null; }
   try { closeViewerNow(); } catch (_) {}
   clearTicks();
   wrap?.remove(); wrap = null;
@@ -1266,7 +1276,19 @@ function mount() {
   if (!document.getElementById("dv-css")) document.head.append(Object.assign(document.createElement("style"), { id: "dv-css", textContent: CSS }));
   wrap = document.createElement("div"); wrap.className = "dv-wrap";
   document.getElementById("page").append(wrap);
-  load(); onPush = () => { if (wrap?.isConnected && !document.hidden) load(); }; window.addEventListener("subway:push", onPush);
+  load();
+  onPush = () => {
+    if (pushTimer) return;
+    pushTimer = setTimeout(() => { pushTimer = 0; if (wrap?.isConnected && !document.hidden) load(); }, PUSH_REFRESH_GAP_MS);
+  };
+  window.addEventListener("subway:push", onPush);
+  onVisible = () => {
+    if (!wrap?.isConnected) return;
+    if (document.hidden) { clearInterval(activityTimer); activityTimer = 0; stopIdePoll(); return; }
+    load();
+    if (activeIdePeer && !ideTimer) { ideTimer = setInterval(refreshIde, IDE_POLL_MS); refreshIde(); }
+  };
+  document.addEventListener("visibilitychange", onVisible);
 }
 
 document.addEventListener("page:render", mount);

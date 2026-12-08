@@ -5,8 +5,8 @@ import time
 import urllib.error
 import urllib.request
 
-import mcp_hub
-import mcp_tasks
+from mcp import hub as mcp_hub
+from mcp import tasks as mcp_tasks
 
 
 _reaper_started = False
@@ -62,7 +62,7 @@ def _reaper_loop():
 def _revoke_finished_grants():
     """Proxy grants end with their worker (50c-7)."""
     try:
-        import mcp_grants
+        from mcp import grants as mcp_grants
         for g in mcp_grants.active_grants():
             rec = mcp_tasks._load_worker(g.get("worker_id"))
             if not rec or rec.get("status") not in ("running", "launching", "pending_approval", "queued"):
@@ -153,7 +153,7 @@ def _gate(worker_id, server, tool, args):
     if not worker_id:
         return "allow"  # the owner's own chat calling its own server
     try:
-        import permissions
+        import security.permissions as permissions
         meta = mcp_tasks._load_worker(worker_id) or {}
         if not meta.get("id"):
             return "unknown worker"
@@ -173,7 +173,7 @@ def _gate(worker_id, server, tool, args):
             return "allow" if rec.get("decision") == "allow" else str(rec.get("decision") or "deny")
         rem = min(1.0, max(0.05, end - time.time()))
         try:
-            import permissions as _perm
+            import security.permissions as _perm
             _perm.wait_for_activity(timeout=rem)
         except Exception:
             time.sleep(rem)

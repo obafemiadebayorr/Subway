@@ -9,7 +9,7 @@ Sources (never includes secret/cmd/prompt): ~/.subway/workers/worker_*.json
 from __future__ import annotations
 
 import glob
-import subway_home
+from core import subway_home
 import json
 import os
 import time

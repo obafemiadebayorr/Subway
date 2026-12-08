@@ -26,7 +26,7 @@ def _queue_lock(subway_dir: str):
     enqueue/remove/drain each do read → mutate → replace; without a cross-process
     lock two concurrent triggers overwrite each other and a queued run is lost."""
     try:
-        from store import _state_lock
+        from core.store import _state_lock
     except Exception:  # standalone use (tests); fall back to no locking
         yield
         return

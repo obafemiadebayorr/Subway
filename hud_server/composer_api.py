@@ -35,7 +35,7 @@ def dispatch(action: str, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]
 
     try:
         if action == "mail":
-            composer_mail = importlib.import_module("composer_mail")
+            composer_mail = importlib.import_module("mail.composer")
 
             def impl(p: Dict[str, Any]) -> Any:
                 return composer_mail.queue_mail(p.get("steps"), p.get("clock"), p.get("thread") or "")

@@ -7,6 +7,10 @@
 
   const BADGE_TYPES = new Set(["worker", "thread_spawn", "delegation", "mail", "wake", "report", "routing",
     "iteration", "thread_lifecycle", "land", "permission", "question", "plan", "tasks", "task"]);
+  /* Full-width conversation events: a compaction boundary, a continuation summary and a spawned
+     child thread keep their own row instead of folding into the collapsible steps trace. */
+  const EVENT_TYPES = new Set(["compact", "summary", "child_thread", "thread_digest",
+    "decision", "patch", "citations", "media_preview", "timeline_marker"]);
   const SPAWN_TOOLS = /^(spin_worker|spin_thread|spin_batch|spin_swarm|spin|run_concurrent|send_note|thread_send|post_mail|instruct_worker|reply_note)$/;
 
   function mk(doc, tag, cls, text) {
@@ -17,15 +21,54 @@
   }
 
   function formatEventTime(ts) {
-    const n = Number(ts);
-    if (!isFinite(n) || n <= 0) return "";
-    const d = new Date(n < 1e11 ? n * 1000 : n);
+    const sec = tsSec(ts);
+    if (sec == null || sec <= 0) return "";
+    const d = new Date(sec * 1000);
     if (isNaN(d.getTime())) return "";
     try {
       return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
     } catch (_e) {
       return "";
     }
+  }
+  function dayKey(sec) {
+    const d = new Date(sec * 1000);
+    if (isNaN(d.getTime())) return "";
+    const y = d.getFullYear(), m = String(d.getMonth() + 1).padStart(2, "0"), day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+  function dayLabel(sec) {
+    const d = new Date(sec * 1000);
+    if (isNaN(d.getTime())) return "";
+    const now = new Date();
+    const key = dayKey(sec);
+    if (key === dayKey(now.getTime() / 1000)) return "Today";
+    const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    if (key === dayKey(yest.getTime() / 1000)) return "Yesterday";
+    try {
+      const opts = { weekday: "short", month: "short", day: "numeric" };
+      if (d.getFullYear() !== now.getFullYear()) opts.year = "numeric";
+      return d.toLocaleDateString([], opts);
+    } catch (_e) {
+      return key;
+    }
+  }
+  function dateSep(doc, sec) {
+    const sep = mk(doc, "div", "cv-date-sep");
+    sep.setAttribute("role", "separator");
+    const k = dayKey(sec);
+    if (k) sep.setAttribute("data-day", k);
+    sep.appendChild(mk(doc, "span", "", dayLabel(sec)));
+    return sep;
+  }
+  function maybeDateSep(doc, wrap, st, ev) {
+    const sec = tsSec(ev && ev.ts);
+    if (sec == null || sec <= 0) return false;
+    const k = dayKey(sec);
+    if (!k || k === st.lastDay) return false;
+    st.lastDay = k;
+    wrap.appendChild(dateSep(doc, sec));
+    return true;
   }
 
   const COPY_TEXT = new Map();
@@ -104,6 +147,14 @@
     const tsText = fmt(ev && ev.ts);
     if (tsText) {
       const t = mk(doc, "time", "cv-footer-time", tsText);
+      const sec = tsSec(ev && ev.ts);
+      if (sec != null && sec > 0) {
+        const d = new Date(sec * 1000);
+        if (!isNaN(d.getTime())) {
+          try { t.setAttribute("datetime", d.toISOString()); } catch (_e) {}
+          try { t.setAttribute("title", d.toLocaleString()); } catch (_e) {}
+        }
+      }
       f.appendChild(t);
     }
     if (!isUser && ev && ev.model) {
@@ -256,7 +307,25 @@
     request_user_input: 'AskUserQuestion',
     ask_human: 'AskUserQuestion',
     question: 'AskUserQuestion',
-    exec: 'Bash'
+    exec: 'Bash',
+    // Antigravity
+    write_file: 'Write',
+    update_focus: 'Status',
+    manage_task: 'Agent',
+    call_mcp_tool: 'McpCall',
+    // Claude
+    toolsearch: 'Grep',
+    monitor: 'Bash',
+    taskstop: 'Agent',
+    artifact: 'Write',
+    sendmessage: 'Agent',
+    croncreate: 'Write',
+    skill: 'Read',
+    subagenthandback: 'Agent',
+    // Cursor
+    get_mcp_tools: 'Grep',
+    getdynamictools: 'Grep',
+    task_v2: 'Agent'
   };
   /* A provider's own notice (usage limit, API error, Claude's "<synthetic>" turns) is not a
      reply from the model: it renders as a system notice, like Subway's own. */
@@ -272,6 +341,7 @@
   function providerBlock(b) {
     if (!b || !b.type) return b;
     if (HIDDEN_BLOCKS.has(b.type)) return null;
+    if (b.type === "compaction" || b.type === "compact_boundary") return Object.assign({}, b, { type: "compact" });
     if (b.type === "error") {
       const msg = String(b.message || b.error || b.text || b.stop_reason || "The provider reported an error");
       return { type: "text", text: "Error: " + msg, notice: true };
@@ -288,6 +358,107 @@
     }
     return b;
   }
+/* ---------- defense-in-depth: raw attachment trailer cleanup ----------
+   A user text event from an older cached manifest may still carry a raw
+   `=== ATTACHMENTS (read these files by absolute path) ===` trailer. Strip it from
+   the displayed text bubble and render inline fallback file chips for any listed
+   paths when no sibling `attachment` block is already present. */
+  const ATTACH_MARK = "=== ATTACHMENTS (read these files by absolute path) ===";
+  const ATTACH_IMG_EXT = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|svg)$/i;
+  const MIME_BY_EXT = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", tif: "image/tiff", tiff: "image/tiff", heic: "image/heic", svg: "image/svg+xml" };
+  function isAbsPath(p) { return /^\//.test(p) || /^[A-Za-z]:[\\/]/.test(p) || /^\\\\/.test(p) || /^~\//.test(p); }
+  function baseName(p) { const s = String(p || ""); const parts = s.split(/[\\/]/); return parts[parts.length - 1] || s; }
+  /* Split a raw attachment trailer off `text`. Returns {text, paths}. No marker -> {text, [], }. */
+  function splitAttachmentTrailer(text) {
+    const s = String(text == null ? "" : text);
+    const idx = s.lastIndexOf(ATTACH_MARK);  // rpartition: last marker wins
+    if (idx < 0) return { text: s, paths: [] };
+    const head = s.slice(0, idx);
+    const tail = s.slice(idx + ATTACH_MARK.length);
+    const paths = [];
+    for (const raw of tail.split(/\r?\n/)) {
+      let l = raw.trim(); if (!l) continue;
+      if (l.startsWith("- ") || l.startsWith("* ")) l = l.slice(2).trim();
+      let p = l; const m = p.match(/^(.*?)\s+\(([^()]*)\)\s*$/); if (m) p = m[1].trim();  // drop a trailing " (note)"
+      if (p) paths.push(p);  // listed path -> inline fallback chip
+    }
+    return { text: head.replace(/\s+$/, ""), paths };
+  }
+  /* synthetic `attachment` block for a listed path when no real sibling attachment exists */
+  function synthAttachment(it, path) {
+    const name = baseName(path);
+    const ext = (name.match(/\.([a-z0-9]{1,5})$/i) || [])[1] || "";
+    const image = ATTACH_IMG_EXT.test(name);
+    const mime = image ? (MIME_BY_EXT[ext.toLowerCase()] || ("image/" + ext.toLowerCase())) : "";
+    const ev = Object.assign({}, it.ev, { block: { type: "attachment", kind: image ? "image" : "file", mime, name, size: 0, blob: "", path } });
+    return { ev, node: null, result: null, key: (it.key || "") + ":attach-trailer:" + path, __syntheticAttachment: true };
+  }
+  function hasSiblingAttachmentBlock(items, i) {
+    const list = items || []; const blockOf = (x) => (x && x.ev && x.ev.block) || {};
+    const isAttachment = (x) => blockOf(x).type === "attachment";
+    const isStub = (x) => { const b = blockOf(x); return b.type === "text" && x.ev && x.ev.role === "user" && IMAGE_STUB.test(String(b.text || "")); };
+    const isTextBoundary = (x) => { const b = blockOf(x); return b.type === "text" && !isStub(x); };
+    for (let j = i - 1; j >= 0; j--) { if (isAttachment(list[j])) return true; if (isTextBoundary(list[j])) break; }
+    for (let j = i + 1; j < list.length; j++) { if (isAttachment(list[j])) return true; if (isTextBoundary(list[j])) break; }
+    return false;
+  }
+  function setBubbleText(node, text) {
+    if (!node) return;
+    const body = node.querySelector ? node.querySelector(".blk-text-body") : null;
+    if (body) { body.textContent = text; body._rawText = text; return; }
+    if (hasClass(node, "hp-msg")) {  // homepanel fallback bubble: keep trailing controls (menu)
+      const menu = node.querySelector ? node.querySelector(".hp-mmenu") : null;
+      node.textContent = text; if (menu) node.appendChild(menu); return;
+    }
+    if (node.querySelector && node.children && node.children.length === 0) node.textContent = text;
+  }
+  /* normalize raw-trailer user text events: strip trailer + append synthetic fallback chips */
+  function normalizeAttachmentTrailers(items) {
+    const list = items || [];
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i]; const b = (it && it.ev && it.ev.block) || {};
+      if (it && it.ev && it.ev.role === "user" && b.type === "text" && String(b.text || "").indexOf(ATTACH_MARK) >= 0) {
+        const split = splitAttachmentTrailer(b.text);
+        if (split.paths.length || split.text !== String(b.text || "")) {
+          const ev = Object.assign({}, it.ev, { block: Object.assign({}, b, { text: split.text }) });
+          const cleaned = Object.assign({}, it, { ev });
+          setBubbleText(cleaned.node, split.text);
+          if (split.paths.length && !hasSiblingAttachmentBlock(list, i)) {
+            for (const path of split.paths) out.push(synthAttachment(it, path));
+          }
+          out.push(cleaned);
+          continue;
+        }
+      }
+      out.push(it);
+    }
+    return reorderUserAttachmentsBeforeText(out);
+  }
+
+  /* Attachments belong above the user message bubble. If a user `text` item is
+     immediately followed by one or more user `attachment` items from the same
+     user turn, move those attachments immediately BEFORE that user text.
+     Never reorders across turns or across non-user items. */
+  function isUserTextItem(it) { const b = (it && it.ev && it.ev.block) || {}; return !!it && !!it.ev && it.ev.role === "user" && b.type === "text"; }
+  function isUserAttachmentItem(it) { const b = (it && it.ev && it.ev.block) || {}; return !!it && !!it.ev && it.ev.role === "user" && b.type === "attachment"; }
+  function reorderUserAttachmentsBeforeText(items) {
+    const list = items || [];
+    const out = [];
+    let i = 0;
+    while (i < list.length) {
+      const it = list[i];
+      if (isUserTextItem(it)) {
+        let j = i + 1;
+        const atts = [];
+        while (j < list.length && isUserAttachmentItem(list[j])) { atts.push(list[j]); j++; }
+        if (atts.length) { for (const a of atts) out.push(a); out.push(it); i = j; continue; }
+      }
+      out.push(it); i++;
+    }
+    return out;
+  }
+
   function providerItems(items) {
     const out = [];
     for (const it of items || []) {
@@ -541,13 +712,22 @@
     return w;
   }
 
-  const IMG_MIME = /^image\/(png|jpe?g|gif|webp)$/i;
+  /* SVG renders in <img> without executing scripts; the blob route serves it with a strict CSP. */
+  const IMG_MIME = /^image\/(png|jpe?g|gif|webp|bmp|heic|tiff|svg\+xml)$/i;
   const IMAGE_STUB = /^\s*(\[Image[^\]]*\]\s*)+$/;
   /* Attachment preview: images as a small thumbnail (opens full size), user files as a chip. */
   function attachNode(doc, ev) {
     const b = ev.block || {};
     const mime = String(b.mime || "");
-    if (!b.blob) return null;
+    if (!b.blob) {
+      /* No stored blob (file unreadable, provider-native attachment, optimistic send):
+         a clean muted chip naming the file instead of silently dropping it. */
+      const name = String(b.name || "Attachment");
+      const chip = mk(doc, "span", "cv-file cv-file-muted cv-file-missing", name);
+      chip.setAttribute("title", name);
+      chip.setAttribute("style", "color: var(--muted)");  // muted: nothing stored behind it
+      return chip;
+    }
     const url = "/api/manifest/blob?thread=" + encodeURIComponent(ev.thread || "") + "&sha=" + encodeURIComponent(b.blob) + "&mime=" + encodeURIComponent(mime);
     if (IMG_MIME.test(mime)) {
       const a = mk(doc, "a", "cv-thumb");
@@ -801,15 +981,28 @@
     for (let i = kids.length - 1; i >= 0; i--) if (hasClass(kids[i], "cv-turn")) return kids[i];
     return null;
   }
+  /* A `[Image: …]` user stub is only hidden when a sibling attachment actually
+     accompanies that turn (a thumbnail or chip stands in for it); a native
+     provider image stub with no attachment blob must not vanish. */
+  function hasSiblingAttachment(items, i) {
+    const list = items || [];
+    const blockOf = (it) => (it && it.ev && it.ev.block) || {};
+    const isAttachment = (it) => blockOf(it).type === "attachment";
+    const isStub = (it) => { const b = blockOf(it); return b.type === "text" && it.ev.role === "user" && IMAGE_STUB.test(String(b.text || "")); };
+    const isTextBoundary = (it) => { const b = blockOf(it); return b.type === "text" && !isStub(it); };  // another message ends the turn
+    for (let j = i - 1; j >= 0; j--) { if (isAttachment(list[j])) return true; if (isTextBoundary(list[j])) break; }
+    for (let j = i + 1; j < list.length; j++) { if (isAttachment(list[j])) return true; if (isTextBoundary(list[j])) break; }
+    return false;
+  }
   /* Classify an item exactly the way layout() routes it. */
-  function kindOf(doc, it) {
+  function kindOf(doc, it, items, index) {
     const b = (it.ev && it.ev.block) || {};
     if (b.type === "attachment") {
       const an = attachNode(doc, it.ev);
       if (!an) return "attach-skip";
       return it.ev.role === "user" ? "attach-user" : "attach-agent";
     }
-    if (b.type === "text" && it.ev.role === "user" && IMAGE_STUB.test(String(b.text || ""))) return "user-img-stub";
+    if (b.type === "text" && it.ev.role === "user" && IMAGE_STUB.test(String(b.text || "")) && hasSiblingAttachment(items, index)) return "user-img-stub";
     if (b.type === "tool_call") {
       if (card(doc, b, it.result)) return "card";
       if (toolParts(b).subway) return "subway";
@@ -818,6 +1011,7 @@
     if (b.type === "text" && it.ev.role === "system") return "system";
     if (b.type === "text" && it.ev.role === "user") return "user";
     if (b.type === "text") return providerNotice(it.ev, b) ? "notice" : "reply";
+    if (EVENT_TYPES.has(b.type)) return "event";
     if (BADGE_TYPES.has(b.type)) return "badge";
     return "step";
   }
@@ -887,17 +1081,19 @@
   }
 
   function layout(wrap, items, state) {
-    items = providerItems(items);
+    items = normalizeAttachmentTrailers(providerItems(items));
     wrap.__cvTicketIds = new Set();  // a full render draws each worker's ticket afresh
     const doc = wrap.ownerDocument || document;
     const st = state || {};
     if (!st.open) st.open = new Set();
     if (!st.closed) st.closed = new Set();
+    st.lastDay = null;
     let turn = null, steps = [];
     const turns = [];
 
     function ensureTurn(ev) {
       if (turn) return turn;
+      maybeDateSep(doc, wrap, st, ev);
       turn = mk(doc, "section", "cv-turn");
       turn.appendChild(avatar(doc, ev.provider, ev.model));
       wrap.appendChild(turn);
@@ -923,7 +1119,7 @@
         flush(false);
         if (it.ev.role === "user") {
           turn = null;
-          if (!attachRow) { attachRow = mk(doc, "div", "cv-row cv-user cv-attach"); wrap.appendChild(attachRow); }
+          if (!attachRow) { maybeDateSep(doc, wrap, st, it.ev); attachRow = mk(doc, "div", "cv-row cv-user cv-attach"); wrap.appendChild(attachRow); }
           attachRow.appendChild(an);
         } else {
           const row = mk(doc, "div", "cv-mid cv-event");
@@ -933,7 +1129,7 @@
         continue;
       }
       attachRow = null;
-      if (b.type === "text" && it.ev.role === "user" && IMAGE_STUB.test(String(b.text || ""))) continue;  // the thumbnail stands in for it
+      if (b.type === "text" && it.ev.role === "user" && IMAGE_STUB.test(String(b.text || "")) && hasSiblingAttachment(items, i)) continue;  // the thumbnail stands in for it
       const cardNode = b.type === "tool_call" ? card(doc, b, it.result) : null;
       if (b.type === "tool_call" && !cardNode && toolParts(b).subway) {
         /* Subway actions ride their own full-width line, never folded into the steps. */
@@ -952,12 +1148,14 @@
         ensureTurn(it.ev).appendChild(row);
       } else if (b.type === "text" && it.ev.role === "system") {
         flush(false);
+        maybeDateSep(doc, wrap, st, it.ev);
         wrap.appendChild(sysNotice(doc, b, true));
       } else if (b.type === "text" && it.ev.role === "user") {
         flush(false);
         const sn = sysNotice(doc, b);
         if (sn) { wrap.appendChild(sn); const ur = userAfterNotice(doc, sn, it.ev); if (ur) { wrap.appendChild(ur); turn = null; } continue; }
         turn = null;
+        maybeDateSep(doc, wrap, st, it.ev);
         const row = mk(doc, "div", "cv-row cv-user");
         row.appendChild(it.node);
         row.appendChild(footer(doc, it.ev, true));
@@ -979,6 +1177,18 @@
         const row = mk(doc, "div", "cv-mid cv-event");
         row.appendChild(tk || it.node);
         ensureTurn(it.ev).appendChild(row);
+      } else if (EVENT_TYPES.has(b.type)) {
+        flush(false);
+        if (b.type === "compact") {
+          wrap.appendChild(it.node);
+          turn = null;  // a compaction boundary ends the current turn
+        } else {
+          const row = mk(doc, "div", "cv-mid cv-event");
+          if (it.ev.id) row.dataset.eventId = String(it.ev.id);
+          if (it.ev.seq != null) row.dataset.seq = String(it.ev.seq);
+          row.appendChild(it.node);
+          ensureTurn(it.ev).appendChild(row);
+        }
       } else {
         steps.push(it);
       }
@@ -993,12 +1203,19 @@
      turn or new turns, preserving grouping. A new step joins the open steps group; a new user
      message starts a new turn. Reuses the same rendering as layout(); never resets `wrap`. */
   function append(wrap, items, state) {
-    items = providerItems(items);
+    items = normalizeAttachmentTrailers(providerItems(items));
     const doc = wrap.ownerDocument || document;
     const st = state || {};
     if (!st.open) st.open = new Set();
     if (!st.closed) st.closed = new Set();
     if (!items || !items.length) return 0;
+    if (!st.lastDay) {
+      const wkids = kidsOf(wrap);
+      for (let wi = wkids.length - 1; wi >= 0; wi--) {
+        const wd = wkids[wi] && wkids[wi].getAttribute && wkids[wi].getAttribute("data-day");
+        if (wd) { st.lastDay = wd; break; }
+      }
+    }
     let turn = ("turn" in st) ? st.turn : lastTurn(wrap);
     if (turn && kidsOf(wrap).indexOf(turn) < 0) turn = lastTurn(wrap);  // detached: re-scan
     let steps = [];
@@ -1007,6 +1224,7 @@
 
     function ensureTurn(ev) {
       if (turn) return turn;
+      if (maybeDateSep(doc, wrap, st, ev)) added++;
       turn = mk(doc, "section", "cv-turn");
       turn.appendChild(avatar(doc, ev.provider, ev.model));
       wrap.appendChild(turn);
@@ -1024,7 +1242,7 @@
     for (let j = 0; j < items.length; j++) { const b = (items[j].ev && items[j].ev.block) || {}; if (b.type === "text" && items[j].ev.role === "user") lastUser = j; }
 
     // boundary: a new step merges into a trailing open steps group
-    if (kindOf(doc, items[0]) === "step" && turn) {
+    if (kindOf(doc, items[0], items, 0) === "step" && turn) {
       const kids = kidsOf(turn); const last = kids[kids.length - 1];
       if (last && isStepsContainer(last)) { const base = (last.__steps || []).slice(); domRemoveChild(turn, last); steps = base; }
     }
@@ -1032,14 +1250,14 @@
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       const b = (it.ev && it.ev.block) || {};
-      const kind = kindOf(doc, it);
+      const kind = kindOf(doc, it, items, i);
       if (kind === "attach-skip") continue;
       if (kind === "attach-user" || kind === "attach-agent") {
         const an = attachNode(doc, it.ev);
         flush(false);
         if (kind === "attach-user") {
           turn = null;
-          if (!attachRow) { attachRow = mk(doc, "div", "cv-row cv-user cv-attach"); wrap.appendChild(attachRow); added++; }
+          if (!attachRow) { if (maybeDateSep(doc, wrap, st, it.ev)) added++; attachRow = mk(doc, "div", "cv-row cv-user cv-attach"); wrap.appendChild(attachRow); added++; }
           attachRow.appendChild(an);
         } else {
           const row = mk(doc, "div", "cv-mid cv-event");
@@ -1066,10 +1284,12 @@
         ensureTurn(it.ev).appendChild(row);
       } else if (kind === "system") {
         flush(false);
+        if (maybeDateSep(doc, wrap, st, it.ev)) added++;
         wrap.appendChild(sysNotice(doc, b, true));
         added++;
       } else if (kind === "notice") {
         flush(false);
+        if (maybeDateSep(doc, wrap, st, it.ev)) added++;
         wrap.appendChild(sysNotice(doc, b, true));
         added++;
       } else if (kind === "user") {
@@ -1077,6 +1297,7 @@
         const sn = sysNotice(doc, b);
         if (sn) { wrap.appendChild(sn); const ur = userAfterNotice(doc, sn, it.ev); if (ur) { wrap.appendChild(ur); turn = null; } added++; continue; }
         turn = null;
+        if (maybeDateSep(doc, wrap, st, it.ev)) added++;
         const row = mk(doc, "div", "cv-row cv-user");
         row.appendChild(it.node);
         row.appendChild(footer(doc, it.ev, true));
@@ -1095,6 +1316,19 @@
         const row = mk(doc, "div", "cv-mid cv-event");
         row.appendChild(tk || it.node);
         ensureTurn(it.ev).appendChild(row);
+      } else if (kind === "event") {
+        flush(false);
+        if (b.type === "compact") {
+          wrap.appendChild(it.node);
+          turn = null;  // a compaction boundary ends the current turn
+          added++;
+        } else {
+          const row = mk(doc, "div", "cv-mid cv-event");
+          if (it.ev.id) row.dataset.eventId = String(it.ev.id);
+          if (it.ev.seq != null) row.dataset.seq = String(it.ev.seq);
+          row.appendChild(it.node);
+          ensureTurn(it.ev).appendChild(row);
+        }
       } else {
         steps.push(it);
       }
@@ -1107,7 +1341,7 @@
 
 
   function copyTextFor(key) { return COPY_TEXT.get(String(key)); }
-  const api = { layout, append, toolLabel, toolParts, fmtDur, tsSec, card, copyTextFor, TOOL_ALIAS };
+  const api = { layout, append, toolLabel, toolParts, fmtDur, tsSec, card, copyTextFor, TOOL_ALIAS, splitAttachmentTrailer, normalizeAttachmentTrailers, ATTACH_MARK };
   if (typeof window !== "undefined") { window.SubwayChatView = api; window.SubwayToolAlias = TOOL_ALIAS; }
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })();

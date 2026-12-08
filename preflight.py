@@ -179,7 +179,7 @@ def check_provider(provider: str, model: str) -> List[str]:
     # (b) model currently marked bad (honours reset_time, the 24h window and stall cooldowns)
     if model:
         try:
-            import local_models
+            from models import local as local_models
             if local_models._model_is_bad(model):
                 warnings.append(f"model marked bad: {model}")
         except Exception:
@@ -218,7 +218,7 @@ def _context_sources() -> List[dict]:
         for m in (pi.get("models") or []) if isinstance(pi, dict) else []:
             if isinstance(m, dict):
                 rows.append({"names": [str(m.get("id") or "")], "ctx": m.get("contextWindow") or m.get("context")})
-        import local_models
+        from models import local as local_models
         disc = local_models.load_discovered_models()
         for key, rec in ((disc.get("models") or {}) if isinstance(disc, dict) else {}).items():
             if isinstance(rec, dict):
@@ -401,7 +401,7 @@ def run(prompt: str, project_dir: str, provider: str, model: str) -> List[str]:
         pass
 
     try:
-        from worker_digest import lines_for
+        from workers.digest import lines_for
         brief_paths = extract_brief_paths(prompt)
         digest = lines_for(brief_paths, provider, model=model)
         if digest:

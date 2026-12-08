@@ -87,7 +87,7 @@ def _install_url(slug: str) -> str:
 
 def _save_metadata(info: dict) -> None:
     """Persist non-secret app metadata next to the hub OAuth client config."""
-    import oauth_clients
+    from oauth import clients as oauth_clients
 
     cfg = oauth_clients._read_cfg()
     cfg["hub_github_app"] = {
@@ -195,7 +195,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if not isinstance(slug, str) or not slug:
                 raise ValueError("missing slug")
 
-            import oauth_clients
+            from oauth import clients as oauth_clients
             oauth_clients.set_client("github", client_id, client_secret)
             _save_metadata({
                 "id": data.get("id"),

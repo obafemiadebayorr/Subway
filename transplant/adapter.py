@@ -21,6 +21,7 @@ ALLOWED_KEYS = REQUIRED_KEYS | {
     "probe",
     "notes",
     "hook",
+    "hook_context",  # how this agent's own hooks take injected context (events, gate, reply shape)
 }
 STORE_KINDS = {"jsonl", "sqlite", "json", "protobuf", "dir"}
 
@@ -189,7 +190,9 @@ class Adapter:
             argv.extend(
                 template.render(a, ctx) for a in resume.get("model_flag", [])
             )
-        if effort:
+        if effort and str(effort).strip().lower() not in ("auto", "none", "default", "inherit"):
+            # Same placeholders the native builders skip: a CLI that takes a concrete
+            # effort value rejects "default"/"auto" as an unrecognized level.
             argv.extend(
                 template.render(a, ctx) for a in resume.get("effort_flag", [])
             )
@@ -205,7 +208,7 @@ class Adapter:
                     cat = _server.model_catalog() or []
                 except Exception:
                     try:
-                        import local_models as _local_models
+                        import models.local as _local_models
                         cat = _local_models.model_catalog() or []
                     except Exception:
                         cat = []

@@ -1,4 +1,4 @@
-import { api } from "/hud/lib.js";
+import { api } from "./lib.js";
 
 const T = {
   audit: [],

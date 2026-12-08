@@ -1,0 +1,118 @@
+/* Knowledge-work vs SWE layout.
+   Toggled by window.SubwayWorkMode (workmode.js); persisted in localStorage "subway-workmode";
+   applied as html[data-workmode="swe" | "knowledge"]. Default SWE = no changes.
+   Knowledge mode hides developer-only chrome and gives chat / artifacts / automations /
+   connected apps / search / composer room for writing, research and planning. */
+
+/* segmented pill mount point */
+html[data-workmode] .hp-workmode { display: inline-flex; align-items: center; flex-shrink: 0; }
+
+/* ============================ knowledge mode ============================ */
+html[data-workmode="knowledge"] { --hp-gap: 18px; }
+
+/* ---- hide developer-only chrome ---- */
+
+/* git branch / worktree / diff / landing controls */
+html[data-workmode="knowledge"] .hp-git,
+html[data-workmode="knowledge"] .git-branch,
+html[data-workmode="knowledge"] .hp-branch,
+html[data-workmode="knowledge"] .branch-badge,
+html[data-workmode="knowledge"] .git-branch-badge,
+html[data-workmode="knowledge"] .git-diff,
+html[data-workmode="knowledge"] .hp-diff,
+html[data-workmode="knowledge"] .diff-view,
+html[data-workmode="knowledge"] .hp-worktree,
+html[data-workmode="knowledge"] .worktree,
+html[data-workmode="knowledge"] .git-worktree,
+html[data-workmode="knowledge"] .hp-landing,
+html[data-workmode="knowledge"] .landing-controls,
+html[data-workmode="knowledge"] .hp-ic[data-hp-ic="files"],
+html[data-workmode="knowledge"] .hp-ic[href="#landing"],
+html[data-workmode="knowledge"] .hp-tab[data-hp-page="landing"],
+html[data-workmode="knowledge"] [data-git-branch],
+html[data-workmode="knowledge"] [data-branch],
+html[data-workmode="knowledge"] [data-worktree],
+html[data-workmode="knowledge"] [data-diff],
+html[data-workmode="knowledge"] [data-landing],
+html[data-workmode="knowledge"] [data-wb-open="landing"],
+html[data-workmode="knowledge"] [class*="git-branch" i],
+html[data-workmode="knowledge"] [class*="worktree" i],
+html[data-workmode="knowledge"] .hp-wb-tab[data-wb-tab="landing"] { display: none !important; }
+
+/* terminal tab / buttons */
+html[data-workmode="knowledge"] .hp-ic[data-hp-ic="terminal"],
+html[data-workmode="knowledge"] .hp-ic[href="#terminal"],
+html[data-workmode="knowledge"] .hp-tab[data-hp-page="terminal"],
+html[data-workmode="knowledge"] .hp-wb-tab[data-wb-tab="terminal"],
+html[data-workmode="knowledge"] [data-wb-open="terminal"],
+html[data-workmode="knowledge"] [data-hp-ic="terminal"],
+html[data-workmode="knowledge"] [data-open-terminal],
+html[data-workmode="knowledge"] .term-tab,
+html[data-workmode="knowledge"] .terminal-tab,
+html[data-workmode="knowledge"] .terminal-btn,
+html[data-workmode="knowledge"] .hp-terminal,
+html[data-workmode="knowledge"] [class*="term-tab" i] { display: none !important; }
+
+/* code-only workbench tabs (git diff / terminal) */
+html[data-workmode="knowledge"] .hp-wb-tab[data-wb-tab="terminal"],
+html[data-workmode="knowledge"] .hp-wb-tab[data-wb-tab="landing"],
+html[data-workmode="knowledge"] .hp-wb-tab[data-wb-tab="diff"],
+html[data-workmode="knowledge"] .hp-wb-tab[data-wb-tab="git"],
+html[data-workmode="knowledge"] .hp-wb-tab[data-wb-tab="worktree"],
+html[data-workmode="knowledge"] [data-wb-open="diff"] { display: none !important; }
+
+/* raw filesystem path badges (keep the artifact itself; hide the raw path line) */
+html[data-workmode="knowledge"] .hp-path,
+html[data-workmode="knowledge"] .path-badge,
+html[data-workmode="knowledge"] .hp-path-badge,
+html[data-workmode="knowledge"] .file-path,
+html[data-workmode="knowledge"] .fspath,
+html[data-workmode="knowledge"] .cwd,
+html[data-workmode="knowledge"] .hp-cwd,
+html[data-workmode="knowledge"] [data-path]:not(.hp-art-file):not(.hp-media-file):not(.hp-art-file *),
+html[data-workmode="knowledge"] [data-cwd],
+html[data-workmode="knowledge"] [class*="path-badge" i],
+html[data-workmode="knowledge"] [class*="fspath" i],
+html[data-workmode="knowledge"] [class*="filepath" i],
+html[data-workmode="knowledge"] [class*="cwd" i],
+html[data-workmode="knowledge"] .hp-art-file > div + div { display: none !important; }
+
+/* ---- keep chat / artifacts / automations / apps / search / composer clean & spacious ---- */
+html[data-workmode="knowledge"] .hp-chat { padding: 24px clamp(16px, 4vw, 48px) calc(var(--hp-ch, 200px) + 44px); gap: 18px; }
+html[data-workmode="knowledge"] .hp-chat > :not(.cv-jump-bottom):not(.hp-jump-bottom):not(.hp-older):not(.hp-chat-note) { max-width: 78ch; width: 100%; margin-left: auto; margin-right: auto; }
+html[data-workmode="knowledge"] .hp-tbar { gap: 10px; }
+html[data-workmode="knowledge"] .hp-artifacts { gap: 14px; }
+html[data-workmode="knowledge"] .hp-art-sec { margin-bottom: 6px; }
+html[data-workmode="knowledge"] .hp-art-file { padding: 10px; }
+html[data-workmode="knowledge"] .hp-artifacts { display: flex; flex-direction: column; }
+/* search stays visible */
+html[data-workmode="knowledge"] [data-hp-search],
+html[data-workmode="knowledge"] .hp-srch-btn,
+html[data-workmode="knowledge"] [data-hp-srch-in] { display: revert; }
+
+/* ============================ SWE mode (default) ============================ */
+html[data-workmode="swe"] { /* everything as shipped; nothing hidden */ }
+
+/* ---- collapsible floating composer (hp-cmp-collapsed) ---- */
+/* subtle chevron pinned top-right of .cmp-frame; only visible while body.hp-on; never inside hidden .cmp-head */
+.hp-cmp-collapse { display: none; }
+body.hp-on .cmp .cmp-frame { position: relative; }
+body.hp-on .cmp .hp-cmp-collapse { display: grid; place-items: center; flex-shrink: 0; width: 28px; height: 28px; margin: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; transition: background 150ms, color 150ms; position: absolute; top: 8px; right: 10px; z-index: 6; }
+body.hp-on .cmp .hp-cmp-collapse:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--ink); }
+body.hp-on .cmp .hp-cmp-collapse:focus-visible { outline: 2px solid var(--ochre); outline-offset: 1px; }
+/* reserve top-right space so the pinned chevron never overlaps header text or the Send button */
+body.hp-on .cmp .cmp-head { padding-right: 40px; }
+body.hp-on .cmp .cmp-card > textarea { padding-right: 34px; }
+
+/* sleek floating bottom-center glass pill to restore a collapsed composer (matches .hp-tbar-show) */
+.hp-cmp-show { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); z-index: 52; display: none; align-items: center; gap: 5px; height: 24px; padding: 0 10px; border: 1px solid color-mix(in srgb, var(--hair) 70%, transparent); border-radius: 999px; background: color-mix(in srgb, var(--ground) 72%, transparent); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); color: var(--muted); font: inherit; font-size: 11.5px; cursor: pointer; box-shadow: 0 4px 14px -6px rgba(0, 0, 0, .25); transition: background 150ms, color 150ms; }
+.hp-cmp-show:hover { background: var(--surface); color: var(--ink); }
+.hp-cmp-show:focus-visible { outline: 2px solid var(--ochre); outline-offset: 1px; }
+
+/* when body.hp-on.hp-cmp-collapsed: hide composer, show pill */
+body.hp-on.hp-cmp-collapsed .cmp { display: none; }
+body.hp-on.hp-cmp-collapsed .hp-cmp-show { display: inline-flex; }
+
+/* reduce thread bottom padding when composer is collapsed (SWE + Knowledge) */
+body.hp-cmp-collapsed .hp-chat { padding-bottom: 56px; }
+body.hp-on.hp-cmp-collapsed .hp-chat { padding-bottom: 56px; }

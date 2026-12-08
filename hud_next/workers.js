@@ -1,10 +1,8 @@
-/* Workers page: Workers (each worker is a train ticket, from /api/status) · Permissions · Leases · Ledger.
-   Leases and Ledger render the HUD's own views (hud/views.js) inside a shadow root, like the Usage tabs. */
-import { h, api } from "/hud/lib.js";
-import { shadowHost } from "./usage.js";
+/* Workers page: Workers (train tickets from /api/status) · Permissions · Iterations · Leases · Ledger (100% native hud_next). */
+import { api } from "./lib.js";
 
 const ROUTE = "workers";
-const TABS = [["workers", "Workers"], ["permissions", "Permissions"], ["leases", "Leases"], ["ledger", "Ledger"]];
+const TABS = [["workers", "Workers"], ["permissions", "Permissions"], ["iterations", "Iterations"], ["leases", "Leases"], ["ledger", "Ledger"]];
 const CSS = `
 .wk-borrow{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
 .wk-chip{font-size:11px;padding:2px 8px;border-radius:99px;background:var(--ground);color:var(--muted);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -136,28 +134,127 @@ async function status() {
   return r.json();
 }
 
-async function hudTab(slot, kind) {
-  const { host, root } = shadowHost("us-hud");
-  slot.replaceChildren(host);
-  const box = h("div", {}, h("div", { class: "empty" }, "Loading…"));
-  root.append(box);
-  const paint = async () => {
+async function leasesTab(slot) {
+  slot.innerHTML = `<div class="wq-card" style="padding:16px"><div class="wq-empty">Loading file leases…</div></div>`;
+  const render = async () => {
     try {
-      const [views, d] = await Promise.all([import("/hud/views.js"), status()]);
-      let out;
-      if (kind === "leases") out = views.leasesPage(d);
-      else {
-        const r = await fetch(`/api/ledger?name=${encodeURIComponent(views.ledger.track)}`, { cache: "no-store" });
-        views.ledger.entries = r.ok ? ((await r.json()).entries || []) : [];
-        out = views.ledgerPage(d, (name) => { views.ledger.track = name; views.ledger.entries = []; paint(); });
+      const d = await status();
+      const raw = d.locks || d.leases || [];
+      const list = Array.isArray(raw) ? raw : Object.entries(raw).map(([fp, v]) => ({ filepath: fp, ...(v || {}) }));
+      if (!list.length) {
+        slot.innerHTML = `<div class="wq-card" style="padding:18px;display:flex;align-items:center;justify-content:space-between;gap:12px"><div><b>No active file leases</b><div class="wq-line" style="margin-top:4px">Agents acquire temporary file leases via lock(action="claim") before editing.</div></div><button type="button" class="wq-btn" data-lease-refresh>Refresh</button></div>`;
+      } else {
+        slot.innerHTML = `<div style="display:flex;flex-direction:column;gap:10px"><div style="display:flex;align-items:center;justify-content:space-between"><span class="wq-line">${list.length} active ${list.length === 1 ? "lease" : "leases"}</span><button type="button" class="wq-btn" data-lease-refresh>Refresh</button></div>${list.map((l) => {
+          const fp = l.filepath || l.path || l.file || "";
+          const owner = l.owner || l.agent || l.holder || "unknown";
+          const purpose = l.purpose || l.reason || "";
+          const exp = l.expires_at ? new Date(ms(l.expires_at)).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
+          return `<div class="wq-card" style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap"><div style="min-width:0;flex:1"><b style="font-size:13.5px;word-break:break-all">${esc(fp)}</b><div class="wq-line" style="margin-top:3px">Owner: ${esc(owner)}${purpose ? " · " + esc(purpose) : ""}${exp ? " · Expires " + esc(exp) : ""}</div></div><button type="button" class="wq-btn danger" data-lease-release="${esc(fp)}">Release</button></div>`;
+        }).join("")}</div>`;
       }
-      if (!wrap || !host.isConnected) return;
-      box.replaceChildren(...(Array.isArray(out) ? out : [out]).filter(Boolean));
     } catch (e) {
-      box.replaceChildren(h("div", { class: "empty" }, `Couldn't load ${kind}: ${e.message || e}`));
+      slot.innerHTML = `<div class="wq-empty">Couldn't load leases: ${esc(e.message || e)}</div>`;
     }
   };
-  paint();
+  slot.onclick = async (e) => {
+    if (e.target.closest("[data-lease-refresh]")) { render(); return; }
+    const rel = e.target.closest("[data-lease-release]");
+    if (!rel) return;
+    const fp = rel.dataset.leaseRelease;
+    rel.disabled = true; rel.textContent = "Releasing…";
+    try {
+      const r = await api("/api/release", { filepath: fp });
+      if (r?.error) say(r.error, "error");
+      else say("Lease released", "success");
+    } catch (err) { say(err.message || "Release failed", "error"); }
+    render();
+  };
+  render();
+}
+
+async function ledgerTab(slot) {
+  let track = "main";
+  slot.innerHTML = `<div class="wq-card" style="padding:16px"><div class="wq-empty">Loading ledger…</div></div>`;
+  const render = async () => {
+    try {
+      const [d, lr] = await Promise.all([
+        status().catch(() => ({})),
+        fetch(`/api/ledger?name=${encodeURIComponent(track)}`, { cache: "no-store" }).then((r) => (r.ok ? r.json() : { entries: [] })),
+      ]);
+      const tracks = [...new Set(["main", ...(Array.isArray(d.tracks) ? d.tracks : Object.keys(d.tracks || {}))])];
+      const entries = Array.isArray(lr.entries) ? lr.entries : [];
+      slot.innerHTML = `<div style="display:flex;flex-direction:column;gap:10px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <label class="wq-line">Track <select class="wq-dev-select" data-ledger-track>${tracks.map((t) => `<option value="${esc(t)}"${t === track ? " selected" : ""}>${esc(t)}</option>`).join("")}</select></label>
+          <span class="wq-line">${entries.length} ${entries.length === 1 ? "entry" : "entries"}</span>
+          <button type="button" class="wq-btn" style="margin-left:auto" data-ledger-refresh>Refresh</button>
+        </div>
+        ${entries.length ? entries.slice().reverse().slice(0, 80).map((e) => {
+          const who = e.author || e.from || e.agent || e.station || "agent";
+          const when = e.ts || e.timestamp ? new Date(ms(e.ts || e.timestamp)).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
+          const msg = e.message || e.summary || e.text || "";
+          const files = Array.isArray(e.files) ? e.files : [];
+          const decs = Array.isArray(e.decisions) ? e.decisions : [];
+          return `<div class="wq-card" style="padding:12px 14px"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px"><b style="font-size:13px">${esc(who)}</b><span class="wq-line">${esc(when)}</span></div>${msg ? `<p class="wq-report" style="margin-top:6px">${esc(msg)}</p>` : ""}${decs.length ? `<div class="wk-borrow" style="margin-top:6px">${decs.map((x) => `<span class="wk-chip">✓ ${esc(x)}</span>`).join("")}</div>` : ""}${files.length ? `<div class="wk-borrow" style="margin-top:6px">${files.map((x) => `<span class="wk-chip">${esc(x)}</span>`).join("")}</div>` : ""}</div>`;
+        }).join("") : `<div class="wq-card" style="padding:18px"><div class="wq-empty">No ledger broadcasts on track "${esc(track)}" yet.</div></div>`}
+      </div>`;
+      const sel = slot.querySelector("[data-ledger-track]");
+      if (sel) sel.addEventListener("change", () => { track = sel.value; render(); });
+    } catch (e) {
+      slot.innerHTML = `<div class="wq-empty">Couldn't load ledger: ${esc(e.message || e)}</div>`;
+    }
+  };
+  slot.onclick = (e) => { if (e.target.closest("[data-ledger-refresh]")) render(); };
+  render();
+}
+
+async function iterationsTab(slot) {
+  slot.innerHTML = `<div class="wq-card" style="padding:16px"><div class="wq-empty">Loading iterations…</div></div>`;
+  const render = async () => {
+    try {
+      const r = await fetch("/api/iterations", { cache: "no-store" });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = await r.json();
+      const items = Array.isArray(d.iterations) ? d.iterations : [];
+      if (!items.length) {
+        slot.innerHTML = `<div class="wq-card" style="padding:18px;display:flex;align-items:center;justify-content:space-between;gap:12px"><div><b>No iteration runs yet</b><div class="wq-line" style="margin-top:4px">Start one from the composer with <code>/iterate &lt;task&gt;</code> and configure rounds via Edit rounds.</div></div><button type="button" class="wq-btn" data-iter-refresh>Refresh</button></div>`;
+        return;
+      }
+      slot.innerHTML = `<div style="display:flex;flex-direction:column;gap:10px"><div style="display:flex;align-items:center;justify-content:space-between"><span class="wq-line">${items.length} iteration ${items.length === 1 ? "run" : "runs"}</span><button type="button" class="wq-btn" data-iter-refresh>Refresh</button></div>${items.map((it) => {
+        const id = it.id || it.iteration_id || "";
+        const st = String(it.status || "unknown");
+        const active = /run|active|start|pending|round/i.test(st);
+        const rnd = it.round ?? it.current_round ?? 0;
+        const maxR = it.max_rounds ?? "—";
+        const parts = Array.isArray(it.participants) ? it.participants : [];
+        const score = it.best_score != null ? `${it.best_score}%` : "";
+        return `<div class="wq-card" style="padding:14px 16px;display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div><b style="font-size:14px">${esc(it.task || id || "Iteration")}</b><div class="wq-line">ID: ${esc(id)} · Status: ${esc(st)} · Round ${esc(rnd)} / ${esc(maxR)}${score ? " · Best " + esc(score) : ""}</div></div>
+            ${active ? `<button type="button" class="wq-btn danger" data-iter-stop="${esc(id)}">Stop</button>` : ""}
+          </div>
+          ${it.rubric ? `<div class="wq-line">Rubric: ${esc(it.rubric)}</div>` : ""}
+          ${parts.length ? `<div class="wk-borrow">${parts.map((p) => `<span class="wk-chip">${esc(typeof p === "string" ? p : [p.provider, p.model, p.effort].filter(Boolean).join(" · "))}</span>`).join("")}</div>` : ""}
+        </div>`;
+      }).join("")}</div>`;
+    } catch (e) {
+      slot.innerHTML = `<div class="wq-empty">Couldn't load iterations: ${esc(e.message || e)}</div>`;
+    }
+  };
+  slot.onclick = async (e) => {
+    if (e.target.closest("[data-iter-refresh]")) { render(); return; }
+    const stopBtn = e.target.closest("[data-iter-stop]");
+    if (!stopBtn) return;
+    const id = stopBtn.dataset.iterStop;
+    stopBtn.disabled = true; stopBtn.textContent = "Stopping…";
+    try {
+      const res = await api("/api/iteration/stop", { id, iteration_id: id });
+      if (res?.error) say(res.error, "error");
+      else say("Iteration stopped", "success");
+    } catch (err) { say(err.message || "Stop failed", "error"); }
+    render();
+  };
+  render();
 }
 
 /* ---------- Workers & Permissions ---------- */
@@ -499,9 +596,12 @@ function ticket(w) {
     w.steps_total && ("Steps " + (w.steps_done || 0) + "/" + w.steps_total)].filter(Boolean);
   const b = (act, label, cls = "") => `<button type="button" class="wq-btn ${cls}" data-wk="${act}" data-id="${esc(w.id)}"${busy ? " disabled" : ""}>${esc(label)}</button>`;
   const stepsOpen = !!(WK.stepsOpen && WK.stepsOpen.has(w.id));
+  const stateOpen = !!(WK.stateOpen && WK.stateOpen.has(w.id));
   const acts = (k === "run" ? b("stop", "Stop", "danger") : k === "wait" ? b("approve", "Approve", "primary") + b("reject", "Reject", "danger") : (WK.undo[w.id] ? undoPendingHtml(w.id, WK.undo[w.id], w.id) : w.archived ? b("unarchive", "Unarchive") : b("archive", "Archive")))
+    + (k === "done" ? b("verify", "Verify") : "")
     + ((w.branch_name || w.merged || w.isolate) ? b("diff", "View diff") : "")
     + `<button type="button" class="wq-btn" data-wk="toggle" data-id="${esc(w.id)}" aria-expanded="${open}">${open ? "Hide log" : "Show log"}</button>`
+    + `<button type="button" class="wq-btn" data-wk="state" data-id="${esc(w.id)}" aria-expanded="${stateOpen}">${stateOpen ? "Hide state" : "State"}</button>`
     + (w.steps_total ? `<button type="button" class="wq-btn" data-wk="steps" data-id="${esc(w.id)}" aria-expanded="${stepsOpen}">Steps</button>` : "")
     + (w.heal_suggestion ? b("remediate", "Apply fix") : "");
   const f = (label, value, title = "") => `<div class="wq-f"><span>${label}</span><b${title ? ` title="${esc(title)}"` : ""}>${esc(value)}</b></div>`;
@@ -527,8 +627,10 @@ function ticket(w) {
       ${w.verdict ? `<p class="wq-report"><b>Review (${esc(w.verdict_model || "reviewer")}):</b> ${esc((w.verdict === "approve" ? "APPROVE" : "REJECT") + (w.verdict_reason ? ": " + w.verdict_reason : ""))}</p>` : ""}
       ${w.falsifier ? `<p class="wq-report"><b>Falsifier:</b> ${esc(w.falsifier)}</p>` : ""}
       ${w.report ? `<p class="wq-report">${esc(w.report)}</p>` : ""}
+      ${w.decision && w.decision.choice ? `<p class="wq-report wq-decision">decision: ${esc(String(w.decision.choice).replace(/_/g, " "))}${w.decision.confidence != null ? ` · ${esc(Number(w.decision.confidence).toFixed(2))}` : ""}${w.decision.source ? ` · ${esc(w.decision.source)}` : ""}</p>` : ""}
       <pre class="wq-log" data-log="${esc(w.id)}" aria-label="Log tail">${esc(codeModeLines(WK.logs[w.id] ?? "Loading log…"))}</pre></div>` : ""}
     ${stepsOpen ? `<div class="wq-foot wq-steps" data-steps="${esc(w.id)}"><ol>${((WK.steps && WK.steps[w.id]) || []).map((s) => `<li>${esc(s.n)}. ${esc(s.kind)} ${esc(s.target)} — ${esc(s.status)} (${esc(s.tries)})${s.output ? `<details><summary>Output</summary><pre>${esc(s.output)}</pre></details>` : ""}</li>`).join("")}</ol></div>` : ""}
+    ${stateOpen ? `<div class="wq-foot" data-state="${esc(w.id)}"><pre class="wq-log" aria-label="Worker state">${esc(WK.states && WK.states[w.id] ? JSON.stringify(WK.states[w.id], null, 2) : "Loading worker state…")}</pre></div>` : ""}
   </article>`;
 }
 
@@ -612,13 +714,25 @@ async function act(slot, a, id) {
       .catch(() => {});
     return;
   }
+  if (a === "state") {
+    WK.stateOpen = WK.stateOpen || new Set();
+    WK.states = WK.states || {};
+    if (WK.stateOpen.has(id)) { WK.stateOpen.delete(id); paintWorkers(slot); return; }
+    WK.stateOpen.add(id);
+    paintWorkers(slot);
+    fetch("/api/worker_state?id=" + encodeURIComponent(w.id || id), { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : { error: `HTTP ${r.status}` }))
+      .then((d) => { WK.states[id] = d; paintWorkers(slot); })
+      .catch((e) => { WK.states[id] = { error: String(e.message || e) }; paintWorkers(slot); });
+    return;
+  }
   if (a === "diff") { location.hash = "#landing/" + encodeURIComponent(id); return; }
   if (a === "copy") { try { await navigator.clipboard.writeText(id); say("Worker id copied", "success"); } catch (_) {} return; }
   if (a === "archive" || a === "unarchive") {
     startUndo(slot, id, { doneLabel: a === "archive" ? "Archived" : "Restored", onCommit: () => commitWorkerAction(slot, a, id) });
     return;
   }
-  const call = { stop: ["/api/stop_worker", `Stop ${w.role || id}?`, "Stopped"], approve: ["/api/approve_worker", "", "Approved"], reject: ["/api/reject_worker", `Reject ${w.role || id}?`, "Rejected"], remediate: ["/api/worker_remediate", "", "Fix queued"] }[a];
+  const call = { stop: ["/api/stop_worker", `Stop ${w.role || id}?`, "Stopped"], approve: ["/api/approve_worker", "", "Approved"], reject: ["/api/reject_worker", `Reject ${w.role || id}?`, "Rejected"], remediate: ["/api/worker_remediate", "", "Fix queued"], verify: ["/api/verify", "", "Verification requested"] }[a];
   if (!call || (call[1] && !confirm(call[1]))) return;
   // Optimistic: the ticket and toast change on click; the server result reconciles (or reverts) after.
   const prev = { status: w.status, archived: w.archived };
@@ -784,7 +898,9 @@ function mount() {
   const slot = wrap.querySelector(".slot");
   if (sub === "workers") workersTab(slot);
   else if (sub === "permissions") permissionsTab(slot);
-  else hudTab(slot, sub);
+  else if (sub === "iterations") iterationsTab(slot);
+  else if (sub === "leases") leasesTab(slot);
+  else ledgerTab(slot);
 }
 
 /* ---- the same ticket inside a chat ----
@@ -834,4 +950,7 @@ document.querySelectorAll(".cv-ticket[data-wq-seed]").forEach((old) => {
 window.addEventListener("subway:push", () => { if (document.querySelector(".wq-chat[data-worker-id]")) refreshChatTickets(); });
 
 document.addEventListener("page:render", mount);
+// Ensure secondary worker-log SSE streams are closed on navigation away and on unload.
+window.addEventListener("pagehide", closeAllLogStreams);
+window.addEventListener("beforeunload", closeAllLogStreams);
 mount();

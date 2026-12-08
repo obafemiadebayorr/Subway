@@ -22,7 +22,7 @@ def _canonical_chat_id(chat_id: str) -> str:
     if not cid.startswith("thread_"):
         return cid
     try:
-        import spawn_thread
+        from threads import spawn as spawn_thread
         reg = spawn_thread.registry() or {}
         ent = reg.get(cid)
         if ent is None:
@@ -56,6 +56,20 @@ def _canonical_chat_id(chat_id: str) -> str:
     return cid
 
 
+
+def manifest_thread(chat_id: str) -> str:
+    """The manifest thread a HUD send is logged in: the conversation root when the
+    chat is one segment of a swapped conversation, else the chat itself. The send's
+    user turn and its delivery receipt must land in the same thread."""
+    try:
+        from transplant import engine as _eng
+        root, _rec = _eng.conversation_for(chat_id)
+        if root:
+            return str(root)
+    except Exception:
+        pass
+    return chat_id
+
 def send(payload: dict) -> Tuple[int, Dict[str, Any]]:
     """Send a message into a chat exactly as POST /api/chat does.
 
@@ -63,7 +77,9 @@ def send(payload: dict) -> Tuple[int, Dict[str, Any]]:
     The scope check (pairing full-access) stays in the route, not here.
     """
     chat_id = _canonical_chat_id(str(payload.get("chat_id") or "").strip())
+    raw_text = str(payload.get("text") or payload.get("message") or "").strip()
     text = str(payload.get("text") or "").strip()
+    client_key = str(payload.get("_client_key") or "").strip()
     source = str(payload.get("source") or "").strip().lower()
     model = str(payload.get("model") or "").strip()
     effort = str(payload.get("effort") or "").strip()
@@ -131,23 +147,87 @@ def send(payload: dict) -> Tuple[int, Dict[str, Any]]:
             text += "\n\n[Attached apps: " + ", ".join(labels) + " — use Subway MCP tool app_action]"
     if not chat_id or not text:
         return 400, {"error": "chat_id and text are required"}
-    import provider_lines
+    from providers import lines as provider_lines
     # Tests patch fastmail_lines.send_to_chat; honour that patched function.
     send_to_chat = provider_lines.send_to_chat
     if "fastmail_lines" in sys.modules:
         _patched = getattr(sys.modules["fastmail_lines"], "send_to_chat", None)
         if _patched is not None and _patched is not provider_lines.send_to_chat:
             send_to_chat = _patched
-    _eng = None
+    notice = ""
     try:
         from transplant import engine as _eng
-        notice = _eng.take_cut_notice(chat_id)
+        cut = _eng.cut_for(chat_id)
+        if cut and not cut.get("sent"):
+            import chat.swap as _cs
+            native_c = None
+            try:
+                native_c = _s.resolve(chat_id, strict=True, source=source) if source else _s.resolve(chat_id, strict=True)
+            except TypeError:
+                native_c = _s.resolve(chat_id, strict=True)
+            except Exception:
+                native_c = None
+            native_src = str((native_c or {}).get("source") or source or "").lower()
+            # Threads and provider swaps keep the notice: only a plain send can
+            # continue the provider's own session at the reverted turn.
+            plain = not chat_id.startswith("thread_") and not (bool(payload.get("swap")) and provider)
+            if not (plain and _cs.native_revert_available(native_c, chat_id, native_src)):
+                notice = _eng.take_cut_notice(chat_id)
     except Exception:
         notice = ""
     if notice:
         text = notice + "\n\n" + text
+    if client_key and chat_id and (raw_text or valid_atts):
+        # Write the optimistic user turn (and any attachments) before launching the
+        # provider so its seq precedes any streamed assistant events emitted by stream_tee/LiveWriter.
+        try:
+            import time as _time
+            from manifest import store as _manifest_store
+            _mthread = manifest_thread(chat_id)
+            _now_ts = _time.time()
+            _base_dir = getattr(_s, "SUBWAY_DIR", None)
+            if raw_text:
+                _manifest_store.append_event(_mthread, {
+                    "thread": _mthread,
+                    "id": "hud-" + client_key,
+                    "origin": "hud",
+                    "client_id": client_key,
+                    "awaiting_transcript": True,
+                    "provider": provider or source,
+                    "model": model,
+                    "type": "message",
+                    "kind": "message",
+                    "role": "user",
+                    "ts": _now_ts,
+                    "block": {"type": "text", "text": raw_text},
+                }, base_dir=_base_dir)
+            if valid_atts:
+                from manifest import attach_section as _attach_section
+                for _idx, _att_path in enumerate(valid_atts):
+                    _blk = _attach_section.block(_att_path, _mthread)
+                    _manifest_store.append_event(_mthread, {
+                        "thread": _mthread,
+                        "id": f"hud-{client_key}:att:{_idx}",
+                        "origin": "hud",
+                        "client_id": client_key,
+                        "awaiting_transcript": True,
+                        "provider": provider or source,
+                        "model": model,
+                        "type": "attachment",
+                        "kind": "attachment",
+                        "role": "user",
+                        "ts": _now_ts,
+                        "block": _blk,
+                    }, base_dir=_base_dir)
+            try:
+                from manifest.live import LiveWriter
+                LiveWriter(thread=_mthread, provider=provider or source).commit([])
+            except Exception:
+                pass
+        except Exception:
+            pass
     if chat_id.startswith("thread_") and not bool(payload.get("swap")):
-        import spawn_thread
+        from threads import spawn as spawn_thread
         detail = str(spawn_thread.t_thread_send(chat_id, text) or "")
         if detail.startswith("Error:"):
             status = 409 if "closed" in detail.lower() else 502
@@ -161,7 +241,7 @@ def send(payload: dict) -> Tuple[int, Dict[str, Any]]:
             "detail": detail,
         }
     if bool(payload.get("swap")) and provider:
-        import conversation_swap
+        from chat import swap as conversation_swap
         res = conversation_swap.swap(chat_id, provider, text=text, model=model, effort=effort)
     else:
         res = send_to_chat(

@@ -21,6 +21,7 @@ from manifest.blobs import put_blob
 from manifest.envelope import ManifestEvent, VALID_ROLES, make_envelope
 
 PROVIDER_ID: str = Path(__file__).stem
+READER_VERSION = 1
 
 
 def _normalize_ts(raw: Any) -> float:
@@ -382,6 +383,23 @@ def row_to_events(
 
     if isinstance(data_dict.get("files"), list) and role == "user":
         block_specs.extend(_file_specs(data_dict["files"], role=role, thread=thread))
+
+    # The HUD appends the files it attached to the prompt text; emit them as
+    # attachments, or a pasted screenshot arrives as a wall of paths and no image.
+    if role == "user":
+        from manifest import attach_section
+        expanded: list[tuple[str, dict[str, Any], str]] = []
+        for ev_role, blk, sfx in block_specs:
+            if ev_role == "user" and isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                body, atts = attach_section.split(blk["text"])
+                if atts:
+                    if body.strip():
+                        expanded.append((ev_role, {**blk, "text": body}, sfx))
+                    for ai, (_path, _name) in enumerate(atts):
+                        expanded.append((ev_role, attach_section.block(_path, thread), f"{sfx}-att{ai}"))
+                    continue
+            expanded.append((ev_role, blk, sfx))
+        block_specs = expanded
 
     events: list[ManifestEvent] = []
     for idx, (ev_role, block, suffix) in enumerate(block_specs):

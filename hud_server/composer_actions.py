@@ -12,14 +12,14 @@ Imports nothing from handlers.py.
 from __future__ import annotations
 
 import json
-import subway_home
+from core import subway_home
 import os
 import time
 from typing import Any, Dict, List, Optional
 
 import forks
-import thread_state
-import threadlog
+from threads import state as thread_state
+from threads import log as threadlog
 import threads
 
 

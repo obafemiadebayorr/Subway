@@ -6,10 +6,14 @@
     const attachTools = require("./blocks_tools.js");
     const attachDiff = require("./blocks_diff.js");
     const attachCards = require("./blocks_cards.js");
+    const attachSemantic = require("./blocks_semantic.js");
     if (typeof attachText === "function") attachText(api);
     if (typeof attachTools === "function") attachTools(api);
     if (typeof attachDiff === "function") attachDiff(api);
     if (typeof attachCards === "function") attachCards(api);
+    if (typeof attachSemantic === "function") attachSemantic(api);
+    try { root.SubwayLiveTool = require("./live_tool.js"); } catch (_) { /* optional */ }
+    try { require("./generic_block.js"); } catch (_) { /* optional */ }
   } else {
     root.SubwayBlocks = api;
   }
@@ -93,13 +97,42 @@
   }
 
   function renderBlock(ev, opts) {
-    const type = ev?.block?.type;
+    // Live streaming tool-call hook: partial `tool_call` events render via SubwayLiveTool.
+    const streaming = ev && (ev.streaming === true || ev.partial === true);
+    const toolType = (ev && (ev.type === "tool_call" || (ev.block && ev.block.type === "tool_call")));
+    const _g = typeof window !== "undefined" ? window : globalThis;
+    const LT = _g.SubwayLiveTool;
+    if (streaming && toolType && LT && typeof LT.renderPartialTool === "function" && typeof document !== "undefined") {
+      try { return LT.renderPartialTool(document, ev); } catch (_) { /* fall through */ }
+    }
+    const type = ev?.block?.type || (ev?.type === "tool_call" ? "tool_call" : undefined);
     const renderer = renderers[type];
     if (typeof renderer === "function") {
       return renderer(ev, opts);
     }
+    // Unified self-styling fallback: window.SubwayGenericBlock renders canonical
+    // question/tasks/plan + `unknown` + any unrecognized future block type.
+    const GB = _g.SubwayGenericBlock;
+    const block = (ev && ev.block && typeof ev.block === "object") ? ev.block : (ev && typeof ev === "object" ? ev : {});
+    if (GB && typeof GB.render === "function" && typeof GB.canRender === "function" && block.type) {
+      let ok = false;
+      try { ok = GB.canRender(block); } catch (_) { ok = false; }
+      if (ok) {
+        try {
+          const doc = typeof document !== "undefined" ? document : undefined;
+          const node = GB.render(doc, block, opts);
+          if (node) return node;
+        } catch (_) { /* fall through to legacy fallback */ }
+      }
+    }
     return renderFallback(ev);
   }
+
+  // Register generic-block fallback renderers (SubwayGenericBlock at call time).
+  registerRenderer("unknown", genericBlockRender);
+  registerRenderer("tasks", genericBlockRender);
+  registerRenderer("plan", genericBlockRender);
+  registerRenderer("thread_digest", genericBlockRender);
 
   // patchBlock: Intentionally HUD-internal streaming delta dispatcher (no §4.1 UI source).
   // Applies incremental SSE patches (tool_args, tool_result, append_step,
@@ -403,11 +436,29 @@
     return nodes;
   }
 
+  // Unified self-styling generic fallback (window.SubwayGenericBlock), looked up
+  // at call time so generic_block.js can load in any order. Registered for
+  // canonical question-adjacent `tasks`, `plan`, and `unknown` + unrecognized
+  // types still fall through `renderBlock`'s SubwayGenericBlock hook.
+  function genericBlockRender(ev, opts) {
+    const GB = (typeof window !== "undefined" ? window : globalThis).SubwayGenericBlock;
+    if (GB && typeof GB.render === "function") {
+      try {
+        const block = (ev && ev.block && typeof ev.block === "object") ? ev.block : (ev && typeof ev === "object" ? ev : {});
+        const doc = typeof document !== "undefined" ? document : undefined;
+        const node = GB.render(doc, block, opts);
+        if (node) return node;
+      } catch (_) { /* fall through */ }
+    }
+    return renderFallback(ev);
+  }
+
   const api = {
     renderers,
     registerRenderer,
     renderBlock,
     renderFallback,
+    renderGenericBlock: genericBlockRender,
     patchBlock,
     escapeHtml,
     groupEventsByTurn,

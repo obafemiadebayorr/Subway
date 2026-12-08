@@ -1,0 +1,44 @@
+{
+  "id": "devin",
+  "store": {
+    "kind": "sqlite",
+    "path": [
+      "{xdg_data}/devin/cli/sessions.db"
+    ],
+    "fingerprint": {
+      "sqlite_tables": [
+        "sessions",
+        "message_nodes"
+      ]
+    }
+  },
+  "detect": {
+    "binary": [
+      "devin"
+    ],
+    "version_cmd": [
+      "{bin}",
+      "--version"
+    ]
+  },
+  "resume": {
+    "argv": [
+      "{bin}",
+      "--resume",
+      "{session_id}",
+      "-p",
+      "{text}",
+      "--respect-workspace-trust",
+      "false"
+    ],
+    "model_flag": [
+      "--model",
+      "{model}"
+    ]
+  },
+  "context_tokens": 128000,
+  "probe": {
+    "ask": "Reply with only the exact text of my previous message, nothing else."
+  },
+  "notes": "Measured 2026-12-03 on the Devin CLI. Store: one SQLite DB at ~/.local/share/devin/cli/sessions.db (XDG data dir) holding the CLI sessions; the messages are message_nodes rows keyed by session. Sessions the app wrote live under ~/.devin/acp-messages/<session>.db and are not this store. Resume: devin --resume <session id> -p <text> --respect-workspace-trust false (print mode cannot answer the trust prompt and refuses a folder never opened interactively). Model: devin --resume <id> -p <text> --model <id>; effort is not a CLI flag, so there is no effort_flag. No write spec: Subway has not measured how the CLI writes a fresh session row, so a handoff into Devin still launches a primer instead of transplanting into the store."
+}

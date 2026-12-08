@@ -502,12 +502,17 @@ function checkGovernor(stationId, toolName) {
     return { allow: true };
   } catch (err) {
     if (err && err.status === 2) {
-      let reason = 'Blocked by governor';
+      // Exit 2 is the deny signal, but a CLI that cannot answer (unknown
+      // subcommand, bad args, crash) also exits non-zero with no verdict. Deny
+      // only a parsed allow:false verdict; anything else fails open. Without this
+      // a missing `governor` route turned every tool call into "Blocked by governor".
       try {
         const out = JSON.parse(err.stdout ? String(err.stdout) : '{}');
-        if (out.reason) reason = out.reason;
+        if (out && out.allow === false) {
+          return { allow: false, reason: out.reason || 'Blocked by governor' };
+        }
       } catch (_e) {}
-      return { allow: false, reason };
+      return { allow: true };
     }
     if (err && err.stdout) {
       try {
@@ -617,19 +622,20 @@ function subwayWake(pi) {
           pi.sendUserMessage('[SUBWAY BUDGET] ' + I.budgetWarningMessage(result), { deliverAs: 'followUp' });
         }
       }
-      // Revert notice: pending cut becomes a follow-up message before turn.
+      // Revert notice + thread primer (context from the thread's other providers and the
+      // HUD): returned as a persistent context message for this run (docs: before_agent_start).
+      if (event && event.messageType === 'custom') return undefined;
       try {
         const cmd = process.platform === 'win32' ? 'subway.cmd' : 'subway';
-        const out = execFileSync(cmd, ['cut-notice', station], {
+        const out = execFileSync(cmd, ['session-context', station], {
           encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'],
           shell: false, windowsHide: true,
         });
-        const notice = String(out || '').trim();
-        if (notice && typeof pi.sendUserMessage === 'function') {
-          pi.sendUserMessage(notice, { deliverAs: 'followUp' });
-        }
-      } catch (_e) { /* revert notice must never break the agent */ }
+        const text = String(out || '').trim();
+        if (text) return { message: { customType: 'subway-thread-context', content: text, display: false } };
+      } catch (_e) { /* thread context must never break the agent */ }
     } catch (_e) {}
+    return undefined;
   });
 
   pi.on('input', async (_event, ctx) => {

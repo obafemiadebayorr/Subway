@@ -17,7 +17,15 @@ const SECTIONS=[
   ["See my screen","Screen sharing presets (off / snapshot / live); every session needs the sharer's click."],
   ["Connect apps","In the composer bar: configure apps a worker may use."],
   ["Diagnostics","In Usage: live CPU and RAM samples."],
-  ["Low-power mode","Settings → Appearance → Display: Auto/On/Off — static map and background for old laptops."]]},
+  ["Low-power mode","Settings → Appearance → Display: Auto/On/Off — static map and background for old laptops."],
+  ["SWE / Knowledge mode","Top bar toggle: SWE shows full developer chrome (Terminal, Landing diffs, paths); Knowledge hides dev-only controls and widens chat for writing, research and planning."],
+  ["Workspace","Chats from any provider in tabs, with a split workbench pane on the right and an Overview menu. Each editor window shows its own project."],
+  ["Tasks","One departure board for tasks across every thread: status, owner, track; archive finished rows or share the board as markdown."],
+  ["Gallery","Media, files and links from every chat, with a lightbox preview."],
+  ["Automations","Schedules, event triggers and wake rules in one place. Connected Apps lives under Shared MCP."],
+  ["Workers tabs","Permissions, Iterations, Leases and Ledger, plus Verify and State inspectors on each worker."],
+  ["Usage tabs","Limits, Models, Stats, Diagnostics, Budgets, Token history, Governor, Routing weights and Copilot inline."],
+  ["Activity drawer","The bell, top right: notifications and activity across workers and threads."]]},
  {title:"Composer",sub:"Options when delegating work",items:[
   ["This station","Where the worker runs."],
   ["Provider","The LLM provider running the agent."],
@@ -59,7 +67,14 @@ const SECTIONS=[
   ["Read budget","Limits how much the principal chat reads before delegating."],
   ["Principal small edits","principal_small_edit_lines: 0 blocks principal edits; N allows edits up to N changed lines."],
   ["Principal turn cap","principal_turn_edit_lines: 0 = off; N caps changed lines across all small edits in one turn."],
-  ["MCP relay","mcp_relay: each chat's Subway connection becomes a ~25 MB relay to the HUD instead of a ~100 MB server; off by default."]]},
+  ["MCP relay","mcp_relay: each chat's Subway connection becomes a ~25 MB relay to the HUD instead of a ~100 MB server; off by default."],
+  ["Thread","A conversation that can move between providers and keeps its whole history. Thread and chat mean the same thing."],
+  ["Handoff","Moving a thread to another provider: recent context goes with it, and the provider logo marks the switch in the chat."],
+  ["Thread primer","Each agent's own app gets a short digest of its thread before it replies, so it knows what happened before it joined. Settings → Context (Outside the HUD)."],
+  ["Split at compaction","When a chat nears its compaction point, Subway can suggest or make a continuation chat; split threads close themselves when done."],
+  ["Failure decision","A failed worker gets a recorded decision on what to do next, shown on its card. Acting on it automatically is off unless you turn it on."],
+  ["Quota watchdog","A headless run whose log shows a quota or billing error, or that goes silent, is stopped and reported."],
+  ["Citations","Numbered pills in a reply; click one to open its source card."]]},
  {title:"Thread lifecycle",sub:"What state a thread is in right now",items:[
   ["Working","A node in the thread is running now."],["Monitoring","Its workers finished or stopped; kept for review."],
   ["Done","Every node ended and you (or the principal) marked the results used."],["Snoozed","Parked until a set time, such as a limit reset."],
@@ -104,7 +119,10 @@ const SECTIONS=[
   ["Worker stopped by watchdog or cap","Rebrief with exact code and a higher cap."],
   ["Permission request waiting","Resolve via Home card or Workers → Permissions."],
   ["Branch preserved for manual merge","Landing page: View diff / Merge / Discard."],
-  ["Slow or hot old laptop","Turn on low-power mode and mcp_relay."]]}];
+  ["Slow or hot old laptop","Turn on low-power mode and mcp_relay."],
+  ["A thread is missing entries","History lost to an older reader reset is restored once from the thread's backup when the HUD starts. Restart the HUD."],
+  ["A thread opens at an old spot","Reload the HUD; threads open at the newest entry, or where you last scrolled."],
+  ["The classic dashboard","Deprecated. /classic now redirects to this HUD."]]}];
 const slug=s=>s.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"");
 const esc=s=>s.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"})[c]);
 
@@ -159,10 +177,18 @@ function render(page){const q=query.toLowerCase();
   for(const s of secs){rows.push({id:`help-${slug(s.title)}`,label:s.title,kind:"subtitle"});for(const[t]of s.items)rows.push({id:`help-${slug(s.title)}-${slug(t)}`,label:t,kind:"body"});}
   buildRail(rows);activeId=null;onScroll();}
 
-function mount(){const page=document.getElementById("page");const r=(location.hash.slice(1)||"home").split("/")[0];
+function mount(){const page=document.getElementById("page");const r=((location.hash.slice(1)||"home").split("/")[0]||"home");
   document.body.classList.toggle("on-help",r==="help");
   if(r!=="help"){if(rail){rail.remove();rail=null;dashes=[];}return;}
-  render(page);const sub=location.hash.split("/")[1];if(sub)requestAnimationFrame(()=>document.getElementById(sub)?.scrollIntoView({block:"start"}));}
+  // Embedded tabs (?embed=1#help inside an iframe) can reach us before #page exists or
+  // before nav has rendered it; if the target is missing, retry once the page has rendered.
+  if(!page){if(!mount._retry){mount._retry=true;requestAnimationFrame(mount);}return;}
+  mount._retry=false;
+  try{render(page);}catch(e){if(window.console)console.error("help render failed",e);return;}
+  const sub=location.hash.split("/")[1];if(sub)requestAnimationFrame(()=>document.getElementById(sub)?.scrollIntoView({block:"start"}));}
 addEventListener("scroll",onScroll,{passive:true});addEventListener("resize",()=>{if(rail)onScroll();});
-document.addEventListener("page:render",mount);mount();
+document.addEventListener("page:render",mount);
+addEventListener("hashchange",mount);
+// Run after any already-scheduled nav render so an embedded #help isn't painted then wiped.
+if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",mount);}else{requestAnimationFrame(mount);}
 })();

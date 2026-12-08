@@ -36,10 +36,14 @@ const tile=t=>`<a class="tile${t.needs?" needs":""}" href="${t.href}" data-tile=
   <span class="tile-ic" style="color:${t.c}">${TI[t.icon]}</span>
   <span class="tile-txt"><span class="tile-title">${esc(t.title)}</span><span class="tile-sub">${esc(t.sub)}</span></span>
   <span class="tile-go" aria-hidden="true">${TI["arrow-right"]}</span></a>`;
-const NAME="Oba";
+/* The greeting uses the account's own first name (/api/accounts greeting_name); none → no name. */
+let NAME="";
+fetch("/api/accounts",{cache:"no-store"}).then(r=>r.ok?r.json():null).then(d=>{
+  const n=d&&typeof d.greeting_name==="string"?d.greeting_name.trim():"";if(!n||n===NAME)return;NAME=n;
+  const hi=document.querySelector(".hero-hi");if(hi)hi.textContent=`${greeting()}, ${NAME}.`;}).catch(()=>{});
 function greeting(){const hr=new Date().getHours();return hr<5?"Good night":hr<12?"Good morning":hr<17?"Good afternoon":"Good evening";}
 function hero(){const el=document.createElement("section");el.className="hero";
-  el.innerHTML=`<h1 class="hero-h"><span class="hero-hi">${greeting()}, ${NAME}.</span><br>What should the <em>fleet do?</em></h1>
+  el.innerHTML=`<h1 class="hero-h"><span class="hero-hi">${greeting()}${NAME?`, ${esc(NAME)}`:""}.</span><br>What should the <em>fleet do?</em></h1>
   <p class="hero-sub">Checking…</p>`;return el;}
 function mount(){document.querySelector(".tiles")?.remove();
   const r=(location.hash.slice(1)||"home").split("/")[0];if(r!=="home")return;

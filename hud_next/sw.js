@@ -1,5 +1,5 @@
 // Subway HUD offline shell service worker (R33a).
-const CACHE_VERSION = "subway-hud-shell-v1";
+const CACHE_VERSION = "subway-hud-shell-v4";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -22,8 +22,10 @@ const SHELL_ASSETS = [
   "./toast.js",
   "./clouds.js",
   "./glance.js",
+  "./notifications.js",
   "./usage.js",
   "./devices.js",
+  "./automations.js",
   "./workers.js",
   "./threads.js",
   "./tasks.js",
@@ -33,7 +35,10 @@ const SHELL_ASSETS = [
   "./terminal.js",
   "./mcp.js",
   "./screen.js",
-  "./logo/S1s.svg"
+  "./logo/S1s.svg",
+  "./logo/S2s.svg",
+  "./logo/S3s.svg",
+  "./logo/S4s.svg"
 ];
 
 self.addEventListener("install", (event) => {
@@ -61,6 +66,25 @@ self.addEventListener("fetch", (event) => {
   if (url.pathname.startsWith("/api/")) return;
   if (req.headers.has("X-Subway-Token")) return;
 
+  // Static images (logos, provider/app icons, device frames): serve cached immediately if present,
+  // refresh in background, and NEVER fall back to index.html (which renders a broken-image glyph).
+  const isImage = req.destination === "image" || /\.(?:svg|png|jpe?g|webp|gif|ico)$/i.test(url.pathname);
+  if (isImage && !url.pathname.startsWith("/wallpaper/custom.")) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        const net = fetch(req).then((resp) => {
+          if (resp && resp.ok) {
+            const copy = resp.clone();
+            caches.open(CACHE_VERSION).then((cache) => cache.put(req, copy)).catch(() => {});
+          }
+          return resp;
+        });
+        return cached || net;
+      })
+    );
+    return;
+  }
+
   event.respondWith(
     fetch(req)
       .then((resp) => {
@@ -70,6 +94,6 @@ self.addEventListener("fetch", (event) => {
         }
         return resp;
       })
-      .catch(() => caches.match(req).then((cached) => cached || caches.match("./index.html")))
+      .catch(() => caches.match(req).then((cached) => cached || (req.mode === "navigate" ? caches.match("./index.html") : Response.error())))
   );
 });

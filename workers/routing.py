@@ -36,7 +36,7 @@ import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 
 try:
@@ -214,7 +214,7 @@ def route_task(prompt: str, role: str = "", private: bool = False, god: bool = F
     privacy_mode = str(config.get("private_routing", "auto")).lower()
     if privacy_mode not in ("local_only", "auto", "off"):
         privacy_mode = "auto"
-    import privacy
+    import security.privacy as privacy
     assessment = privacy.assess(prompt) if privacy_mode != "off" else {"private": False, "reason": "", "kind": "none"}
     explicit_private = bool(private)
     privacy_flagged = explicit_private or (privacy_mode != "off" and assessment["private"])
@@ -310,7 +310,9 @@ def route_task(prompt: str, role: str = "", private: bool = False, god: bool = F
                 continue
         # For pi/DeepAI: models with theos_cost > 0 consume the user's finite daily 50 Theos pot.
         # Autonomous routing strictly picks from the 0-Theos free models unless god/frontier mode is enabled.
-        if m["provider"] == "pi" and (m.get("theos_cost") or 0) > 0 and not god:
+        # Only the live Theos catalog marks a model free: a model it does not list (a stale or
+        # renamed id) has an unknown price and is not picked.
+        if m["provider"] == "pi" and not god and ((m.get("theos_cost") or 0) > 0 or m.get("free") is not True):
             continue
         from worker_supervision.reroute import get_model_reliability_penalty
         penalty = get_model_reliability_penalty(m["provider"], model_name)
@@ -565,7 +567,7 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
         cmd = [bin_path or "copilot", "--model", m, "--add-dir", wd, "--sync-session=off", "--no-ask-user"]
         if max_budget_usd is not None:
             # Copilot AI credits are cent-denominated (1 credit = $0.01); round up so a fractional USD cap is not weakened.
-            cmd.extend(["--max-ai-credits", str(math.ceil(max_budget_usd * 100))])
+            cmd.extend(["--max-ai-credits", str(max(30, math.ceil(max_budget_usd * 100)))])  # the CLI refuses fewer than 30
         if permission_mode == "ask":
             cmd.append("--acp")
         else:

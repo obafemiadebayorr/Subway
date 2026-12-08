@@ -37,11 +37,18 @@ function isFile(file) {
   }
 }
 
-// macOS: cheap clipboard-info check first; only write a temp PNG when an image is present.
+const IMG_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|tiff?|heic)$/i;
+const MIME_BY_EXT = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp',
+  '.tif': 'image/tiff', '.tiff': 'image/tiff', '.heic': 'image/heic',
+};
+
+// macOS: cheap clipboard-info check first; only write a temp PNG when an image or file-url is present.
 async function darwinHasImage() {
   try {
     const { stdout } = await run('osascript', ['-e', 'clipboard info']);
-    return /PNGf|TIFF|«class PNGf»|«class TIFF»/.test(String(stdout || ''));
+    return /PNGf|TIFF|«class PNGf»|«class TIFF»|furl|«class furl»/.test(String(stdout || ''));
   } catch (e) {
     return false; // unknown: let the caller fall through to no image
   }
@@ -49,16 +56,70 @@ async function darwinHasImage() {
 
 async function readDarwin(file) {
   if (!(await darwinHasImage())) return false;
-  await run('osascript', [
-    '-e', `set f to open for access POSIX file "${file}" with write permission`,
-    '-e', 'write (the clipboard as «class PNGf») to f',
-    '-e', 'close access f',
-  ]);
-  return isFile(file);
+  try {
+    await run('osascript', [
+      '-e', `set f to open for access POSIX file "${file}" with write permission`,
+      '-e', 'write (the clipboard as «class PNGf») to f',
+      '-e', 'close access f',
+    ]);
+    if (isFile(file)) return true;
+  } catch (e) { /* fall through to furl check (e.g. Finder / PasteboardHistory image file) */ }
+  try {
+    const { stdout } = await run('osascript', ['-e', 'POSIX path of (the clipboard as «class furl»)']);
+    const src = String(stdout || '').trim();
+    if (src && IMG_EXT_RE.test(src) && isFile(src)) {
+      if (/\.png$/i.test(src)) {
+        fs.copyFileSync(src, file);
+        if (isFile(file)) return true;
+      }
+      try {
+        await run('sips', ['-s', 'format', 'png', src, '--out', file]);
+        if (isFile(file)) return true;
+      } catch (e) {
+        fs.copyFileSync(src, file);
+        return isFile(file);
+      }
+    }
+  } catch (e) { /* not a file URL */ }
+  return false;
 }
 
-// Windows: System.Windows.Forms clipboard image, saved as PNG.
+function readImageFileUrl(text) {
+  const s = String(text || '').trim();
+  if (!/^file:\/\//i.test(s) || s.includes('\n')) return null;
+  let fsPath = '';
+  try { fsPath = decodeURIComponent(new URL(s).pathname); } catch (e) { return null; }
+  if (!fsPath || !IMG_EXT_RE.test(fsPath) || !isFile(fsPath)) return null;
+  try {
+    const stat = fs.statSync(fsPath);
+    if (stat.size <= 0 || stat.size > MAX_BYTES) return null;
+    const buf = fs.readFileSync(fsPath);
+    const ext = path.extname(fsPath).toLowerCase();
+    return {
+      name: path.basename(fsPath),
+      mime: MIME_BY_EXT[ext] || 'image/png',
+      size: buf.length,
+      data: buf.toString('base64'),
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+// Windows: cheap ContainsImage check first; only save a temp PNG when an image is present.
+async function win32HasImage() {
+  const script = "Add-Type -AssemblyName System.Windows.Forms; " +
+    "if([System.Windows.Forms.Clipboard]::ContainsImage()){[Console]::Out.Write('1')}else{[Console]::Out.Write('0')}";
+  try {
+    const { stdout } = await run('powershell', ['-NoProfile', '-STA', '-Command', script]);
+    return String(stdout || '').trim() === '1';
+  } catch (e) {
+    return false;
+  }
+}
+
 async function readWin32(file) {
+  if (!(await win32HasImage())) return false;
   const script = "Add-Type -AssemblyName System.Windows.Forms; " +
     "$i=[System.Windows.Forms.Clipboard]::GetImage(); " +
     `if($i){$i.Save('${String(file).replace(/'/g, "''")}',[System.Drawing.Imaging.ImageFormat]::Png)}`;
@@ -66,20 +127,33 @@ async function readWin32(file) {
   return isFile(file);
 }
 
-// Linux: Wayland first, then X11 via xclip. Both print the PNG bytes on stdout.
+// Linux: Wayland first, then X11 via xclip. Cheap type checks avoid unnecessary reads.
+async function linuxHasImage(cmd, args) {
+  try {
+    const { stdout } = await run(cmd, args);
+    return /image\//i.test(String(stdout || ''));
+  } catch (e) {
+    return false;
+  }
+}
+
 async function readLinux(file) {
   try {
-    const { stdout } = await run('wl-paste', ['--type', 'image/png'], { encoding: 'buffer', maxBuffer: MAX_BYTES });
-    if (stdout && stdout.length) {
-      fs.writeFileSync(file, stdout);
-      return isFile(file);
+    if (await linuxHasImage('wl-paste', ['--list-types'])) {
+      const { stdout } = await run('wl-paste', ['--type', 'image/png'], { encoding: 'buffer', maxBuffer: MAX_BYTES });
+      if (stdout && stdout.length) {
+        fs.writeFileSync(file, stdout);
+        return isFile(file);
+      }
     }
   } catch (e) { /* wl-paste missing or no Wayland image */ }
   try {
-    const { stdout } = await run('xclip', ['-selection', 'clipboard', '-t', 'image/png', '-o'], { encoding: 'buffer', maxBuffer: MAX_BYTES });
-    if (stdout && stdout.length) {
-      fs.writeFileSync(file, stdout);
-      return isFile(file);
+    if (await linuxHasImage('xclip', ['-selection', 'clipboard', '-t', 'TARGETS', '-o'])) {
+      const { stdout } = await run('xclip', ['-selection', 'clipboard', '-t', 'image/png', '-o'], { encoding: 'buffer', maxBuffer: MAX_BYTES });
+      if (stdout && stdout.length) {
+        fs.writeFileSync(file, stdout);
+        return isFile(file);
+      }
     }
   } catch (e) { /* xclip missing or no X11 image */ }
   return false;
@@ -113,4 +187,4 @@ async function readClipboardImage(opts) {
   }
 }
 
-module.exports = { readClipboardImage, MAX_BYTES, _deps };
+module.exports = { readClipboardImage, readImageFileUrl, MAX_BYTES, _deps };

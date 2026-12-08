@@ -15,22 +15,32 @@ const fmtCrossDevice=cd=>{if(!cd||typeof cd!=="object")return "";const parts=[];
       parts.push(names.length?`${n} ${lbl} (${names.join(", ")})`:`${n} ${lbl}`);}}
   return parts.join(" · ");};
 async function load(){if(!s){state="loading";err="";paintIfOpen();}
-  try{const[a,b,c]=await Promise.all([fetch("/api/settings",{cache:"no-store"}),fetch("/api/status?view=next",{cache:"no-store"}),fetch("/api/peers",{cache:"no-store"}).catch(()=>null)]);
+  try{const a=await fetch("/api/settings",{cache:"no-store"});
     if(!a.ok)throw new Error(await apiErr(a));
-    const vals=(await a.json()).values||{},st=b.ok?await b.json():{};
-    const pj=c&&c.ok?await c.json().catch(()=>null):null;
-    if(pj&&Array.isArray(pj.peers)){ownPeers=pj.peers.filter(p=>p&&p.relation==="own");
-      if(target!=="self"&&target!=="all"&&!ownPeers.some(p=>String((p&&(p.peer_id||p.id))||"")===target))target="self";}
-    CAP=st.capacity||{};s={...(st.settings||{}),...vals};
-    currentProject=String((st.settings&&st.settings.project_dir)||st.project_dir||"");
-    if(currentProject){
-      try{const pr=await fetch(`/api/project_settings?project=${encodeURIComponent(currentProject)}`,{cache:"no-store"});
-        if(pr.ok){const pd=await pr.json();projVals=(pd&&pd.values&&typeof pd.values==="object")?pd.values:{};}}
-      catch(_){}
-    }else{projVals={};}
-    state="ready";}
-  catch(e){state="error";err=e instanceof TypeError?"Couldn't reach the prototype server.":String(e.message||e);}
-  paintIfOpen();}
+    const vals=(await a.json()).values||{};
+    s={...(s||{}),...vals};
+    state="ready";
+    paintIfOpen();
+    /* Hydrate capacity, project scope, and peers in the background so Settings never stalls behind /api/status. */
+    Promise.all([
+      fetch("/api/status?view=next",{cache:"no-store"}).then(r=>r.ok?r.json():null).catch(()=>null),
+      fetch("/api/peers",{cache:"no-store"}).then(r=>r.ok?r.json():null).catch(()=>null),
+    ]).then(async([st,pj])=>{
+      if(pj&&Array.isArray(pj.peers)){ownPeers=pj.peers.filter(p=>p&&p.relation==="own");
+        if(target!=="self"&&target!=="all"&&!ownPeers.some(p=>String((p&&(p.peer_id||p.id))||"")===target))target="self";}
+      if(st&&typeof st==="object"){
+        CAP=st.capacity||{};
+        s={...(st.settings||{}),...vals};
+        currentProject=String((st.settings&&st.settings.project_dir)||st.project_dir||"");
+        if(currentProject){
+          try{const pr=await fetch(`/api/project_settings?project=${encodeURIComponent(currentProject)}`,{cache:"no-store"});
+            if(pr.ok){const pd=await pr.json();projVals=(pd&&pd.values&&typeof pd.values==="object")?pd.values:{};}}
+          catch(_){}
+        }else{projVals={};}
+      }
+      paintIfOpen();
+    });}
+  catch(e){state="error";err=e instanceof TypeError?"Couldn't reach the prototype server.":String(e.message||e);paintIfOpen();}}
 const LABEL={god_mode:"God mode",worker_limits:"Worker limits",max_workers:"Max workers","delegation.shapes":"Delegation shapes"};
 const nameOf=k=>LABEL[k]||k.replace(/^iteration\./,"").replace(/_/g," ").replace(/^./,c=>c.toUpperCase());
 let pending=0;
@@ -78,6 +88,13 @@ async function loadWakeData(){if(WAKE.loading)return;WAKE.loading=true;
   WAKE.policy=(ws&&((ws.wake&&ws.wake.policy)||ws.policy))||WAKE.policy||"all";WAKE.rules=rules;WAKE.status=status;WAKE.fast=fast;WAKE.fastAt=Date.now();WAKE.loading=false;
   if(isOpen()&&subOf()==="wake")render(false);}
 const ensureWake=()=>{if(!WAKE.rules||Date.now()-WAKE.fastAt>20000)loadWakeData();};
+const SCHED={n:null};
+async function loadSched(){try{const r=await fetch("/api/schedules",{cache:"no-store"});if(!r.ok)return;const j=await r.json();
+  const l=Array.isArray(j)?j:(j&&(j.schedules||j.items))||[];SCHED.n=l.length;const e=document.getElementById("st-sched-count");if(e)e.textContent=String(SCHED.n);}catch(_){}}
+document.addEventListener("click",async ev=>{const b=ev.target.closest&&ev.target.closest("[data-sched-prune]");if(!b)return;
+  try{const r=await fetch("/api/schedules/prune_stale",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+    if(!r.ok)throw new Error(await apiErr(r));const j=await r.json();toast.success("Cleaned up",{id:"st-save",description:`${j.removed||0} stale schedule${j.removed===1?"":"s"} removed`,duration:1800});loadSched();}
+  catch(e){toast.error("Not cleaned",{id:"st-save",description:String(e.message||e)});}});
 const isOpen=()=>(location.hash.slice(1)||"home").split("/")[0]==="settings";
 function paintIfOpen(){if(isOpen())render(false);}
 const esc=v=>String(v).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"})[c]);
@@ -101,6 +118,7 @@ async function loadProviders(){try{
 }catch(e){}
   if(isOpen()&&state==="ready")render(false);}
 loadProviders();
+loadSched();
 const replyDefault=()=>(s.reply_style&&s.reply_style.default)||"concise";
 const replyProv=()=>(s.reply_style&&s.reply_style.providers)||{};
 const replyLabel=v=>(REPLY_STYLES.find(([k])=>k===v)||[])[1]||"";
@@ -133,6 +151,11 @@ let PROV={list:null,profiles:null,loading:false,err:"",profErr:"",showAdd:false,
 const PROV_BASE=[["claude","Claude"],["antigravity","Antigravity"],["opencode","OpenCode"],["copilot","Copilot"],["local","Local"],["custom","Custom"]];
 const PROV_AUTH=[["api_key","API key"],["oauth","OAuth"],["env","Environment"],["none","None"]];
 const emptyProvDraft=()=>({name:"",base_provider:"claude",binary_path:"",home_dir:"",shadow_home_dir:"",api_key:"",base_url:"",default_model:"",auth_mode:"api_key"});
+async function loadDiscovered(refresh){PROV.discLoading=true;
+  try{const r=await fetch("/api/providers/discovered"+(refresh?"?refresh=1":""),{cache:"no-store"});
+    const j=await r.json();PROV.disc=Array.isArray(j.providers)?j.providers:[];PROV.discErr=j.error||"";}
+  catch(e){PROV.disc=PROV.disc||[];PROV.discErr="Couldn't reach the HUD.";}
+  PROV.discLoading=false;if(isOpen())render(false);}
 async function loadProvidersPage(){if(PROV.loading)return;PROV.loading=true;
   try{const[r,pr]=await Promise.all([fetch("/api/transplant/providers",{cache:"no-store"}),fetch("/api/provider_profiles",{cache:"no-store"}).catch(()=>null)]);
     const j=await r.json();PROV.list=j.providers||[];PROV.err=j.error||"";
@@ -208,9 +231,23 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
          row({label:"Worker limits",detail:"Cap how many run at once.",trailing:sw("worker_limits",s.worker_limits,"Worker limits")}),
          row({label:"Resume at limit reset",detail:"Wake a chat when its provider's limit resets. One-shot, any provider.",trailing:sw("auto_resume_at_reset",s.auto_resume_at_reset!==false,"Resume at limit reset")}),
          row({label:"Launch approval",detail:"Auto launches isolated, capped, non-top-tier workers at once",trailing:select("launch_approval_local",s.launch_approval_local||"ask",[["ask","Always ask"],["auto","Auto"],["never","Never ask"]],"Launch approval")}),
-         row({label:"Never reroute to",detail:"Comma-separated model names or parts. Stalled workers and reviews never go to these.",trailing:`<input class="st-text" data-text="reroute_avoid_models" aria-label="Never reroute to" placeholder="argon, opus" value="${esc(s.reroute_avoid_models||"")}">`})]},
+         row({label:"Never reroute to",detail:"Comma-separated model names or parts. Stalled workers and reviews never go to these.",trailing:`<input class="st-text" data-text="reroute_avoid_models" aria-label="Never reroute to" placeholder="argon, opus" value="${esc(s.reroute_avoid_models||"")}">`}),
+         row({label:"Never spin providers",trailing:`<input class="st-text" data-text="spin_deny_providers" aria-label="Never spin providers" placeholder="copilot" value="${esc(s.spin_deny_providers ?? "copilot")}">`}),
+         row({label:"Never spin models",trailing:`<input class="st-text" data-text="spin_deny_models" aria-label="Never spin models" placeholder="gemma4, argon" value="${esc(s.spin_deny_models ?? "gemma4,argon")}">`})]},
   {rows:[row({label:"Max workers",trailing:stepper("max_workers",s.max_workers,CAP.auto_limit,1,128)})],
    footer:`${CAP.auto_limit} suggested with ${CAP.free_ram_gb} GB RAM free. Leave empty for the automatic limit.`},
+  {title:"Automations, Schedules & Triggers",rows:[
+   row({label:"Auto-Reviewer",detail:"Automatically spawn a Reviewer worker after every isolated worker finishes",trailing:sw("auto_review_isolated",!!s.auto_review_isolated,"Auto-Reviewer")}),
+   row({label:"Auto-resume after limit reset",detail:"Schedule a 'Resume after limit reset' cronjob when a provider limit hits 0%",trailing:sw("auto_resume_after_limit",!!s.auto_resume_after_limit,"Auto-resume after limit reset")}),
+   row({label:"Failure doctor",detail:"Set under Failure doctor below",trailing:esc(String(s.doctor_mode||"auto"))}),
+   row({label:"Thread digest",detail:"Set under Standby Thread Orchestrator below",trailing:s.thread_digest_sidecar!==false?"On":"Off"}),
+   row({label:"Active schedules",detail:"Cronjobs and one-shot schedules",trailing:`<span id="st-sched-count">${SCHED.n==null?"…":SCHED.n}</span>`}),
+   row({label:"Clean up stale auto-schedules",detail:"Remove duplicate or dead-chat resume schedules",trailing:`<button class="st-btn" data-sched-prune>Clean up</button>`}),
+   row({label:"Open Automations",detail:"Add, toggle or remove cronjobs",trailing:`<a class="st-btn" href="#automations">Open</a>`})]},
+  {title:"Standby Thread Orchestrator",rows:[
+   row({label:"Thread digest",detail:"Batch worker completions, verdicts, and stalls into one digest per thread instead of per-worker pings",trailing:sw("thread_digest_sidecar",s.thread_digest_sidecar!==false,"Thread digest")}),
+   row({label:"Batch window (seconds)",trailing:stepper("thread_digest_debounce_sec",s.thread_digest_debounce_sec,30,0,300,5)}),
+   row({label:"Tier 1 summary model (optional)",detail:"Leave blank for 0-token Tier 0 rollups",trailing:`<input class="st-text" data-text="thread_digest_tier1_model" aria-label="Tier 1 summary model" placeholder="claude-haiku-4-5" value="${esc(s.thread_digest_tier1_model||"")}">`})]},
   {title:"Token cap",rows:[row({label:"Token cap per worker",detail:"Auto lets the principal size each task",trailing:select("worker_budget_mode",s.worker_budget_mode||"auto",[["none","No cap"],["auto","Auto"],["range","Range"]],"Token cap per worker")}),
    row({label:"Cache-read tokens counted toward the cap (percent) (experimental)",trailing:stepper("cap_cache_weight_pct",s.cap_cache_weight_pct,25,0,100)}),
    ...(s.worker_budget_mode==="range"?[row({label:"At least",detail:"Lowest cap a worker gets",trailing:stepper("worker_budget_min",s.worker_budget_min,200000,200000,1000000,50000)}),
@@ -233,10 +270,10 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
    row({label:"Require device approval codes",detail:"When on, a linked station must exchange an approval code before it may use any non-pairing route.",trailing:sw("require_approval",!!s.require_approval,"Require device approval codes")}),
    row({label:"Release a linked station's claims after missed checks (10s each)",detail:"Missed checks before a linked station's claims are released",trailing:stepper("peer_claim_misses",s.peer_claim_misses,6,2,60)})]},
   {title:"Sandbox",rows:[
-   row({label:"Execution sandbox",detail:"Default isolation level for worker commands",trailing:select("sandbox.exec_default",s["sandbox.exec_default"]||"os",[["off","Off"],["worktree","Worktree"],["os","OS (Seatbelt/bwrap)"],["vm","VM"]],"Execution sandbox")}),
-   row({label:"Sandbox network",detail:"Outbound network policy inside the sandbox",trailing:select("sandbox.net_default",s["sandbox.net_default"]||"off",[["off","Blocked"],["allowlist","Allowlist proxy"],["open","Open"]],"Sandbox network")}),
-   row({label:"Allowed domains",detail:"Comma-separated hostnames for allowlist proxy",trailing:`<input class="st-text" data-text="sandbox.allow_domains" aria-label="Allowed domains" placeholder="api.anthropic.com, github.com" value="${esc(s["sandbox.allow_domains"]||"")}">`}),
-   row({label:"Allow unsandboxed fallback",detail:"Run without OS sandbox if seatbelt/bwrap is unavailable",trailing:sw("sandbox.unsandboxed_fallback",!!s["sandbox.unsandboxed_fallback"],"Allow unsandboxed fallback")})],
+   row({label:"Execution sandbox",detail:"Default isolation level for worker commands",trailing:select("security.sandbox.exec_default",s["security.sandbox.exec_default"]||"os",[["off","Off"],["worktree","Worktree"],["os","OS (Seatbelt/bwrap)"],["vm","VM"]],"Execution sandbox")}),
+   row({label:"Sandbox network",detail:"Outbound network policy inside the sandbox",trailing:select("security.sandbox.net_default",s["security.sandbox.net_default"]||"off",[["off","Blocked"],["allowlist","Allowlist proxy"],["open","Open"]],"Sandbox network")}),
+   row({label:"Allowed domains",detail:"Comma-separated hostnames for allowlist proxy",trailing:`<input class="st-text" data-text="security.sandbox.allow_domains" aria-label="Allowed domains" placeholder="api.anthropic.com, github.com" value="${esc(s["security.sandbox.allow_domains"]||"")}">`}),
+   row({label:"Allow unsandboxed fallback",detail:"Run without the OS sandbox where none is available (Windows today). On Windows the worker must also be in its own worktree",trailing:sw("security.sandbox.unsandboxed_fallback",!!s["security.sandbox.unsandboxed_fallback"],"Allow unsandboxed fallback")})],
    footer:"OS sandbox restricts writes to the worktree and blocks ~/.ssh, ~/.aws, and ~/.subway. Remote peers are always clamped by the host floor."},
   {title:"Failure doctor",rows:[
    row({label:"Doctor",detail:"Queue a fix agent when a worker fails",trailing:select("doctor_mode",s.doctor_mode,[["auto","Auto (builders)"],["on","Always"],["off","Off"]],"Failure doctor")}),
@@ -244,7 +281,14 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
    row({label:"Doctor budget",detail:"Dynamic follows what the failed worker spent",trailing:select("doctor_budget_mode",s.doctor_budget_mode,[["dynamic","Dynamic"],["fixed","Fixed"]],"Doctor budget")}),
    row({label:"Max tokens",detail:"Used when the budget is fixed",trailing:select("doctor_budget_tokens",s.doctor_budget_tokens,docOpts,"Doctor max tokens")}),
    row({label:"Model",detail:"Empty lets Subway pick a cheap one",trailing:`<input class="st-text" data-text="doctor_model" aria-label="Doctor model" placeholder="auto" value="${esc(s.doctor_model||"")}">`})],
-   footer:"A single cheap agent reads why a worker failed and queues the fix. It always waits for your approval. A spin can override this with doctor=off|on|auto.\nNote: this controls only the post-failure fix agent — the mid-run progress guard (Workers → “Hard stop after calls without an edit”, 0 = off) is what stops slow workers early."}]},
+   footer:"A single cheap agent reads why a worker failed and queues the fix. It always waits for your approval. A spin can override this with doctor=off|on|auto.\nNote: this controls only the post-failure fix agent — the mid-run progress guard (Workers → “Hard stop after calls without an edit”, 0 = off) is what stops slow workers early."},
+  {title:"Failure decisions",rows:[
+   row({label:"Decision backend",detail:"Who decides: retry with context, switch model, or ask you",trailing:select("decision_backend",s.decision_backend||"none",[["none","Rules only"],["local","Local model"],["gemini_decision","Gemini Decision"],["jev","Jev"]],"Decision backend")}),
+   row({label:"Min confidence",detail:"Below this, Subway asks you instead of acting",trailing:select("decision_min_confidence",String(s.decision_min_confidence??0.7),[0.5,0.55,0.6,0.65,0.7,0.75,0.8,0.85,0.9,0.95].map(v=>[String(v),String(v)]),"Decision min confidence")}),
+   row({label:"Act on failures automatically",detail:"Retry or reroute a failed worker without asking when confident",trailing:sw("decision_auto_act",!!s.decision_auto_act,"Act on failures automatically")}),
+   ...(["gemini_decision","jev"].includes(s.decision_backend)?[row({label:"API key",detail:s.decision_backend==="jev"?"JEV_API_KEY or a jev provider profile":"GEMINI_API_KEY or a gemini_decision provider profile",trailing:`<span class="st-detail">${(s.decision_api_keys||{})[s.decision_backend]?"Set":"Not set"}</span>`})]:[]),
+   `<div class="st-row st-dec-recent" data-dec-recent><span class="st-txt"><span class="st-label">Recent decisions</span><span class="st-detail">Loading…</span></span></div>`],
+   footer:"Sandbox violations, guard-file breaches and the second failed retry always come to you, whatever the confidence."}]},
  "workers/delegation":{title:"Delegation",back:"workers",sections:[
   {title:"Delegation shapes",rows:SHAPES.map(([k,l])=>row({label:l,trailing:sw(`shape:${k}`,shapes.includes(k),l)})),
    footer:"Tree: workers spawn sub-workers. Mesh: iteration rounds. Pipeline: then= chains. Adaptive: learned routing. Iteration needs Mesh on."},
@@ -295,7 +339,11 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
    row({label:"Compaction",trailing:select("compaction",s.compaction||"suggest",[["suggest","Suggest"],["auto","Auto"],["never","Never"]],"Compaction")})],
    footer:({suggest:"Warns once, with a ready /compact line. Multi-topic chats get a Split proposal: spin a topic into a thread, or continue one that still has open questions in a chat with you.",auto:"Compacts through each provider. Multi-topic chats split first, once per compaction: topics with open questions open as chats with you, the rest as threads that close once done.",never:"No warnings."}[s.compaction||"suggest"])},
   {rows:[row({label:"Compact at",trailing:stepper("compact_at_tokens",s.compact_at_tokens,300000,100000,1000000,1000)})],
-   footer:"Tokens, checked on each turn."}]},
+   footer:"Tokens, checked on each turn."},
+  {title:"Outside the HUD",rows:[
+   row({label:"Give provider apps the thread's context",trailing:sw("thread_primer",s.thread_primer!==false,"Give provider apps the thread's context")}),
+   row({label:"Thread context size (characters)",trailing:stepper("thread_primer_max_chars",s.thread_primer_max_chars,2000,300,8000,100)})],
+   footer:"When you continue a thread in a provider's own app or IDE, its next prompt gets a short digest of what the HUD and other providers did. Sent once per change. Off = provider apps see only their own chat."}]},
  archive:(()=>{const a=s.archive||{};const opts=[["off","Off"],["3","3 days"],["7","7 days"],["30","30 days"],["60","60 days"],["90","90 days"]];return {title:"Archive",back:"",sections:[
   {title:"Compress archived workers after",rows:[row({label:"Compress after",trailing:select("compress_days",String(a.compress_days??"off"),opts,"Compress after","/api/archive_settings")})],
    footer:"Old worker records are compressed in place. Active workers are never touched."},
@@ -328,7 +376,7 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
   {title:"Chats",rows:[
    row({label:"Run app actions in the background",detail:"Apps open hidden and your screen stays where it is",trailing:sw("apps_background",!!s.apps_background,"Run app actions in the background")}),
    row({label:"Show the browser for lent DevTools",detail:"Off: lent Chrome DevTools runs headless. On: the browser window is visible",trailing:sw("hub_browser_visible",!!s.hub_browser_visible,"Show the browser for lent DevTools")}),
-   row({label:"DeepAI models in HUD-started chats",detail:"Allow HUD-started chats to use DeepAI models through the app's local proxy",trailing:sw("headless_deepai",!!s.headless_deepai,"DeepAI models in HUD-started chats")}),
+   row({label:"DeepAI models in HUD-started chats",detail:"Allow HUD-started chats to use DeepAI models (pi-deep lane, or the app's local proxy)",trailing:sw("headless_deepai",!!s.headless_deepai,"DeepAI models in HUD-started chats")}),
    row({label:"Re-check for file-change and chat-idle triggers while one is waiting (seconds)",trailing:stepper("mail_slow_check_seconds",s.mail_slow_check_seconds,30,5,600)})]}]},
  reply:{title:"Reply style",back:"",sections:[
   {title:"All principals",rows:[row({label:"Reply style",trailing:select("reply_style",replyDefault(),REPLY_STYLES,"Reply style")})],
@@ -415,9 +463,9 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
   {rows:[row({label:"Where the HUD opens",trailing:select("hud_open_in",openIn(s.hud_open_in),Object.entries(OPEN_IN),"Where the HUD opens")})],
    footer:"Editor tab opens the HUD inside the editor Subway is running in, never a different one."}]},
  appearance:(()=>{const W=window.WALLPAPERS||{default:""},cur=s.hud_wallpaper||"default";
-  const sw2=k=>`<span style="display:inline-block;width:56px;height:36px;border-radius:8px;flex-shrink:0;background:${W[k]||"linear-gradient(135deg,#1f2433 0%,#2c3446 55%,#3a3550 100%)"}"></span>`;
-  return{title:"Appearance",back:"",sections:[{title:"Wallpaper",rows:[...Object.keys(W).map(k=>row({label:k.charAt(0).toUpperCase()+k.slice(1),trailing:`<span style="display:flex;gap:8px;align-items:center">${sw2(k)}<button type="button" class="st-act" data-wp="${k}" aria-pressed="${String(cur===k)}">${cur===k?"Selected":"Use"}</button></span>`})),
-   row({label:"Custom image",detail:cur.startsWith("custom:")?"In use · PNG, JPG or WebP, up to 8 MB":"PNG, JPG or WebP, up to 8 MB",trailing:`<input type="file" accept="image/png,image/jpeg,image/webp" data-wpfile aria-label="Upload wallpaper" style="max-width:180px">`})]},{title:"Display",rows:[row({label:"Low-power mode",detail:"Static map and background, no idle animation. Auto turns it on for laptops with 4 cores or 4 GB or less.",trailing:`<span style="display:flex;gap:6px">${[["auto","Auto"],["1","On"],["0","Off"]].map(([v,l])=>{const on=(window.HudMotion?window.HudMotion.setting():"auto")===v;return `<button type="button" class="st-act" data-lowpower="${v}" aria-pressed="${String(on)}">${l}</button>`;}).join("")}</span>`})]}]};})(),
+  const sw2=k=>`<span style="display:inline-block;width:56px;height:36px;border-radius:8px;flex-shrink:0;border:1px solid var(--hair);background:${W[k]||"var(--ground)"}"></span>`;
+  return{title:"Appearance",back:"",sections:[{title:"Wallpaper",rows:[...Object.keys(W).map(k=>row({label:k.charAt(0).toUpperCase()+k.slice(1),trailing:`<span style="display:flex;gap:8px;align-items:center">${sw2(k)}<button type="button" class="st-act" data-wp="${k}" aria-pressed="${String(cur===k)}">${cur===k?"Selected":"Save"}</button></span>`})),
+   row({label:"Custom image",detail:cur.startsWith("custom:")?"In use · PNG, JPG or WebP, up to 8 MB":"PNG, JPG or WebP, up to 8 MB",trailing:`<span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input type="file" accept="image/png,image/jpeg,image/webp" data-wpfile aria-label="Upload wallpaper" style="max-width:180px"><button type="button" class="st-act" data-wpsave>Save</button></span>`})]},{title:"Display",rows:[row({label:"Low-power mode",detail:"Static map and background, no idle animation. Auto turns it on for laptops with 4 cores or 4 GB or less.",trailing:`<span style="display:flex;gap:6px">${[["auto","Auto"],["1","On"],["0","Off"]].map(([v,l])=>{const on=(window.HudMotion?window.HudMotion.setting():"auto")===v;return `<button type="button" class="st-act" data-lowpower="${v}" aria-pressed="${String(on)}">${l}</button>`;}).join("")}</span>`})]}]};})(),
  providers:(()=>{if(!PROV.list&&!PROV.loading)loadProvidersPage();const L=PROV.list||[],PS=PROV.profiles||[];
   const provForm=(d,existing)=>{const isEdit=!!(existing&&existing.id);
     const sel=(field,val,opts,label)=>`<span class="st-sel"><select data-prov-field="${esc(field)}" aria-label="${esc(label)}">${opts.map(([v,l])=>`<option value="${esc(v)}"${String(v)===String(val)?" selected":""}>${esc(l)}</option>`).join("")}</select>${SI["caret-down"]}</span>`;
@@ -453,7 +501,14 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
   const move={title:"Moving a conversation",rows:[
     row({label:"Exchanges carried",detail:"Whole exchanges read back when a conversation moves to another provider (5–20)",trailing:stepper("transplant_turns",s.transplant_turns,12,5,20)}),
     row({label:"Carry the full conversation",detail:"Ignores the number above. Slower, and costs more tokens on the new provider",trailing:sw("transplant_full",s.transplant_full,"Carry the full conversation")})]};
-  const secs=[instancesSec,acpPumpSec,move,...grp("shipped","Shipped"),...grp("learned","Learned"),...grp("unmapped","Unmapped","Mapping writes a drafting brief; the drafting worker still needs your approval.")];
+  const DP=PROV.disc;
+  const discSec={title:"Discovered Providers",rows:[
+    row({label:"Discovered Providers",detail:PROV.discErr||(DP?`${DP.length} found on this machine`:"Scanning…"),trailing:`<button type="button" class="st-act" data-disc-rescan>Rescan</button>`}),
+    ...(DP||[]).map(d=>{const st=d.store||{};const fmt=st.kind==="sqlite"?"sqlite":st.kind?"jsonl":"no store";
+      const caps=[d.mcp?"MCP":"",d.loopback?"loopback":"",st.kind?"history":""].filter(Boolean).join(", ")||"none";
+      return row({label:d.id,detail:`${fmt} · ${d.store_path||d.root||""} · ${caps}`});})]};
+  if(!DP&&!PROV.discLoading)loadDiscovered(false);
+  const secs=[discSec,instancesSec,acpPumpSec,move,...grp("shipped","Shipped"),...grp("learned","Learned"),...grp("unmapped","Unmapped","Mapping writes a drafting brief; the drafting worker still needs your approval.")];
   return{title:"Providers",back:"",sub:PROV.err||(PROV.list?"":"Loading…"),sections:secs.length?secs:[{rows:[row({label:PROV.loading?"Loading…":"No providers found"})]}]};})(),
  wake:(()=>{ensureWake();
   const muted=WAKE.fast&&Array.isArray(WAKE.fast.muted_senders)?WAKE.fast.muted_senders:[];
@@ -529,12 +584,19 @@ function status(page){host=null;const box=document.createElement("div");box.clas
      :`<p class="st-detail">Loading your settings from the HUD…</p>`}</div>`;
   page.replaceChildren(box);box.querySelector(".st-retry")?.addEventListener("click",load);}
 window.addEventListener("subway:lanes",()=>{if(state==="ready"&&isOpen()&&subOf()==="git")render(false);});
+/* Recent failure decisions (GET /api/decisions), filled after the page renders. */
+async function fillDecisions(root){const slot=root&&root.querySelector("[data-dec-recent]");if(!slot)return;
+  let rows=[];try{const r=await fetch("/api/decisions",{cache:"no-store"});if(r.ok)rows=((await r.json())||{}).decisions||[];}catch(_){}
+  if(!slot.isConnected)return;
+  const when=t=>{const n=typeof t==="number"?t*(t<1e12?1000:1):Date.parse(t||"");return Number.isFinite(n)?new Date(n).toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}):"";};
+  const items=rows.slice(-10).reverse().map(d=>`<li class="st-dec-item"><span class="st-label">${esc(d.choice||"?")}${d.confidence!=null?` · ${esc(Number(d.confidence).toFixed(2))}`:""}</span><span class="st-detail">${esc(d.worker_id||"")}${d.action_taken?` · ${esc(d.action_taken)}`:""}${d.source?` · ${esc(d.source)}`:""}${d.time!=null?` · ${esc(when(d.time))}`:""}</span></li>`).join("");
+  slot.innerHTML=`<span class="st-txt"><span class="st-label">Recent decisions</span>${items?`<ul class="st-dec-list">${items}</ul>`:`<span class="st-detail">No decisions yet.</span>`}</span>`;}
 function render(animate){const page=document.getElementById("page");if(state!=="ready"||!s){status(page);return;}
   const sub=subOf();const P=pages()[sub]||pages()[""];
   const searching=sub===""&&query.trim().length>=2;const secs=searching?searchSections(query.trim()):P.sections;
   const searchBox=sub===""?`<div class="st-search-wrap" style="margin:0 0 12px"><input type="search" class="st-text st-search" data-search aria-label="Search settings" placeholder="Search settings  ( / )" value="${esc(query)}" autocomplete="off" style="width:100%;box-sizing:border-box"></div>`:"";
   const noHits=searching&&!secs.length?`<p class="st-detail" style="padding:12px 4px">No settings match “${esc(query.trim())}”.</p>`:"";
-  queueMicrotask(()=>{if(sub==="git")window.SubwayLanes?.loadLanes?.();window.SubwayLanes?.fillSettingsSlot?.(document.getElementById("page"),s);});
+  queueMicrotask(()=>{fillDecisions(host);if(sub==="git")window.SubwayLanes?.loadLanes?.();window.SubwayLanes?.fillSettingsSlot?.(document.getElementById("page"),s);});
   const focusKey=document.activeElement&&host&&host.contains(document.activeElement)?(document.activeElement.closest("[data-step]")?.dataset.step||document.activeElement.dataset.sel||document.activeElement.dataset.flag||document.activeElement.dataset.text):null;
   const dir=animate&&lastSub!==null&&lastSub!==sub?(sub.length>lastSub.length?1:-1):0;lastSub=sub;
   host=document.createElement("div");host.className="st"+(dir?` in${dir>0?"r":"l"}`:"");
@@ -549,10 +611,15 @@ function render(animate){const page=document.getElementById("page");if(state!=="
   host.addEventListener("keydown",e=>{if(e.key==="Escape"&&e.target.closest("[data-search]")){query="";render(false);}});
   if(focusKey){const n=host.querySelector(`[data-step="${focusKey}"] input,[data-sel="${focusKey}"],[data-flag="${focusKey}"],[data-text="${focusKey}"]`);n&&n.focus({preventScroll:true});}
   const put=(node,k,v)=>{const p=node.closest("[data-post]")?.dataset.post;if(p)post(p,{[k]:v},nameOf(k));else if(LAYERED_KEYS.has(k)&&scopeOf(k)==="project")saveProject(k,v);else save({[k]:v});};
-  host.addEventListener("change",e=>{const f=e.target.closest("[data-wpfile]");if(!f||!f.files[0])return;const file=f.files[0];const rd=new FileReader();rd.onload=()=>{const b64=String(rd.result).split(",")[1]||"";fetch("/api/wallpaper",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:file.name,data:b64})}).then(r=>r.json()).then(j=>{if(j.ok){const v="custom:"+j.url;save({hud_wallpaper:v});window.applyWallpaper&&window.applyWallpaper(v);}else toast.error("Not uploaded",{description:j.error||"failed"});}).catch(()=>toast.error("Not uploaded",{description:"Couldn't reach the HUD."}));};rd.readAsDataURL(file);});
+  const applyWpEverywhere=v=>{window.applyWallpaper&&window.applyWallpaper(v);try{if(window.parent&&window.parent!==window&&window.parent.applyWallpaper)window.parent.applyWallpaper(v);}catch(_){}};
+  let wpFile=null;
+  const uploadWpFile=f=>{const file=(f&&f.files&&f.files[0])?f.files[0]:wpFile;if(!file){toast.error("Choose an image first");return;}wpFile=file;const rd=new FileReader();rd.onload=()=>{const b64=String(rd.result).split(",")[1]||"";fetch("/api/wallpaper",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:file.name,data:b64})}).then(r=>r.json()).then(j=>{if(j.ok){const v="custom:"+j.url;save({hud_wallpaper:v});applyWpEverywhere(v);render(false);}else toast.error("Not uploaded",{description:j.error||"failed"});}).catch(()=>toast.error("Not uploaded",{description:"Couldn't reach the HUD."}));};rd.readAsDataURL(file);};
+  host.addEventListener("change",e=>{const f=e.target.closest("[data-wpfile]");if(!f||!f.files[0])return;wpFile=f.files[0];uploadWpFile(f);});
   host.addEventListener("click",e=>{const pgs=e.target.closest("[data-page-scope]");if(pgs&&!pgs.disabled){defaultScope=pgs.dataset.pageScope==="project"&&currentProject?"project":"device";keyScope={};render(false);return;}const sc=e.target.closest("[data-scope-key]");if(sc){keyScope[sc.dataset.scopeKey]=sc.dataset.scopeVal;render(false);return;}
     const lp=e.target.closest("[data-lowpower]");if(lp){window.HudMotion&&window.HudMotion.set(lp.dataset.lowpower);host.querySelectorAll("[data-lowpower]").forEach(b=>b.setAttribute("aria-pressed",String(b===lp)));return;}
-    const wp=e.target.closest("[data-wp]");if(wp){save({hud_wallpaper:wp.dataset.wp});window.applyWallpaper&&window.applyWallpaper(wp.dataset.wp);return;}
+    const wps=e.target.closest("[data-wpsave]");if(wps){uploadWpFile(host.querySelector("[data-wpfile]"));return;}
+    const wp=e.target.closest("[data-wp]");if(wp){save({hud_wallpaper:wp.dataset.wp});applyWpEverywhere(wp.dataset.wp);render(false);return;}
+    if(e.target.closest("[data-disc-rescan]")){PROV.disc=null;loadDiscovered(true);render(false);return;}
     const pat=e.target.closest("[data-prov-add-toggle]");if(pat){PROV.showAdd=!PROV.showAdd;PROV.editing=null;PROV.draft=emptyProvDraft();render(false);return;}
     const ped=e.target.closest("[data-prov-edit]");if(ped){const id=ped.dataset.provEdit;
       if(PROV.editing===id){PROV.editing=null;PROV.draft={};}
@@ -609,7 +676,7 @@ const collabAgo=ts=>{let t=Number(ts);if(!Number.isFinite(t))t=Date.parse(String
   return x<60?"just now":x<3600?`${Math.floor(x/60)}m ago`:x<86400?`${Math.floor(x/3600)}h ago`:`${Math.floor(x/86400)}d ago`;};
 const peerId=p=>String((p&&(p.peer_id||p.id))||"");
 const peerName=p=>String((p&&p.name)||peerId(p)||"Unnamed station");
-const collabApi=async(path,body)=>{const{api}=await import("/hud/lib.js");return api(path,body);};
+const collabApi=async(path,body)=>{const{api}=await import("./lib.js");return api(path,body);};
 async function loadCollab(){if(COLLAB.loading)return;COLLAB.loading=true;
   try{const[pr,tr]=await Promise.allSettled([collabApi("/api/peers"),collabApi("/api/peers/train")]);
     if(pr.status==="fulfilled"){const d=pr.value||{};COLLAB.peers=Array.isArray(d.peers)?d.peers:[];COLLAB.err="";}

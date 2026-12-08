@@ -2,8 +2,13 @@
    Every frame fires window "subway:push" (coalesced to one per 120ms) with {types:[...]}.
    Pages reload on it instead of waiting for their poll. EventSource reconnects by itself. */
 (() => {
-  if (window.SubwayPush || typeof EventSource === "undefined") return;
+  if (window.SubwayPush) return;
+  // Inside a same-origin embedded iframe, reuse the parent's single /api/events SSE connection
+  // instead of opening a new EventSource (Chromium's ~6-connection HTTP/1.1 limit would starve other sockets).
+  const embedded = !!(document.documentElement.classList.contains("embed") && window.parent && window.parent !== window);
+  if (!embedded && typeof EventSource === "undefined") return;
   let es = null, timer = 0, types = new Set(), last = 0;
+  let parentTarget = null, parentHandler = null;
   const fire = () => { timer = 0; const t = [...types]; types = new Set(); window.dispatchEvent(new CustomEvent("subway:push", { detail: { types: t } })); };
   const hit = (type) => { last = Date.now(); types.add(type); if (!timer) timer = setTimeout(fire, 120); };
   const NAMES = ["worker", "workers", "worker_update", "worker_status", "worker_media", "permission", "approval", "audit", "status", "lock", "landing", "usage", "message", "screen_request", "screen_signal", "mail", "apps", "tasks"];
@@ -26,7 +31,7 @@
   const activePerms = new Set();
   const dismissed = new Set();
 
-  const isEmbed = () => document.documentElement.classList.contains("embed") || window !== window.top;
+  const isEmbed = () => document.documentElement.classList.contains("embed");
 
   function showApprovalToast(w) {
     if (isEmbed()) return;
@@ -104,10 +109,34 @@
     es.onmessage = () => hit("message");
     es.onopen = () => { hit("connect"); emit("connect", null); syncPendingToasts(); };
   }
-  open();
+  // Embedded iframe: forward the parent's already-emitted events instead of opening a new EventSource.
+  function forwardFromParent(ev) {
+    const name = (ev && ev.detail && ev.detail.name) ? String(ev.detail.name) : "message";
+    // Forward into this iframe's SubwayPush subscribers (subway:push)...
+    hit(name);
+    // ...and re-dispatch the verbatim event on this iframe's window.
+    try { window.dispatchEvent(new CustomEvent("subway:event", { detail: ev.detail })); } catch (_) {}
+    if (["permission", "approval", "notification", "status"].includes(name)) queueSync();
+  }
+  function openEmbedded() {
+    // Cross-origin parents throw on addEventListener; swallow and simply don't forward.
+    try {
+      parentTarget = window.parent;
+      parentHandler = (ev) => forwardFromParent(ev);
+      parentTarget.addEventListener("subway:event", parentHandler);
+    } catch (_) { parentTarget = null; parentHandler = null; }
+  }
+  function detachParent() {
+    try { if (parentTarget && parentHandler) parentTarget.removeEventListener("subway:event", parentHandler); } catch (_) {}
+    parentTarget = null; parentHandler = null;
+  }
+
+  if (embedded) openEmbedded(); else open();
+  window.addEventListener("pagehide", detachParent);
+  window.addEventListener("unload", detachParent);
   // Sleep or a backgrounded tab (ERR_NETWORK_IO_SUSPENDED) can leave the stream CLOSED for good; reopen on wake.
-  const revive = () => { if (!es || es.readyState === 2) { try { es && es.close(); } catch (_) {} open(); } };
+  const revive = () => { if (embedded) return; if (!es || es.readyState === 2) { try { es && es.close(); } catch (_) {} open(); } };
   window.addEventListener("online", revive);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) { revive(); if (Date.now() - last > 5000) hit("visible"); } });
-  window.SubwayPush = { get connected() { return !!es && es.readyState === 1; } };
+  window.SubwayPush = { get connected() { return embedded ? !!parentTarget : (!!es && es.readyState === 1); } };
 })();

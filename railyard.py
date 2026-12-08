@@ -300,7 +300,7 @@ def normalize_provider(provider: str) -> str:
 def _dynamic_providers() -> List[str]:
     """Providers from provider_lines delivery coverage, excluding local, plus base."""
     try:
-        from provider_lines import delivery_coverage
+        from providers.lines import delivery_coverage
         cov = delivery_coverage()
         dyn = [normalize_provider(p) for p in cov.keys() if normalize_provider(p) != "local"]
     except Exception:

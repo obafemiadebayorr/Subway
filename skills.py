@@ -626,7 +626,7 @@ def borrow_remote(name: str, station: str, line: str = "") -> str:
     """Borrow a skill from a linked station: instructions only, scripts stay there."""
     import urllib.parse
     try:
-        import peers
+        from network import peers as peers
     except Exception:
         return "Error: station links are unavailable."
     st = str(station or "").lstrip("@").strip()
@@ -650,7 +650,7 @@ def borrow_remote(name: str, station: str, line: str = "") -> str:
 def list_remote(station: str, query: str = "", line: str = "") -> str:
     import urllib.parse
     try:
-        import peers
+        from network import peers as peers
     except Exception:
         return "Error: station links are unavailable."
     st = str(station or "").lstrip("@").strip()

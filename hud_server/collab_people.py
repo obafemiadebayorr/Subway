@@ -33,7 +33,7 @@ def _path() -> str:
     override = os.environ.get("SUBWAY_TEAMS_FILE")
     if override:
         return os.path.abspath(os.path.expanduser(override))
-    import subway_home
+    from core import subway_home
     new_path = os.path.join(subway_home.subway_dir(), "collab_people.json")
     if not os.path.exists(new_path):
         old_path = os.path.join(subway_home.subway_dir(), "collaboration.json")
@@ -110,7 +110,7 @@ def _save(data: Dict[str, Any]) -> None:
             rows = data.get("audit") or []
             last = rows[-1] if rows else {}
             if isinstance(last, dict) and last.get("team_id"):
-                import station
+                from core import station
                 import sse_stream
                 sse_stream.publish("collab_people", {
                     "action": str(last.get("action") or "updated"),
@@ -215,7 +215,7 @@ def _active_device(device_id: str) -> bool:
     if not device_id or device_id == "master":
         return False
     try:
-        import pairing
+        from network import pairing as pairing
         return any(d.get("device_id") == device_id and not d.get("revoked")
                    for d in pairing.list_devices())
     except Exception:

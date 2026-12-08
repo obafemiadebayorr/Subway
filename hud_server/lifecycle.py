@@ -71,7 +71,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import terminals
 
-import native_terminals
+from terminals import native as native_terminals
 
 import sse_stream
 
@@ -303,16 +303,6 @@ def _open_hud(port: int, show: bool = True) -> None:
                 opened = True
         except Exception:
             opened = False
-    if not opened and _s._host_editor() is None:
-        # "app" asks the desktop app to show it in its own in-app browser. Never from inside an
-        # editor: that launched DeepAI Code whenever an editor started the server.
-        cfg = {}
-        with contextlib.suppress(Exception):
-            cfg = _s._load_json("config.json") or {}
-        if str(cfg.get("hud_open_in") or "").lower() == "app" and sys.platform == "darwin":
-            with contextlib.suppress(Exception):
-                opened = subprocess.run(["open", "-a", "DeepAI Code", _s._hud_url(port)],
-                                        capture_output=True, timeout=5).returncode == 0
     if not opened:
         import webbrowser
         with contextlib.suppress(Exception):
@@ -385,7 +375,8 @@ def t_start_hud(port: int = 0) -> str:
         return f"Port {port} is held by an older HUD (v{probe.get('version', '?')}). Stop it, then start again."
     subprocess.Popen([sys.executable, os.path.abspath(_s.__file__), "hud", str(port)],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     **_detach_kwargs(), cwd=_s.HOME, env=dict(os.environ, SUBWAY_PROJECT_DIR=os.environ.get("SUBWAY_PROJECT_DIR") or os.getcwd()))
+                     **_detach_kwargs(), cwd=_s.HOME,
+                     env=dict(os.environ, SUBWAY_HUD_NO_OPEN="1", SUBWAY_PROJECT_DIR=os.environ.get("SUBWAY_PROJECT_DIR") or os.getcwd()))
     deadline = time.time() + 5
     while time.time() < deadline:
         if _s._hud_probe(port):
@@ -427,7 +418,7 @@ def _stop_hud_on_port(port: int) -> None:
 
     if shutil.which("lsof"):
         try:
-            res = subprocess.run(["lsof", "-ti", f":{port}"], capture_output=True, text=True, timeout=2)
+            res = subprocess.run(["lsof", "-nP", f"-tiTCP:{port}", "-sTCP:LISTEN"], capture_output=True, text=True, timeout=2)
             if res.returncode == 0 and res.stdout.strip():
                 for p in res.stdout.strip().split():
                     if p.isdigit():
@@ -476,7 +467,8 @@ def t_restart_hud(port: int = 0) -> str:
 
     subprocess.Popen([sys.executable, os.path.abspath(_s.__file__), "hud", str(port)],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     **_detach_kwargs(), cwd=_s.HOME, env=dict(os.environ, SUBWAY_PROJECT_DIR=os.environ.get("SUBWAY_PROJECT_DIR") or os.getcwd()))
+                     **_detach_kwargs(), cwd=_s.HOME,
+                     env=dict(os.environ, SUBWAY_HUD_NO_OPEN="1", SUBWAY_PROJECT_DIR=os.environ.get("SUBWAY_PROJECT_DIR") or os.getcwd()))
     deadline = time.time() + 5
     while time.time() < deadline:
         if _s._hud_probe(port):
@@ -500,6 +492,39 @@ def _start_manifest_sources() -> None:
             _rdb()
     except Exception:
         pass
+    try:  # one-time repair of history lost to whole-thread resets (see manifest/recover.py)
+        from manifest import recover as _manifest_recover
+        _manifest_recover.recover_all_background()
+    except Exception:
+        pass
+
+
+def _warm_caches() -> None:
+    """Pre-warm heavy scans on a background daemon thread after the server is listening."""
+    # Worker chat session ids (registry scan over ~/.subway workers).
+    try:
+        import registry as _registry
+        _registry._worker_chat_session_ids()
+    except Exception as e:
+        _s.log(f"cache warm-up (worker session ids) failed: {e}")
+    # Copilot worker index (scan of worker records for Copilot session mapping).
+    try:
+        from chat_readers.copilot import _copilot_worker_index
+        _copilot_worker_index()
+    except Exception as e:
+        _s.log(f"cache warm-up (copilot worker index) failed: {e}")
+    # Status snapshot (get_hud_data) for the default project.
+    try:
+        from hud_server import helpers as _helpers
+        _helpers._status_cached("")
+    except Exception as e:
+        _s.log(f"cache warm-up (status) failed: {e}")
+    # Threads/chats snapshot + default payloads for source="all", include_subagents=False.
+    try:
+        from hud_server.routes import threads_routes as _threads_routes
+        _threads_routes.prewarm_threads("all", False)
+    except Exception as e:
+        _s.log(f"cache warm-up (threads) failed: {e}")
 
 
 def start_hud_server(port: int = _s.HUD_PORT, daemon: bool = True) -> Optional[http.server.HTTPServer]:
@@ -518,6 +543,15 @@ def start_hud_server(port: int = _s.HUD_PORT, daemon: bool = True) -> Optional[h
         _lh_h.setLevel(logging.WARNING); _lh_h.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
         logging.getLogger("manifest").addHandler(_lh_h); logging.getLogger("subway.manifest").addHandler(_lh_h)
     threading.Thread(target=httpd.serve_forever, daemon=daemon).start()
+    try:
+        from worker_supervision.thread_digest import start_digest_host
+        start_digest_host(str(_s.SUBWAY_DIR))
+    except Exception as e:
+        _s.log(f"Thread digest host could not start: {e}")
+    # Background pre-warm: the HTTP server is already listening; warm the heavy caches
+    # (worker scan, Copilot worker index, status snapshot, threads snapshot) on a daemon
+    # thread so the very first browser request hits warm caches instead of a 10s cold scan.
+    threading.Thread(target=_warm_caches, daemon=True, name="hud-cache-warm").start()
     if not _s._sampler_running:
         _s._sampler_running = True
         threading.Thread(target=_s._sampler_loop, daemon=True).start()

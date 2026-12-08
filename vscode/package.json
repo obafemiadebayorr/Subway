@@ -1,8 +1,8 @@
 {
   "name": "usesubway",
   "displayName": "The Subway",
-  "description": "Connect your AI coding agents across editors: Subway's HUD, threads and workers inside your editor.",
-  "version": "0.1.10",
+  "description": "Subway's HUD inside your editor: one thread across Claude Code, Codex, Cursor, Devin, Antigravity, OpenCode, Copilot and Pi, with workers, tasks and live limits.",
+  "version": "0.1.11",
   "publisher": "singularity-robotics",
   "repository": {
     "type": "git",
@@ -69,7 +69,8 @@
       },
       {
         "command": "subway.openHud",
-        "title": "Subway: Open HUD"
+        "title": "Subway: Open HUD",
+        "icon": "media/subway.svg"
       },
       {
         "command": "subway.openHudInBrowser",
@@ -132,9 +133,14 @@
       ],
       "view/title": [
         {
+          "command": "subway.openHud",
+          "when": "view == subway.hudView",
+          "group": "navigation@1"
+        },
+        {
           "command": "subway.reloadHud",
           "when": "view == subway.hudView",
-          "group": "navigation"
+          "group": "navigation@2"
         }
       ]
     }

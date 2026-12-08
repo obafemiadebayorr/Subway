@@ -6,7 +6,7 @@ import uuid
 from typing import Any
 
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 
 import server as _s
 def _terminals_dir() -> str:
@@ -237,7 +237,7 @@ def t_run_terminal(terminal_id: str, command: str, timeout_seconds: int = 120) -
         while time.time() < deadline:
             rem = min(0.5, max(0.05, deadline - time.time()))
             try:
-                import permissions as _perm
+                import security.permissions as _perm
                 _perm.wait_for_activity(timeout=rem)
             except Exception:
                 time.sleep(rem)
@@ -330,7 +330,7 @@ def t_run_terminal(terminal_id: str, command: str, timeout_seconds: int = 120) -
             return f"[exit {rec.get('exit_code')}] {safe_out}"
         rem = min(0.5, max(0.05, deadline - time.time()))
         try:
-            import permissions as _perm
+            import security.permissions as _perm
             _perm.wait_for_activity(timeout=rem)
         except Exception:
             time.sleep(rem)

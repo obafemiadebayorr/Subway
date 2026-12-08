@@ -9,8 +9,8 @@ import time
 import urllib.parse
 from typing import Any, Dict, List, Optional
 
-import peers
-import thread_state
+from network import peers as peers
+from threads import state as thread_state
 import threads
 from transplant import engine
 

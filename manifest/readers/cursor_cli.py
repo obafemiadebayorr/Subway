@@ -15,17 +15,20 @@ import json
 import os
 import re
 import sqlite3
+
+from manifest.readers._sqlite import open_ro
 import time
 from typing import Any, Mapping
 
 from manifest.envelope import ManifestEvent, make_envelope
 
 _MAX_ROWS = 2000
+READER_VERSION = 1
 _QUERY = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.S)
 
 
 def _open(db_path: str) -> sqlite3.Connection:
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con = open_ro(db_path)
     try:
         con.execute("SELECT 1 FROM sqlite_master LIMIT 1")
         return con
@@ -116,6 +119,22 @@ def read_store(db_path, *, cursor: Mapping[str, Any] | None = None, provider: st
         if not isinstance(msg, Mapping):
             continue
         role, blocks, model = _blocks(msg)
+        # The HUD appends the files it attached to the prompt text; emit them as
+        # attachments, or a pasted screenshot arrives as a wall of paths and no image.
+        if role == "user":
+            from manifest import attach_section
+            expanded_blocks: list[dict[str, Any]] = []
+            for blk in blocks:
+                if blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                    body, atts = attach_section.split(blk["text"])
+                    if atts:
+                        if body.strip():
+                            expanded_blocks.append({**blk, "text": body})
+                        for _path, _name in atts:
+                            expanded_blocks.append(attach_section.block(_path, thread))
+                        continue
+                expanded_blocks.append(blk)
+            blocks = expanded_blocks
         for i, blk in enumerate(blocks):
             events.append(make_envelope(
                 thread=thread, provider=provider, block=blk, id=f"cli-{str(blob_id)[:24]}-{i}",

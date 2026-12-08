@@ -475,7 +475,12 @@ def antigravity_resume(message: str, chat_id: str, project_dir: str = "") -> boo
         # the sandbox stub_agent.sh and drain the spool). Tests that exercise this path mock
         # subprocess.Popen; anything else is refused.
         return False
-    cmd = [agy, "--print", message, "--output-format", "json", "--print-timeout", "0"]
+    try:
+        from providers import lines as _pl
+        _settings = _pl._agy_headless_settings()
+    except Exception:
+        _settings = json.dumps({"permissions": {"allow": ["mcp(subway/*)"]}})
+    cmd = [agy, "--print", message, "--output-format", "json", "--print-timeout", "0", "--settings", _settings]
     # A chat id that already IS a conversation id needs no guessing at all.
     cid = chat_id.strip().lstrip("@") if agy_conversation_known(chat_id) else ""
     cid = cid or agy_conversation_id() or resolve_agy_conversation(project_dir)
@@ -635,6 +640,126 @@ def antigravity_connectrpc_wake(
     return False
 
 
+def _antigravity_ade_env_hub() -> Optional[Dict[str, Any]]:
+    """Build a ConnectRPC hub from ADE-injected env, or None.
+
+    Antigravity.app (ADE) exposes its local language server to active chats via
+    ANTIGRAVITY_LS_ADDRESS (host:port, loopback) + ANTIGRAVITY_CSRF_TOKEN.
+    """
+    ls_address = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    csrf_token = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    if not ls_address or not csrf_token:
+        return None
+    addr = ls_address
+    for prefix in ("http://", "https://"):
+        if addr.lower().startswith(prefix):
+            addr = addr[len(prefix):]
+    addr = addr.rstrip("/")
+    host, _, port = addr.rpartition(":")
+    if not port:
+        # Bare port number (no host) or bare host; require a numeric port for `_agy_rpc`.
+        port = addr
+        host = ""
+    try:
+        port_num = int(port)
+    except (TypeError, ValueError):
+        return None
+    if port_num <= 0:
+        return None
+    return {
+        "httpPort": port_num,
+        "csrfToken": csrf_token,
+        "pid": os.getpid(),
+        "_host": (host or "127.0.0.1"),
+    }
+
+
+def _agy_hubs_owning(hubs: List[Dict[str, Any]], cid: str) -> List[Dict[str, Any]]:
+    """Hubs whose language server knows this conversation (GetCascadeTrajectory answers)."""
+    out = []
+    for hub in hubs:
+        with contextlib.suppress(Exception):
+            if (_s._agy_rpc(hub, "GetCascadeTrajectory", data={"cascadeId": cid}, timeout=5.0) or {}).get("trajectory"):
+                out.append(hub)
+    return out
+
+
+def _agy_cascade_model(hub: Dict[str, Any], cid: str) -> str:
+    """The model this conversation last ran on, else the app's default; "" if neither is known."""
+    with contextlib.suppress(Exception):
+        steps = ((_s._agy_rpc(hub, "GetCascadeTrajectory", data={"cascadeId": cid}, timeout=5.0)
+                  or {}).get("trajectory") or {}).get("steps") or []
+        found = re.findall(r'"(?:generatorModel|planModel)":\s*"([A-Z0-9_]+)"', json.dumps(steps))
+        if found:
+            return found[-1]
+    with contextlib.suppress(Exception):
+        cfg = _s._agy_rpc(hub, "GetCascadeModelConfigData", data={}, timeout=5.0) or {}
+        model = ((cfg.get("defaultOverrideModelConfig") or {}).get("modelOrAlias") or {}).get("model")
+        if model:
+            return str(model)
+    return ""
+
+
+def antigravity_ade_wake(chat_id: str, text: str, project_dir: str = "") -> bool:
+    """Wake the active Antigravity ADE (Antigravity.app) chat via its local daemon.
+
+    Checks ADE-injected ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN, plus
+    hub_*.json discovery files under ~/.gemini/antigravity/daemon/ if present,
+    then sends ConnectRPC `SendUserCascadeMessage` on the ADE daemon. Falls back
+    to `antigravity_connectrpc_wake` (SendAgentMessage). Never raises.
+    """
+    clean_text = str(text or "").strip()
+    if not clean_text:
+        return False
+
+    clean_chat = str(chat_id or "").strip().lstrip("@")
+    daemon_dir = (os.environ.get("ANTIGRAVITY_DAEMON_DIR") or "").strip() or AGY_DAEMON_DIR
+
+    hubs: List[Dict[str, Any]] = []
+    env_hub = _antigravity_ade_env_hub()
+    if env_hub is not None:
+        hubs.append(env_hub)
+    with contextlib.suppress(Exception):
+        hubs.extend(_s._agy_hubs(daemon_dir=daemon_dir))
+    if not hubs:
+        return False
+
+    # Best-effort conversation (cascade) id; active-chat send does not require it.
+    cid = clean_chat if _AGY_CID_RE.match(clean_chat) else ""
+    if not cid:
+        with contextlib.suppress(Exception):
+            cid = agy_conversation_id() or ""
+    if not cid and project_dir:
+        with contextlib.suppress(Exception):
+            cid = resolve_agy_conversation(project_dir, allow_busy=True) or ""
+    if not _AGY_CID_RE.match(cid):
+        cid = ""
+
+    # Measured on ls 2.38.0: the server reads items[].text (a "content" field arrives as an
+    # empty input) and refuses to run without a model, so name one: the conversation's own.
+    if cid:
+        for hub in _agy_hubs_owning(hubs, cid):
+            model = _agy_cascade_model(hub, cid)
+            data: Dict[str, Any] = {"cascadeId": cid, "items": [{"text": clean_text}]}
+            if model:
+                data["cascadeConfig"] = {"plannerConfig": {"requestedModel": {"model": model}}}
+            try:
+                _s._agy_rpc(hub, "SendUserCascadeMessage", data=data, timeout=5.0)
+                return True
+            except Exception:
+                continue
+
+    try:
+        return antigravity_connectrpc_wake(
+            chat_id,
+            clean_text,
+            project_dir=project_dir,
+            daemon_dir=daemon_dir,
+        )
+    except Exception:
+        return False
+
+
 def devin_cli_resume(sid: str, text: str) -> bool:
     """Resume a Devin session with prompt text: devin -r <sid> -p <text>."""
     clean_sid = str(sid or "").strip()
@@ -672,25 +797,92 @@ def devin_cli_resume(sid: str, text: str) -> bool:
         return False
 
 
-def devin_gui_wake(chat_id: str, text: str) -> bool:
-    """Spool prompt text for Devin GUI: ~/.subway/devin_wake/<pid>-events.jsonl."""
-    clean_text = str(text or "").strip()
-    if not clean_text:
-        return False
-    m = re.search(r"(\d+)", str(chat_id or "").strip())
-    if not m:
-        return False
-    pid = int(m.group(1))
+_GUI_HOST_SPOOLS = {"devin": "devin_wake", "cursor": "cursor_wake"}
+_GUI_WIN_RE = re.compile(r"^(devin|cursor)-(\d+)$")
+
+
+def _window_alive(pid: int) -> bool:
+    """A heartbeat can be up to 120s old after its window closed; the pid settles it."""
     try:
-        subway_dir = getattr(_s, "SUBWAY_DIR", None) or os.path.expanduser("~/.subway")
-        directory = os.path.join(subway_dir, "devin_wake")
+        from workers.records import _pid_alive
+    except Exception:
+        return True
+    return _pid_alive(int(pid))
+
+
+def gui_window_pid(host: str, chat_id: str = "") -> Optional[int]:
+    """The registered editor window for an editor-fork host. `<host>-<pid>` names a window
+    directly; otherwise the newest live window (heartbeat under 120s) whose app name
+    contains the host. The registry is the one the editor extension writes for every fork."""
+    m = _GUI_WIN_RE.match(str(chat_id or "").strip().lstrip("@"))
+    if m and m.group(1) == host:
+        pid = int(m.group(2))
+        return pid if agy_window_registered(pid) and _window_alive(pid) else None
+    try:
+        files = sorted(glob.glob(os.path.join(_s.SUBWAY_DIR, "agy_windows", "*.json")),
+                       key=os.path.getmtime, reverse=True)
+    except OSError:
+        return None
+    bare: Optional[int] = None
+    for path_ in files:
+        try:
+            if time.time() - os.path.getmtime(path_) >= 120:
+                break  # sorted newest first: everything after is stale too
+            with open(path_, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        pid = int(data.get("pid") or 0)
+        if host in str(data.get("app") or "").lower() and pid > 0 and _window_alive(pid):
+            if data.get("workspace"):
+                return pid  # a window with a folder open has a chat panel to land in
+            bare = bare or pid  # a folderless host may have no window at all
+    return bare
+
+
+def gui_host_wake(host: str, chat_id: str, text: str) -> bool:
+    """Spool text for an editor-fork window; the editor extension in that window drains
+    ~/.subway/<host>_wake/<pid>-events.jsonl into the host's own chat command."""
+    clean_text = str(text or "").strip()
+    spool = _GUI_HOST_SPOOLS.get(host)
+    pid = gui_window_pid(host, chat_id) if spool and clean_text else None
+    if not pid:
+        return False  # no live window: nothing would read the file, so do not claim delivery
+    try:
+        directory = os.path.join(_s.SUBWAY_DIR, spool)
         os.makedirs(directory, exist_ok=True)
-        path_ = os.path.join(directory, f"{pid}-events.jsonl")
-        with open(path_, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"text": clean_text, "at": time.time()}) + "\n")
+        with open(os.path.join(directory, f"{pid}-events.jsonl"), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"text": clean_text, "chat_id": str(chat_id or ""), "at": time.time()}) + "\n")
         return True
     except (OSError, ValueError):
         return False
+
+
+def devin_desktop_session(chat_id: str) -> bool:
+    """True when the id is a Devin desktop (app) session rather than a CLI one."""
+    clean = str(chat_id or "").strip().lstrip("@")
+    if not re.fullmatch(r"[0-9a-f]{40}", clean):
+        return False
+    try:
+        from chat_readers.devin import _devin_dir
+        return os.path.exists(os.path.join(_devin_dir(), "acp-messages", f"{clean}.db"))
+    except Exception:
+        return False
+
+
+def gui_host_for(chat_id: str) -> str:
+    """Which editor-fork host a wake target belongs to, or "". Cursor is only reached by an
+    explicit `cursor-<pid>` target: its extension command opens a new chat per send, so an
+    existing Cursor conversation id is never woken this way."""
+    clean = str(chat_id or "").strip().lstrip("@")
+    m = _GUI_WIN_RE.match(clean)
+    if m:
+        return m.group(1)
+    return "devin" if devin_desktop_session(clean) else ""
+
+
+def devin_gui_wake(chat_id: str, text: str) -> bool:
+    return gui_host_wake("devin", chat_id, text)
 
 
 def cursor_deeplink_wake(text: str) -> bool:
@@ -720,24 +912,7 @@ def cursor_deeplink_wake(text: str) -> bool:
 
 
 def cursor_gui_wake(chat_id: str, text: str) -> bool:
-    """Spool prompt text for Cursor GUI: ~/.subway/cursor_wake/<pid>-events.jsonl."""
-    clean_text = str(text or "").strip()
-    if not clean_text:
-        return False
-    m = re.search(r"(\d+)", str(chat_id or "").strip())
-    if not m:
-        return False
-    pid = int(m.group(1))
-    try:
-        subway_dir = getattr(_s, "SUBWAY_DIR", None) or os.path.expanduser("~/.subway")
-        directory = os.path.join(subway_dir, "cursor_wake")
-        os.makedirs(directory, exist_ok=True)
-        path_ = os.path.join(directory, f"{pid}-events.jsonl")
-        with open(path_, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"text": clean_text, "at": time.time()}) + "\n")
-        return True
-    except (OSError, ValueError):
-        return False
+    return gui_host_wake("cursor", chat_id, text)
 
 
 # Event categorization mapping
@@ -838,7 +1013,7 @@ def resolve_wake_rule(kind: str, status: str = "", provider: str = "",
 
     if thread_id and thread_settings is None:
         try:
-            from thread_state import get_thread_settings
+            from threads.state import get_thread_settings
             thread_settings = get_thread_settings(thread_id)
         except Exception:
             thread_settings = None
@@ -999,6 +1174,12 @@ def wake_chat(chat_id: str, event: WakeEvent, config: Optional[Dict[str, Any]] =
             # chat and spends the user's Claude budget. The event is spooled and notified above; the
             # chat sees it through its hook or session monitor (a channel push replaces this later).
             method = "claude_spooled"
+        elif gui_host_for(target):
+            if gui_host_wake(gui_host_for(target), target, f"[SUBWAY EVENT] {message}"):
+                delivered = True
+                method = f"{gui_host_for(target)}_gui"
+            else:
+                method = f"{gui_host_for(target)}_gui_failed"
         elif agy_window_pid(target) and gui_woken:
             # A GUI window: the extension delivers it to the agent panel. Do not also run
             # `agy --print --conversation` — that writes to the CLI store, and a GUI
@@ -1011,6 +1192,9 @@ def wake_chat(chat_id: str, event: WakeEvent, config: Optional[Dict[str, Any]] =
             elif antigravity_connectrpc_wake(chat_id, f"[SUBWAY EVENT] {message}", project_dir=project_dir, daemon_dir=AGY_DAEMON_DIR):
                 delivered = True
                 method = "antigravity_connectrpc"
+            elif antigravity_ade_wake(chat_id, f"[SUBWAY EVENT] {message}", project_dir=project_dir):
+                delivered = True
+                method = "antigravity_ade"
             elif antigravity_resume(f"[SUBWAY EVENT] {message}", chat_id, project_dir=project_dir):
                 delivered = True
                 method = "antigravity_resume"

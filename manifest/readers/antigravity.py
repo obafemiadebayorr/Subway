@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
+
+from manifest.readers._sqlite import open_ro
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from manifest.envelope import ManifestEvent, make_envelope
 
 PROVIDER_ID = Path(__file__).stem
-READER_VERSION = 2
+READER_VERSION = 5
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 
 _USER_TYPES = {"user", "user_input", "USER_INPUT"}
 _ASSISTANT_TYPES = {"assistant", "reply", "planner_response", "PLANNER_RESPONSE"}
@@ -87,9 +91,26 @@ def step_to_events(step: Mapping[str, Any], *, thread: str, provider: str = PROV
 
     if is_user:
         text = _val(step, "text", "content", "response")
-        block = {"type": "text", "text": text if text is not None else "", "format": "markdown"}
-        events.append(_make(thread, provider, block, role="user", era=era, session_id=session_id, id_str=base_id, step_index=step_index, part=part, ts=ts, model=model))
-        part += 1
+        # The HUD appends the files it attached to the prompt text; emit them as
+        # attachments, or a pasted screenshot arrives as a wall of paths and no image.
+        from manifest import attach_section
+        stext = text if isinstance(text, str) else ""
+        _m = _USER_REQ_RE.search(stext)
+        if _m:
+            stext = _m.group(1)
+        body, atts = attach_section.split(stext)
+        if atts:
+            if body.strip():
+                block = {"type": "text", "text": body, "format": "markdown"}
+                events.append(_make(thread, provider, block, role="user", era=era, session_id=session_id, id_str=base_id, step_index=step_index, part=part, ts=ts, model=model))
+                part += 1
+            for _path, _name in atts:
+                events.append(_make(thread, provider, attach_section.block(_path, thread), role="user", era=era, session_id=session_id, id_str=base_id, step_index=step_index, part=part, ts=ts, model=model))
+                part += 1
+        else:
+            block = {"type": "text", "text": stext if text is not None else "", "format": "markdown"}
+            events.append(_make(thread, provider, block, role="user", era=era, session_id=session_id, id_str=base_id, step_index=step_index, part=part, ts=ts, model=model))
+            part += 1
     elif is_assistant:
         # thinking
         thinking = _val(step, "thinking", "P_REPLY_THINKING", "thought")
@@ -379,7 +400,7 @@ def read_new_rows(db_path, *, thread: str, cursor: Mapping[str, Any] | None = No
     if cursor and isinstance(cursor, Mapping):
         last_rowid = int(cursor.get("last_rowid", 0) or 0)
 
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con = open_ro(db_path)
     try:
         con.execute("SELECT 1 FROM sqlite_master LIMIT 1")
     except sqlite3.OperationalError:  # WAL db without -shm access: read the file as a snapshot

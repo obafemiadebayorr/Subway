@@ -9,7 +9,7 @@ from typing import Any, Iterable, Mapping
 from manifest.envelope import ManifestEvent
 
 try:
-    import thread_tasks
+    from threads import tasks as thread_tasks
 except Exception:  # pragma: no cover - import guard
     thread_tasks = None  # type: ignore[assignment]
 

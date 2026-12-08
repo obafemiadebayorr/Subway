@@ -21,7 +21,7 @@ def _providers() -> List[Dict[str, Any]]:
 
 def _github_state():
     try:
-        import oauth_tokens
+        from oauth import tokens as oauth_tokens
         rec = oauth_tokens.load("github")
         if rec and rec.get("status") != "disconnected":
             return True, ""
@@ -45,7 +45,7 @@ REPEAT_LABELS = {"once": "Once", "daily": "Every day", "weekdays": "Weekdays", "
 
 
 def trigger_catalog(project_dir: str = "") -> List[Dict[str, Any]]:
-    import postmail
+    from mail import postmail as postmail
     from hud_server import github_watch
     provs = _providers()
     prov_opts = [_opt(p["id"], p.get("name") or p.get("label") or p["id"]) for p in provs]

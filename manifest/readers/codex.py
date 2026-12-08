@@ -4,12 +4,15 @@ import json
 import math
 import os
 import sqlite3
+
+from manifest.readers._sqlite import open_ro
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from manifest.envelope import ManifestEvent, make_envelope
 
 PROVIDER_ID = Path(__file__).stem
+READER_VERSION = 1
 
 
 def _normalize_ts(raw: Any) -> float | None:
@@ -108,9 +111,18 @@ def item_to_events(
         text = item_json.get("text")
         if not isinstance(text, str):
             text = item_json.get("content")
-            if not isinstance(text, str):
-                text = ""
-        emit({"type": "text", "text": text}, role="user")
+        if not isinstance(text, str):
+            text = ""
+        # The HUD appends the files it attached to the prompt text; emit them as
+        # attachments, or a pasted screenshot arrives as a wall of paths and no image.
+        from manifest import attach_section
+        body, atts = attach_section.split(text)
+        if body.strip():
+            emit({"type": "text", "text": body}, role="user")
+        for _path, _name in atts:
+            _blk = attach_section.block(_path, thread)
+            if _blk:
+                emit(_blk, role="user")
     elif item_type == "agentMessage":
         text = item_json.get("text")
         if not isinstance(text, str):
@@ -241,7 +253,7 @@ def read_new_ordinals(
     When thread_id is provided, reads only that thread (backward compat cursor also accepted).
     Returns ([], cursor or {}) when thread_items table is missing.
     """
-    con = sqlite3.connect(f"file:{os.fspath(db_path)}?mode=ro", uri=True)
+    con = open_ro(db_path)
     colnames = ["thread_id", "turn_id", "item_id", "rollout_ordinal", "item_type", "item_json", "started_at_ms", "completed_at_ms"]
     try:
         # check if thread_items table exists

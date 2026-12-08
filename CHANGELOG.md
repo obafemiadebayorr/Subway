@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.4.1 - 2026-12-07
+
+### Added
+- **Thread primer in every agent's own app**: Claude Code, Codex, Copilot CLI, Cursor, Pi, Antigravity and OpenCode hooks give each chat a short digest of its thread before it replies, so an agent that joins mid-thread knows what came before. Turn it on and size it in Settings → Context (Outside the HUD).
+- **Failure decisions**: A failed worker gets a recorded decision on what to do next, shown on its card and in a recent-decisions list, with its own settings. Acting on it automatically stays off unless you enable it.
+- **Worker digests wake the right chat**: Batched worker reports wake the chat that launched them, including IDE chats, and supervisors flush their digest before exiting.
+- **Wake for editor forks**: Devin and other Windsurf-family editors, Cursor, and the Antigravity IDE receive wake messages through the editor extension.
+- **Devin workers**: Devin can run workers, with models checked against the Devin CLI's own list.
+- **Quota watchdog**: Headless runs whose log shows a quota or billing error, or that go silent, are stopped and reported instead of hanging.
+- **HUD Automations view**: Schedules, triggers and wake rules in one place, plus Connected Apps under Shared MCP.
+- **HUD activity and inspection**: A Notification/Activity drawer, Thread Exclusions, a thread raw-log viewer, and Leases, Ledger, Iterations, Verify and State tabs on the Workers page.
+- **Native Usage tabs**: Models, Budgets, Token History, Governor status, Routing weights and Copilot Inline are built into the HUD.
+- **Workspace split pane**: A right-hand workbench pane and an Overview menu for workspace threads; day dividers and date tooltips in chats; an SWE / Knowledge mode toggle.
+- **Per-window project**: Each editor window's HUD shows its own project.
+- **Antigravity ADE plugin**: The HUD runs as an Antigravity MCP App with Reload HUD and Restart Server actions and keyboard shortcuts.
+
+### Changed
+- **Faster HUD**: Cached status and thread lists, an incremental worker index, faster cold start, and a smoother streaming pipeline.
+- **Read-only provider stores**: Manifest readers open provider databases read-only and fall back to a snapshot when a store is locked.
+- **Copilot Auto mode**: Picking Copilot's Auto mode now really runs Auto (`--model auto`) instead of the CLI's built-in default, and reasoning effort is sent only to models that support it.
+- **Codebase layout**: Root modules moved into packages (threads, terminals, network, providers, mail, mcp, usage and others), and HUD routes moved out of the main handler. The test suite went from 509 files to about 55.
+
+### Fixed
+- **Missing thread history**: An update to one provider's reader no longer wipes other providers' entries from a shared thread. History lost this way is restored once from the thread's backup when the HUD starts.
+- **Threads open at the newest entry**: Chats no longer open at an older position and then scroll down; the newest entries no longer wait on the context bar, and an endless "load older" loop is gone.
+- **Duplicate and paired messages**: Replayed stream parts no longer duplicate replies, and the HUD and transcript copies of one message show once.
+- **Provider handoffs**: Tool calls carry over in every handoff, and OpenCode receives them in its own stored format.
+- **Restart safety**: Restarting the HUD no longer disconnects browsers or Antigravity windows that are connected to it.
+- **Attachments**: Antigravity messages with attachments split correctly, including older threads.
+- **Claude headless prompts**: The prompt is no longer swallowed by the MCP config flag.
+- **Paths after the module move**: Apple, local-model and peer scripts resolve from the repository root again.
+- **Home greeting**: The HUD greets you by your own account's first name instead of a fixed name.
+- **HUD details**: Wallpapers up to 12 MB, Delete and Rename work inside sandboxed editor frames, and macOS notifications no longer fail.
+- **Worker sandbox fails closed**: On Linux, worker shell commands run inside Bubblewrap, and a worker does not start when Bubblewrap is unavailable. On Windows, a worker only starts without an OS sandbox when you allow that in Settings, and only in its own worktree.
+- **Pi turns stay in their thread**: Warm Pi turns are saved to their conversation right away, and a switched conversation's later sessions show in its first chat.
+- **Shared-store sessions file correctly**: OpenCode sessions read from the shared database land in their own threads instead of the chat being opened.
+- **Message delivery receipts**: A sent message keeps its delivery receipt when the agent records the turn first.
+- **Load older messages**: Each click adds real messages instead of a page of tool calls.
+- **Send progress**: The sent, in chat, replying and replied steps advance as the reply streams in.
+- **Lighter background use**: Hidden or closed chats drop their live connection, and the Devices page no longer checks linked stations every 5 seconds.
+- **Pi routing**: Automatic routing uses only Pi models listed as free, so retired model names are no longer picked.
+
+### Removed
+- **Classic HUD**: The legacy `hud/` dashboard is retired; `/classic` redirects to the HUD.
+- **Stale reports**: 21 outdated 1.3.x reports and finished plan files.
+
 ## 1.4.0 - 2026-12-01
 
 ### Added

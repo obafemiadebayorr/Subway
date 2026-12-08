@@ -31,15 +31,42 @@ _SELF_TTL = 20.0
 _orig_self_id = _self_id
 
 
-# Worker session ids change slowly; a 5s TTL avoids re-reading every worker file per call.
+# Worker session ids change slowly; per-file (mtime_ns, size) cache avoids re-parsing thousands of unchanged worker files.
 _WORKER_IDS_TTL = 5.0
 _WORKER_IDS_CACHE: Optional[Tuple[float, Set[str], Tuple[int, ...]]] = None
+_WORKER_FILE_IDS: Dict[str, Tuple[int, int, Tuple[str, ...]]] = {}
 
 
 def _worker_dirs_key() -> Tuple[int, ...]:
     import server, workers
     return tuple(os.stat(d).st_mtime_ns if os.path.isdir(d) else 0 for d in (server.WORKERS_DIR, workers._archive_dir()))
 _WORKER_IDS_LOCK = threading.Lock()
+
+
+def _extract_worker_file_ids(path: str) -> Tuple[str, ...]:
+    out: Set[str] = set()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            worker = json.load(f)
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(worker, dict):
+        return ()
+    for field in ("session_id", "copilot_session_id", "conversation", "thread"):
+        session_id = worker.get(field)
+        if session_id and str(session_id) not in ("", "None", "null"):
+            out.add(str(session_id))
+    log_file = worker.get("log_file")
+    if isinstance(log_file, str) and log_file and os.path.isfile(log_file):
+        try:
+            with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
+                first = lf.read(1024).split("\n", 1)[0]
+            rec = json.loads(first)
+            if isinstance(rec, dict) and rec.get("type") == "session" and isinstance(rec.get("id"), str):
+                out.add(rec["id"])
+        except Exception:
+            pass
+    return tuple(out)
 
 
 def _worker_chat_session_ids() -> Set[str]:
@@ -56,34 +83,54 @@ def _worker_chat_session_ids() -> Set[str]:
     return ids
 
 
+def _scan_worker_dirs_direct(dirs: Any) -> Set[str]:
+    """Original per-file scan (fallback when the SQLite index is unavailable)."""
+    ids: Set[str] = set()
+    seen_paths: Set[str] = set()
+    for d in dirs or []:
+        if not os.path.isdir(d):
+            continue
+        try:
+            with os.scandir(d) as it:
+                for entry in it:
+                    name = entry.name
+                    if not (name.startswith("worker_") and name.endswith(".json")):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    path = entry.path
+                    seen_paths.add(path)
+                    prev = _WORKER_FILE_IDS.get(path)
+                    if prev is not None and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
+                        ids.update(prev[2])
+                    else:
+                        extracted = _extract_worker_file_ids(path)
+                        _WORKER_FILE_IDS[path] = (st.st_mtime_ns, st.st_size, extracted)
+                        ids.update(extracted)
+        except OSError:
+            continue
+    if len(_WORKER_FILE_IDS) > len(seen_paths) + 256:
+        for stale in list(_WORKER_FILE_IDS.keys()):
+            if stale not in seen_paths:
+                _WORKER_FILE_IDS.pop(stale, None)
+    return ids
+
+
 def _worker_chat_session_ids_uncached() -> Set[str]:
     import server
     from workers import _archive_dir
     ids: Set[str] = set()
-    paths = glob.glob(os.path.join(server.WORKERS_DIR, "worker_*.json"))
-    paths.extend(glob.glob(os.path.join(_archive_dir(), "worker_*.json")))
-    for path in paths:
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                worker = json.load(f)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(worker, dict):
-            continue
-        for field in ("session_id", "copilot_session_id", "conversation", "thread"):
-            session_id = worker.get(field)
-            if session_id and str(session_id) not in ("", "None", "null"):
-                ids.add(str(session_id))
-        log_file = worker.get("log_file")
-        if isinstance(log_file, str) and log_file and os.path.isfile(log_file):
-            try:
-                with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
-                    first = lf.read(1024).split("\n", 1)[0]
-                rec = json.loads(first)
-                if isinstance(rec, dict) and rec.get("type") == "session" and isinstance(rec.get("id"), str):
-                    ids.add(rec["id"])
-            except Exception:
-                pass
+    dirs = [d for d in (server.WORKERS_DIR, _archive_dir()) if os.path.isdir(d)]
+    try:
+        # Incremental SQLite index (~/.subway/index.db): skip unchanged worker files.
+        from core import index_db
+        index_db.sync_worker_dirs(dirs)
+        ids = set(index_db.get_worker_session_ids(dirs))
+    except Exception:
+        # Fallback to a direct scan on SQLite error (or any index failure).
+        ids = _scan_worker_dirs_direct(dirs)
     launched_path = os.path.join(server.SUBWAY_DIR, "launched_sessions.json")
     if os.path.isfile(launched_path):
         try:

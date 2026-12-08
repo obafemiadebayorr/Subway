@@ -13,6 +13,7 @@ from manifest.envelope import make_envelope, ManifestEvent
 
 
 PROVIDER_ID = Path(__file__).stem
+READER_VERSION = 1
 
 
 def _parse_ts(ts: Any) -> float | None:
@@ -124,6 +125,21 @@ def record_to_events(
                     blocks_out.append({"type": "unknown", "raw_kind": str(bt), "raw": dict(b)})
         else:
             blocks_out.append({"type": "unknown", "raw_kind": str(type(content).__name__) if content is not None else "none", "raw": content})
+        # The HUD appends the files it attached to the prompt text; emit them as
+        # attachments, or a pasted screenshot arrives as a wall of paths and no image.
+        from manifest import attach_section
+        split_out: list[dict[str, Any]] = []
+        for blk in blocks_out:
+            if blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                body, atts = attach_section.split(blk["text"])
+                if atts:
+                    if body.strip():
+                        split_out.append({**blk, "text": body})
+                    for _path, _name in atts:
+                        split_out.append(attach_section.block(_path, thread))
+                    continue
+            split_out.append(blk)
+        blocks_out = split_out
         # emit one event per block? spec says entries. We'll emit one per block for deterministic part index
         for idx, blk in enumerate(blocks_out):
             ev_id = f"{uuid_val}-{idx}"

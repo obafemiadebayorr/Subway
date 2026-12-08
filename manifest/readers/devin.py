@@ -15,13 +15,15 @@ import hashlib
 import json
 import os
 import sqlite3
+
+from manifest.readers._sqlite import open_ro
 from pathlib import Path
 from typing import Any, Mapping
 
 from manifest.envelope import ManifestEvent, make_envelope
 
 PROVIDER_ID: str = Path(__file__).stem
-READER_VERSION = 1
+READER_VERSION = 2
 _MAX_ROWS = 2000
 
 
@@ -93,6 +95,22 @@ def message_to_events(msg: Mapping[str, Any], *, session: str, ts: float, node_m
         specs.append(("assistant", {"type": "tool_result", "call_id": cid, "tool": str(msg.get("name") or "tool"),
                                "ok": status not in ("error", "failed"), "output": msg.get("content")}, "result"))
     # system rows are prompt scaffolding: not chat
+    # The HUD appends the files it attached to the prompt text; emit them as
+    # attachments, or a pasted screenshot arrives as a wall of paths and no image.
+    if role == "user":
+        from manifest import attach_section
+        expanded: list[tuple[str, dict[str, Any], str]] = []
+        for r, blk, sfx in specs:
+            if r == "user" and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                body, atts = attach_section.split(blk["text"])
+                if atts:
+                    if body.strip():
+                        expanded.append((r, {**blk, "text": body}, sfx))
+                    for ai, (_path, _name) in enumerate(atts):
+                        expanded.append((r, attach_section.block(_path, session), f"{sfx}-att{ai}"))
+                    continue
+            expanded.append((r, blk, sfx))
+        specs = expanded
     out: list[ManifestEvent] = []
     for idx, (r, block, suffix) in enumerate(specs):
         out.append(make_envelope(id=_id(session, mid, idx, suffix), thread=session, provider=provider, model=model,
@@ -105,7 +123,7 @@ def read_new_rows(db_path: Any, *, thread: str | None = "", cursor: Mapping[str,
     """Rows past the cursor for every session; events carry their session as the thread."""
     last = int((cursor or {}).get("rowid") or 0)
     try:
-        conn = sqlite3.connect(f"file:{os.fspath(db_path)}?mode=ro", uri=True)
+        conn = open_ro(db_path)
     except Exception:
         return [], dict(cursor or {})
     try:

@@ -86,7 +86,7 @@ def t_watch_workers(wait_seconds: int = 50) -> str:
 
         rem = min(1.0, max(0.05, deadline - time.time()))
         try:
-            import permissions as _perm
+            import security.permissions as _perm
             _perm.wait_for_activity(timeout=rem)
         except Exception:
             time.sleep(rem)
@@ -132,7 +132,7 @@ def t_await_worker(worker_id: str = "", timeout_seconds: int = 600, follow_chain
         if not meta.get("wait_timed_out"):
             waiter = _s._self_id()
             if waiter and waiter != "unknown" and waiter != curr_id:
-                import thread_edges
+                from threads import edges as thread_edges
                 thread_edges.edge("waited_on", waiter, curr_id, {"status": status})
 
         if meta.get("wait_timed_out"):
@@ -224,7 +224,7 @@ def t_worker_status(worker_id: str = "", track: str = "", all: bool = False) -> 
     except Exception:
         pass
     if worker_id:
-        import peers as _peers
+        from network import peers as _peers
         if _peers.split_worker(worker_id):
             return _swarm_prefix(_swarm_notes) + _peers.remote_worker_status(worker_id)
     return _swarm_prefix(_swarm_notes) + _s.poll_guard_check("worker_status", worker_id or track, _t_worker_status_impl(worker_id, track, all=all))

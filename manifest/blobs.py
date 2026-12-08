@@ -168,6 +168,10 @@ def offload_block_payloads(
         except Exception:
             return 0
 
+    def _truncated(value: Any) -> dict[str, Any]:
+        marker = {"_truncated": True, "original_bytes": _raw_len(value)}
+        return marker if _raw_len(marker) <= threshold else {"_truncated": True}
+
     def _walk(value: Any, *, key: str | None = None, root: bool = False) -> Any:
         if is_blob_ref(value):
             return dict(value)
@@ -183,7 +187,7 @@ def offload_block_payloads(
                         base_dir=base_dir,
                     )
                 except Exception:
-                    return out
+                    return _truncated(out)
             return out
         if isinstance(value, (list, tuple)):
             out_list = [_walk(v) for v in value]
@@ -195,12 +199,15 @@ def offload_block_payloads(
                         base_dir=base_dir,
                     )
                 except Exception:
-                    return out_list
+                    return _truncated(out_list)
             return out_list
         if key != "type" and isinstance(value, (str, bytes)):
             raw_len = len(value.encode("utf-8") if isinstance(value, str) else value)
             if raw_len > threshold:
-                return put_blob(thread, value, base_dir=base_dir)
+                try:
+                    return put_blob(thread, value, base_dir=base_dir)
+                except Exception:
+                    return _truncated(value)
         return value
 
     walked = _walk(dict(block), root=True)

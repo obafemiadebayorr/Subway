@@ -1,6 +1,6 @@
 import hashlib, json, os as _os, queue, select, threading, time, urllib.parse, uuid
 from collections import deque
-import subway_home
+from core import subway_home
 from typing import Any, Callable, Dict, Optional, Set
 
 # --- Monotonic event ids -----------------------------------------------------
@@ -298,10 +298,10 @@ def tail_remote_thread(
 ) -> None:
     """Poll a remote station's /api/peer/read_chat and emit 'thread_tail' SSE frames."""
     if split_fn is None:
-        import peers as _peers
+        from network import peers as _peers
         split_fn = _peers.split_remote
     if peer_call is None:
-        import peers as _peers
+        from network import peers as _peers
         peer_call = _peers.call
 
     resolved = split_fn(thread_spec)

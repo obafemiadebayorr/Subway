@@ -38,7 +38,7 @@ def slow_check() -> float:
 
 
 def has_open_items() -> bool:
-    import postmail
+    from mail import postmail as postmail
     items = (postmail._load_mail_store() or {}).get("items", {}) or {}
     return any((it or {}).get("state") in OPEN_STATES or _awaiting(it) for it in items.values())
 
@@ -49,7 +49,7 @@ def _awaiting(item: Any) -> bool:
 
 def tick(log: Callable[[str], None]) -> int:
     """One pass. Reads only when idle (evaluate_mail_items writes the store, so skip it with nothing open)."""
-    import postmail
+    from mail import postmail as postmail
     if not has_open_items():
         return 0
     fired = postmail.evaluate_mail_items() or []
@@ -141,7 +141,7 @@ def _on_spool(event_type: Any, data: Any = None) -> None:
 
 
 def _loop(log: Callable[[str], None]) -> None:
-    import postmail
+    from mail import postmail as postmail
     try:
         rec = postmail.recover_interrupted_mail() or []
         if rec:

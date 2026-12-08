@@ -88,7 +88,11 @@ export PI_CODING_AGENT_DIR
 _pi_real="$(cd "$PI_CODING_AGENT_DIR" 2>/dev/null && pwd -P)"
 _sub_real="$(cd "$HOME/.subway-context/pi" 2>/dev/null && pwd -P)"
 if [ -n "$_pi_real" ] && [ "$_pi_real" = "$_sub_real" ] && command -v python3 >/dev/null 2>&1; then
-  PI_LANE_PY="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)/pi_lane.py"
+  _subway_root="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
+ PI_LANE_PY="$_subway_root/pi_lane.py"
+ # The module moved to workers/pi_lane.py; the old path silently skipped the shim. Try both.
+ [ -f "$PI_LANE_PY" ] || PI_LANE_PY="$_subway_root/workers/pi_lane.py"
+ unset _subway_root
   [ -f "$PI_LANE_PY" ] && python3 "$PI_LANE_PY" ensure "$PI_CODING_AGENT_DIR/models.json" >/dev/null 2>&1 || true
 fi
 export PI_CODING_AGENT="${PI_CODING_AGENT:-true}"

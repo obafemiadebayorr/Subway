@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import glob
 import concurrent.futures
-import subway_home
+from core import subway_home
 import json
 import os
 import re
@@ -425,6 +425,32 @@ def _home_tilde(text: str) -> str:
     return text
 
 
+_routing_cache: Dict[str, Any] = {"at": 0.0, "value": None}
+_ROUTING_TTL = 30.0
+
+
+def _collect_routing(collectors: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Provider routing reconciliation, cached: the sampler must not re-read conversations every tick."""
+    now = time.time()
+    if _routing_cache["value"] is not None and now - _routing_cache["at"] < _ROUTING_TTL:
+        return _routing_cache["value"]
+    try:
+        from transplant import engine
+        rv = engine.routing_state()
+        ok, err = True, None
+    except Exception as e:
+        rv, ok, err = {}, False, (str(e).splitlines()[0] or "routing state failed")[:200]
+    out = {
+        "mismatched": rv.get("mismatched") or [],
+        "pending": rv.get("pending") or [],
+        "mismatched_count": len(rv.get("mismatched") or []),
+        "pending_count": len(rv.get("pending") or []),
+    }
+    _routing_cache.update({"at": now, "value": out})
+    collectors.append({"name": "routing", "ok": ok, "error": err})
+    return out
+
+
 def _sampler_thread_needed() -> bool:
     return _SAMPLER_ENABLED
 
@@ -494,6 +520,7 @@ def _compute_fresh() -> Dict[str, Any]:
     proc_rows = proc_rows[:60]
 
     collectors.append({"name": "cpu_speed_limit", "ok": True, "status": "unsupported", "error": None, "detail": "No CPU speed limit source on Apple Silicon"})
+    routing = _collect_routing(collectors)
     result = {
         "healthy": bool(ps.get("rows")) and not any(not c.get("ok") and c.get("name") == "ps" for c in collectors),
         "sampled_at": int(now),
@@ -516,6 +543,7 @@ def _compute_fresh() -> Dict[str, Any]:
             "uptime": up.get("uptime"),
         },
         "thermals": therm.get("thermals"),
+        "routing": routing,
         "collection": {"ms": int((time.time() - t0) * 1000), "collectors": collectors},
     }
 

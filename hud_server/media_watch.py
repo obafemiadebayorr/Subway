@@ -13,7 +13,7 @@ _last_push: Dict[str, float] = {}
 
 
 def media_root() -> str:
-    import subway_home
+    from core import subway_home
     return os.path.join(subway_home.subway_dir(), "hub_media")
 
 
@@ -50,7 +50,7 @@ def _loop(log: Callable[[str], None]) -> None:
     scan_once(first=True)
     while True:
         try:
-            import permissions as _perm
+            import security.permissions as _perm
             _perm.wait_for_activity(timeout=INTERVAL)
         except Exception:
             time.sleep(INTERVAL)

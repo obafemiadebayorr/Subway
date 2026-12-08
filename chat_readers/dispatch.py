@@ -36,7 +36,7 @@ import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 
 try:
@@ -44,7 +44,7 @@ try:
 except ImportError:  # Windows: state stays atomic per write, but not serialized across processes.
     fcntl = None  # type: ignore[assignment]
 
-from store import ttl_cached
+from core.store import ttl_cached
 import server as _s
 
 # Set by the HUD relay endpoint to the calling chat's process facts ({"ppid": int, "env": {..}}),
@@ -181,7 +181,7 @@ def resolve(ident: str, source: str = "all", project: str = "", strict: bool = F
 
     # 1b. Spawned thread IDs -> native conversation ID
     try:
-        import spawn_thread
+        from threads import spawn as spawn_thread
         reg = spawn_thread.registry() or {}
         if clean_alias.startswith("thread_") or clean_alias in reg or ident in reg:
             ent = reg.get(ident) or reg.get(clean_alias)

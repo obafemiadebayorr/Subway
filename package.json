@@ -1,7 +1,7 @@
 {
   "name": "@obafemi_adebayorr/subway",
-  "version": "1.4.0",
-  "description": "On-demand multi-window context transit and workspace guard for AI coding agents (Claude Code, OpenCode, Antigravity)",
+  "version": "1.4.1",
+  "description": "Connect your AI coding agents (Claude Code, Codex, Cursor, Devin, Antigravity, OpenCode, Copilot, Pi): shared threads, workers and a live HUD on your own machine",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/obafemiadebayorr/Subway.git"

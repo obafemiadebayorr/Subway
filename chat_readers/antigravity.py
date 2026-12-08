@@ -36,7 +36,7 @@ import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 
 try:
@@ -130,7 +130,7 @@ def _thread_conversations() -> set:
     """Conversation ids of spun threads. The CLI store holds every worker run, so only threads are listed from it."""
     out: set = set()
     try:
-        import spawn_thread
+        from threads import spawn as spawn_thread
         for ent in (spawn_thread.registry() or {}).values():
             if isinstance(ent, dict):
                 conv = str(ent.get("conversation") or "").strip()

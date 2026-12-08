@@ -36,7 +36,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 try:
     import fcntl
@@ -45,6 +45,30 @@ except ImportError:  # Windows: state stays atomic per write, but not serialized
 import server as _s
 
 _LITERAL_EDIT_RE = re.compile(r"(?m)^\s*(EDIT \d|old:)")
+_MODEL_NOT_AVAILABLE_RE = re.compile(r'Model\s+["\']?[^"\'\s]+["\']?\s+(?:is )?not available', re.I)
+
+
+def _model_gone_text(text: str) -> bool:
+    """True when a CLI exit names a model it cannot serve on this plan."""
+    low = str(text or "").lower()
+    return (
+        "from --model flag is not available" in low
+        or "invalid model reference" in low
+        or "model is unavailable" in low
+        or bool(_MODEL_NOT_AVAILABLE_RE.search(str(text or "")))
+    )
+
+
+def _drop_model_flag(cmd: list) -> bool:
+    """Remove a model flag pair so the CLI falls back to its own default model."""
+    for flag_name in ("-m", "--model"):
+        if flag_name in cmd:
+            idx = cmd.index(flag_name)
+            if idx + 1 < len(cmd):
+                del cmd[idx:idx + 2]
+                return True
+            return False
+    return False
 
 # A brief (or one of its code-packet headers) names files like `path/to/file.py:12`
 # or `path/to/file.py:symbol`. Capture the repo-relative path, drop the suffix.
@@ -304,12 +328,19 @@ def supervise_worker(worker_id: str) -> int:
                         with contextlib.suppress(OSError):
                             os.unlink(_sbpl_path)
                         _sbpl_path = ""
+                    _wtmp = f"/tmp/subway-tmp-{meta.get('id')}"
+                    if meta.get("id") and os.path.isdir(_wtmp):
+                        import shutil as _shutil
+                        _shutil.rmtree(_wtmp, ignore_errors=True)
 
                 if meta.get("sandbox_policy") and (not cmd or cmd[0] not in ("sandbox-exec", "bwrap")):
-                    import sandbox
+                    import security.sandbox as sandbox
                     from workers.spawn import _coerce_sandbox_policy
 
                     policy = _coerce_sandbox_policy(meta["sandbox_policy"])
+                    _refusal = sandbox.unconfined_launch_refusal(policy, workdir)
+                    if _refusal:
+                        raise OSError(_refusal)
                     if getattr(policy, "exec_sandbox", None) == "os":
                         real_workdir = os.path.realpath(workdir)
                         if getattr(policy, "net_policy", None) == "allowlist":
@@ -342,6 +373,24 @@ def supervise_worker(worker_id: str) -> int:
                             _roots += [os.path.join(_agy_cli_dir(), "mcp"), os.path.join(_agy_cli_dir(), "brain")]
                         if _roots:
                             env["SUBWAY_SANDBOX_READ_ROOTS"] = os.pathsep.join(os.path.realpath(os.path.expanduser(r)) for r in _roots)
+                        if sandbox.sys.platform.startswith("linux") and sandbox.bwrap_usable():
+                            # Shell commands run under bubblewrap: the shim reads this argv
+                            # (it ends in "--") and appends the shell. The file sits in the
+                            # host /tmp, which the sandbox replaces, so commands cannot edit it.
+                            _sb_tmp = f"/tmp/subway-tmp-{meta['id']}"
+                            os.makedirs(_sb_tmp, mode=0o700, exist_ok=True)
+                            _prefix = sandbox.bwrap_shell_prefix(
+                                policy, real_workdir, tmp_dir=_sb_tmp,
+                                read_roots=[os.path.realpath(os.path.expanduser(r)) for r in _roots],
+                            )
+                            _sbpl_path = f"/tmp/subway-sb-{meta['id']}.bwrap.json"
+                            fd = os.open(_sbpl_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                            try:
+                                os.write(fd, json.dumps(_prefix).encode("utf-8"))
+                            finally:
+                                os.close(fd)
+                            env["SUBWAY_SANDBOX_BWRAP"] = _sbpl_path
+                            env["SUBWAY_PYTHON"] = sys.executable or "python3"
                         sh_path = os.path.join(os.path.dirname(os.path.abspath(_s.__file__)), "bin", "subway-sandbox-sh")
                         if os.path.exists(sh_path):
                             env["SHELL"] = sh_path
@@ -389,8 +438,11 @@ def supervise_worker(worker_id: str) -> int:
                     q_err = _s.check_quota_error(str(meta.get("provider") or ""), text, source=source)
                     if not q_err or stopped.get("quota_error"):
                         return
-                    if (meta.get("provider") == "copilot"
-                            and "from --model flag is not available" in text.lower()):
+                    provider_now = str(meta.get("provider") or "")
+                    # The CLI named a model this plan cannot serve: the retry loop below
+                    # drops it (auto for copilot, no -m for opencode/local) instead of
+                    # treating it as exhausted account quota and rerouting the whole task.
+                    if provider_now in ("copilot", "opencode", "local") and _model_gone_text(text):
                         return
                     stopped["quota_error"] = f"Quota/usage limit error: {q_err}"
                     stopped["flag"] = True
@@ -567,7 +619,7 @@ def supervise_worker(worker_id: str) -> int:
                         save_progress(**save_kwargs)
                         if run.get("conversation") and meta.get("thread_id"):
                             with contextlib.suppress(Exception):
-                                import spawn_thread
+                                from threads import spawn as spawn_thread
                                 spawn_thread.set_conversation(meta["thread_id"], str(run["conversation"]))
                     elif save_kwargs:
                         save_progress(**save_kwargs)
@@ -705,32 +757,47 @@ def supervise_worker(worker_id: str) -> int:
                     cmd = _s._agy_resume(cmd, run["conversation"], "Your connection dropped. Continue your task "
                                       "from where you stopped.", [])
                     continue
-                if code != 0 and is_copilot and retries < 1:
+                if code != 0 and (is_copilot or is_acp) and retries < 1:
                     raw_out = run.get("raw_output") or ""
                     if not raw_out and os.path.exists(meta.get("log_file", "")):
                         with contextlib.suppress(Exception):
                             with open(meta["log_file"], "r", encoding="utf-8", errors="replace") as f:
                                 raw_out = f.read()
-                    if "from --model flag is not available" in raw_out:
-                        m_match = re.search(r'Model\s+["\']?([^"\'\s]+)["\']?\s+from --model flag is not available', raw_out)
+                    # The CLI names the model it cannot serve: pull the id out so it can be
+                    # recorded and replaced; the bare "Model is unavailable." has no id.
+                    m_match = (
+                        re.search(r'Model\s+["\']?([^"\'\s]+)["\']?\s+from --model flag is not available', raw_out)
+                        or re.search(r'Model\s+["\']?([^"\'\s]+)["\']?\s+is not available', raw_out, re.I)
+                        or re.search(r'Invalid model reference:\s*(\S+)', raw_out, re.I)
+                    )
+                    if _model_gone_text(raw_out):
                         refused_id = m_match.group(1) if m_match else meta.get("model", "")
                         if not refused_id or refused_id == "auto":
-                            if "--model" in cmd:
-                                idx = cmd.index("--model")
-                                if idx + 1 < len(cmd):
-                                    refused_id = cmd[idx + 1]
+                            for flag_name in ("--model", "-m"):
+                                if flag_name in cmd:
+                                    idx = cmd.index(flag_name)
+                                    if idx + 1 < len(cmd):
+                                        refused_id = cmd[idx + 1]
+                                    break
                         if refused_id and refused_id != "auto":
-                            _s.record_copilot_cli_refused(refused_id)
-                            msg = f"[copilot] {refused_id} is not available to the CLI on this plan; using auto"
+                            if is_copilot:
+                                _s.record_copilot_cli_refused(refused_id)
+                            msg = (f"[{meta.get('provider')}] {refused_id} is not available to the CLI on this plan; "
+                                   + ("using auto" if is_copilot else "using the CLI default"))
                             _s.log(msg)
                             out.write((msg + "\n").encode("utf-8", "replace"))
                             out.flush()
                             retries += 1
-                            if "--model" in cmd:
-                                idx = cmd.index("--model")
-                                if idx + 1 < len(cmd):
-                                    cmd[idx + 1] = "auto"
-                            meta["model"] = "auto"
+                            if is_copilot:
+                                if "--model" in cmd:
+                                    idx = cmd.index("--model")
+                                    if idx + 1 < len(cmd):
+                                        cmd[idx + 1] = "auto"
+                                meta["model"] = "auto"
+                            else:
+                                # No --model at all lets the CLI pick its own default model.
+                                _drop_model_flag(cmd)
+                                meta["model"] = ""
                             continue
                 if is_acp and run.get("finished"):
                     code = 0
@@ -930,19 +997,19 @@ def supervise_worker(worker_id: str) -> int:
         _pf = fresh.get("patch_path") or os.path.join(_s.WORKERS_DIR, f"{worker_id}.patch")
         _ps = None
         if os.path.exists(_pf):
-            import work_kind
+            import workers.kind as work_kind
             with open(_pf, encoding="utf-8", errors="replace") as _fh:
                 _ps = work_kind.patch_stats(_fh.read())
             _st["lines_added"] = _ps["lines_added"]; _st["lines_removed"] = _ps["lines_removed"]; _st["files_changed"] = len(_ps["files"])
         elif fresh.get("branch_name") and fresh.get("base") and fresh.get("project_dir"):
-            import subprocess as _sp, work_kind
+            import subprocess as _sp, workers.kind as work_kind
             _patch_text = _sp.run(
                 ["git", "-C", fresh["project_dir"], "diff", fresh["base"], fresh["branch_name"]],
                 capture_output=True, text=True, timeout=30,
             ).stdout
             _ps = work_kind.patch_stats(_patch_text)
             _st["lines_added"] = _ps["lines_added"]; _st["lines_removed"] = _ps["lines_removed"]; _st["files_changed"] = len(_ps["files"])
-        import work_kind as _wk
+        import workers.kind as _wk
         fresh["work_type"] = _wk.classify(str(fresh.get("role") or ""), str(fresh.get("role_kind") or ""), (_ps or {}).get("files") or [])
         _usage = run.get("usage") if isinstance(run.get("usage"), dict) else {}
         _think = _usage.get("thinking_tokens")
@@ -971,12 +1038,12 @@ def supervise_worker(worker_id: str) -> int:
     if result.get("status") == "completed":
         _s._clear_model_stall_cooldown(str(fresh.get("model_used") or fresh.get("model") or ""))
         with contextlib.suppress(Exception):
-            import local_models as _lm
+            import models.local as _lm
             _lm._clear_model_bad(str(fresh.get("model_used") or fresh.get("model") or ""))
     _s._write_json_atomic(_s._exit_file(worker_id), result)
     _s._thread_finished(worker_id, meta, result)
     with contextlib.suppress(Exception):  # Task board: the worker's task moves to done/stalled/blocked.
-        import thread_tasks
+        from threads import tasks as thread_tasks
         _builds = "files:write" in (fresh.get("capabilities") or [])
         thread_tasks.worker_ended(worker_id, str(result.get("status") or ""), str(result.get("reason") or ""),
                                   files_changed=((0 if no_changes else 1) if _builds else None))
@@ -986,7 +1053,7 @@ def supervise_worker(worker_id: str) -> int:
             _tid = meta.get("thread_id") or fresh.get("thread_id")
             if _tid:
                 with contextlib.suppress(Exception):
-                    import spawn_thread
+                    from threads import spawn as spawn_thread
                     spawn_thread.set_conversation(str(_tid), str(_conv))
             import task_import; task_import.sync_chat(_s.resolve(str(_conv)))
     _s._wake_worker_milestone(worker_id, meta, result)
@@ -996,7 +1063,7 @@ def supervise_worker(worker_id: str) -> int:
     # Iteration hook: never let it break the normal end of a worker, including a failed record load.
     with contextlib.suppress(Exception):
         if (_s._load_worker(worker_id) or {}).get("iteration_id"):
-            import iteration
+            import workers.iteration as iteration
             iteration.on_participant_done(worker_id)
     with contextlib.suppress(Exception):
         _s.start_approved_workers()  # A slot just opened.

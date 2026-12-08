@@ -11,6 +11,7 @@ from typing import Any, Iterable, Mapping
 from manifest.envelope import ManifestEvent, make_envelope
 
 PROVIDER_ID = Path(__file__).stem
+READER_VERSION = 2  # 2: routine session records and the system prompt are hidden meta
 
 
 def _parse_ts(ts: Any) -> float | None:
@@ -91,7 +92,17 @@ def event_to_events(
     if rec_type in ("user.message", "user"):
         text = data.get("content") or data.get("transformedContent")
         text = text if isinstance(text, str) else (str(text) if text is not None else "")
-        emit({"type": "text", "text": text, "role": "user"}, "user")
+        # The HUD appends the files it attached to the prompt text. Show them as
+        # attachments instead of the raw path script, or a pasted screenshot reads
+        # as a wall of paths with no image in the chat.
+        from manifest import attach_section
+        body, atts = attach_section.split(text)
+        if body.strip():
+            emit({"type": "text", "text": body, "role": "user"}, "user")
+        for path, _name in atts:
+            blk = attach_section.block(path, thread)
+            if blk:
+                emit(blk, "user")
         return events
 
     if rec_type in ("assistant.message", "assistant"):
@@ -186,9 +197,16 @@ def event_to_events(
         return events
 
     if rec_type == "system.message":
+        # Copilot's own system prompt (tens of KB), not a chat entry: kept, hidden, size only.
         text = data.get("content") or data.get("message") or data.get("text")
-        text = text if isinstance(text, str) else (str(text) if text is not None else "")
-        emit({"type": "system", "text": text}, "system")
+        size = len(text) if isinstance(text, str) else 0
+        emit({"type": "meta", "raw_type": rec_type, "visibility": "hidden", "chars": size}, "system")
+        return events
+
+    if rec_type == "session.tool_baseline":
+        # Names the model Auto mode resolved to; the turn's model label comes from here.
+        emit({"type": "meta", "raw_type": rec_type, "visibility": "hidden"}, "system",
+             m=str(data.get("model") or ""))
         return events
 
     if rec_type in (
@@ -196,6 +214,8 @@ def event_to_events(
         "instruction.update", "instruction.update_delivery",
         "assistant.turn_start", "assistant.turn_end",
         "session.usage_record", "session.usage_checkpoint", "abort",
+        "session.context_changed", "session.permission_grants_recorded", "session.info",
+        "hook.start", "hook.end", "result",
     ):
         blk = {"type": "meta", "raw_type": rec_type, "visibility": "hidden"}
         emit(blk, "system")

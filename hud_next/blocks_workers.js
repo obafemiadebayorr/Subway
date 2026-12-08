@@ -195,13 +195,13 @@
     return el;
   }
 
-  // 6.2b: thread_spawn
+  // 6.2b: thread_spawn & child_thread (unified across all providers)
   function renderThreadSpawnBlock(ev, opts) {
     const block = ev?.block || {};
-    const entityId = block.entity_id || block.id || "";
+    const entityId = block.entity_id || block.thread_id || block.thread || block.id || "";
     const kind = block.kind || "child";
-    const name = block.name || "";
-    const goal = block.goal || "";
+    const name = block.name || block.title || block.role || "";
+    const goal = block.goal || block.summary || block.prompt || "";
     const provider = block.provider || "";
     const model = block.model || "";
     const status = block.status || "spawned";
@@ -554,6 +554,7 @@
 
   api.registerRenderer("worker", renderWorkerBlock);
   api.registerRenderer("thread_spawn", renderThreadSpawnBlock);
+  api.registerRenderer("child_thread", renderThreadSpawnBlock);
   api.registerRenderer("delegation", renderDelegationBlock);
   api.registerRenderer("routing", renderRoutingBlock);
   api.registerRenderer("iteration", renderIterationBlock);

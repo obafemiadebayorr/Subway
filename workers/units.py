@@ -104,7 +104,7 @@ def save_manifest(cwd: str, manifest: Dict[str, Any], chain_id: str = "") -> Non
     if parent:
         os.makedirs(parent, exist_ok=True)
     try:
-        import store
+        from core import store
         store._write_json_atomic(path, manifest)
         return
     except ImportError:

@@ -104,6 +104,7 @@ function bars(n,lvl){return h("span",{class:"cmp-bars"+(n>4?" dense":""),"aria-h
 
 /* ---------- state ---------- */
 const st={station:"here",stationPicked:false,peers:[],command:null,target:null,steer:"stack",mode:"auto",clock:{kind:"now"},prov:"claude",model:"sonnet",effort:"medium",effortNote:"",
+  iter:{participants:2,threshold_pct:null,max_rounds:null,stall_rounds:null,rubric:""},
   files:[],skills:[],needs:[],apps:[],principal:null,handoff:true,responding:false,queue:[],menuIdx:0,menuDismissed:false,provPicks:{},provFor:null};
 const prov=()=>PROVIDERS.find(p=>p.id===st.prov)||PROVIDERS[0]||{id:st.prov||"",label:st.prov||"Provider",c:"#6c757d",models:[]};
 const model=()=>prov().models.find(m=>m.id===st.model)||prov().models[0]||{id:st.model||"",name:st.model||"Loading…",efforts:[]};
@@ -156,7 +157,8 @@ steerSeg.after(swapBtn);
 const clearBtn=h("button",{class:"cmp-head-btn icon",type:"button","aria-label":"Clear target",hidden:true,on:{click:()=>{setTarget(null);ta.focus();}}},ico("x"));
 const principalBtn=h("button",{class:"cmp-head-btn",type:"button",title:"The Principal receives worker wakes and permission requests"});
 const principalDd=pop(principalBtn,buildPrincipal,{align:"end",wide:true});
-const head=h("div",{class:"cmp-head"},headIc,headTxt,steerSeg,clearBtn,principalDd.el);
+const headGrow=h("span",{class:"cmp-grow"});
+const head=h("div",{class:"cmp-head"},headIc,headTxt,headGrow,steerSeg,clearBtn,principalDd.el);
 /* box */
 const queueEl=h("div",{class:"cmp-queue",hidden:true});
 const trayList=h("ul",{class:"cmp-tray","aria-label":"Command and attachments",hidden:true});
@@ -175,17 +177,57 @@ const effortBtn=h("button",{class:"cmp-chipbtn",type:"button"});const effortDd=p
 const clockBtn=h("button",{class:"cmp-chipbtn",type:"button",title:"When it runs: a time or a trigger"});const clockDd=pop(clockBtn,buildClock,{align:"end"});clockDd.el.querySelector(".cmp-pmenu").classList.add("sched");
 const modeBtn=h("button",{class:"cmp-chipbtn",type:"button",title:"Delegation mode"});const modeDd=pop(modeBtn,buildMode,{align:"end"});
 const sendBtn=h("button",{class:"cmp-send",type:"button",on:{click:()=>(st.responding||busy(laneOf()))&&!canSend()?stop():submit(false)}});
-const bar=h("div",{class:"cmp-bar"},plusDd.el,fileIn,stDd.el,laneDd.el,provDd.el,modelDd.el,effortDd.el,h("span",{class:"cmp-grow"}),clockDd.el,modeDd.el,sendBtn);
-const drop=h("div",{class:"cmp-drop","aria-hidden":"true"},"Drop files to attach");
-const appsBtn=h("button",{type:"button",class:"cmp-apps-go"},ico("plug"),"Connect apps");
+const appsBtn=h("button",{type:"button",class:"cmp-apps-go",title:"Connect apps"},ico("plug"),h("span",{class:"cmp-lbl"},"Connect apps"));
 const appsDd=pop(appsBtn,buildApps);
 const appsEl=h("div",{class:"cmp-apps"},appsIcs,appsDd.el);
-head.insertBefore(appsEl,steerSeg);
+const bar=h("div",{class:"cmp-bar"},plusDd.el,fileIn,stDd.el,laneDd.el,provDd.el,modelDd.el,effortDd.el,appsEl,h("span",{class:"cmp-grow"}),clockDd.el,modeDd.el,sendBtn);
+const drop=h("div",{class:"cmp-drop","aria-hidden":"true"},"Drop files to attach");
 const card=h("div",{class:"cmp-card"},queueEl,trayList,cmdMenu,ta,bar,drop);
 const resSum=h("summary",{}),resBody=h("pre",{class:"cmp-result-body"});
 const resultEl=h("details",{class:"cmp-result",hidden:true},resSum,resBody);
 const footPlan=h("span",{class:"cmp-foot-plan"}),footBudget=h("span",{class:"cmp-foot-budget"});
-const footEdit=h("button",{class:"cmp-foot-btn",type:"button",hidden:true,on:{click:()=>showResult("Iteration rounds: the settings dialog opens here (participants, goal, rubric).")}},"Edit rounds");
+async function openIterDialog(){
+  let vals={};
+  try{const r=await fetch("/api/settings",{cache:"no-store"});if(r.ok){const d=await r.json();vals=(d&&d.values)||{};}}catch(_){}
+  const cur={
+    participants:st.iter.participants||2,
+    threshold_pct:st.iter.threshold_pct??Number(vals["iteration.threshold_pct"]||85),
+    max_rounds:st.iter.max_rounds??Number(vals["iteration.max_rounds"]||4),
+    stall_rounds:st.iter.stall_rounds??Number(vals["iteration.stall_rounds"]||2),
+    rubric:st.iter.rubric||"",
+  };
+  const d=document.createElement("dialog");
+  d.className="hp-dlg";d.setAttribute("aria-label","Iteration rounds settings");
+  const pIn=h("input",{class:"hp-dlg-input",type:"number",min:"2",max:"6",value:String(cur.participants)});
+  const thIn=h("input",{class:"hp-dlg-input",type:"number",min:"1",max:"100",value:String(cur.threshold_pct)});
+  const mrIn=h("input",{class:"hp-dlg-input",type:"number",min:"1",max:"20",value:String(cur.max_rounds)});
+  const srIn=h("input",{class:"hp-dlg-input",type:"number",min:"1",max:"10",value:String(cur.stall_rounds)});
+  const rbIn=h("input",{class:"hp-dlg-input",type:"text",value:cur.rubric,placeholder:"Optional evaluation rubric…"});
+  const form=h("form",{class:"hp-dlg-form"},
+    h("p",{class:"hp-dlg-title"},"Iteration rounds"),
+    h("label",{class:"hp-dlg-label"},"Participants (2–6)",pIn),
+    h("label",{class:"hp-dlg-label"},"Pass threshold (%)",thIn),
+    h("label",{class:"hp-dlg-label"},"Max rounds",mrIn),
+    h("label",{class:"hp-dlg-label"},"Stall limit (rounds)",srIn),
+    h("label",{class:"hp-dlg-label"},"Rubric",rbIn),
+    h("div",{class:"hp-dlg-btns"},
+      h("button",{type:"button",class:"hp-dlg-cancel",on:{click:()=>d.close()}},"Cancel"),
+      h("button",{type:"submit",class:"hp-dlg-ok"},"Save")));
+  form.addEventListener("submit",async ev=>{
+    ev.preventDefault();
+    const nP=Math.max(2,Math.min(6,Number(pIn.value)||2));
+    const nTh=Math.max(1,Math.min(100,Number(thIn.value)||85));
+    const nMr=Math.max(1,Math.min(20,Number(mrIn.value)||4));
+    const nSr=Math.max(1,Math.min(10,Number(srIn.value)||2));
+    st.iter={participants:nP,threshold_pct:nTh,max_rounds:nMr,stall_rounds:nSr,rubric:rbIn.value.trim()};
+    try{await fetch("/api/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({values:{"iteration.threshold_pct":nTh,"iteration.max_rounds":nMr,"iteration.stall_rounds":nSr}})});}catch(_){}
+    d.close();renderAll();
+  });
+  d.addEventListener("click",ev=>{if(ev.target===d)d.close();});
+  d.addEventListener("close",()=>d.remove());
+  d.append(form);document.body.append(d);d.showModal();pIn.focus();
+}
+const footEdit=h("button",{class:"cmp-foot-btn",type:"button",hidden:true,on:{click:()=>openIterDialog()}},"Edit rounds");
 const foot=h("div",{class:"cmp-foot"},footPlan,footEdit,footBudget);
 const chatTo=h("div",{class:"cmp-chatto",hidden:true});
 const frame=h("div",{class:"cmp-frame"},head,chatTo,card,resultEl,foot);
@@ -404,7 +446,7 @@ function toCondition(w){switch(w.kind){case"cond":return[w.type,{...w.fields}];c
 function fromMail(it){const c=it.condition||{},t=it.task||{},d=it.deliver||null;let when={kind:"next"};
   switch(c.type){case"time":when={kind:"at",at:Number(c.run_at||0)*1000,repeat:c.repeat&&c.repeat!=="once"?c.repeat:""};break;
     default:if(c.type){const{type,...fields}=c;const T=trigDef(type);when={kind:"cond",type,fields,label:(T&&T.label)||type,icon:T&&T.icon,summary:trigSummary(T||{label:type},fields)};}}
-  return{id:it.id,text:t.prompt||"",lane:d&&d.kind==="chat"&&d.chat_id?d.chat_id:"here",when,state:it.state,position:Number(it.position||0)};}
+  return{id:it.id,text:t.prompt||"",lane:d&&d.kind==="chat"&&d.chat_id?d.chat_id:"here",when,state:it.state,reason:it.waiting_reason||"",position:Number(it.position||0)};}
 window.subwayQueue={items:()=>st.queue.map(q=>({...q,condition:toCondition(q.when)}))};
 const qFail=e=>{window.toast?.error?.("Queue",{description:String(e)});live.textContent=String(e);};
 const refreshQ=()=>SCq?.queue?.list?.("").catch(()=>{});
@@ -480,6 +522,7 @@ function qRow(q,i,list){const next=q.when.kind==="next",lead=next&&list.findInde
   const chips=[];
   if(!next)chips.push(h("span",{class:"q-chip when",title:whenLabel(q.when)},ico(whenIcon(q.when)),h("span",{},whenLabel(q.when))));
   if(st.tab==="all"&&q.lane!=="here")chips.push(h("span",{class:"q-chip lane"},h("span",{},q.lane)));
+ if(q.reason)chips.push(h("span",{class:"q-chip held",title:q.reason},h("span",{},q.reason.length>52?q.reason.slice(0,51)+"…":q.reason)));
   const sBtn=h("button",{type:"button",class:"q-ic","aria-label":next?"Schedule":"Reschedule",title:"Pick a time or a trigger"},ico("clock"));
   const sPop=pop(sBtn,close=>[schedulePanel(q.when,w=>{if(w.kind==="now"){sendNow(q);return;}q.when=w;const[ct,cd]=toCondition(w);SCq.queue.edit(q.id,{condition_type:ct,condition:cd}).then(qDone);renderAll();
     if(w.kind!=="now"&&window.toast)toast.success("Scheduled",{description:`${q.text.slice(0,56)} · ${whenLabel(w)}`});},close)],{align:"end"});
@@ -639,18 +682,18 @@ function renderMenu(){sugs=suggestions();const open=sugs.length>0&&!st.menuDismi
   ta.setAttribute("aria-activedescendant",`cmpSug${st.menuIdx}`);}
 function cut(re,rep=""){const at=ta.selectionStart??ta.value.length;const before=ta.value.slice(0,at).replace(re,m=>(/^\s/.test(m)?m[0]:"")+rep);ta.value=before+ta.value.slice(at);ta.setSelectionRange(before.length,before.length);}
 const PCMD_HASH={mcp:"#settings/mcp",models:"#settings",settings:"#settings",providers:"#settings/providers"};
-function pickSug(s){if(s.kind==="skill"){cut(/(?:^|\s)\$[\w.:-]*$/);if(!st.skills.includes(s.label))st.skills.push(s.label);st.menuIdx=0;autosize();renderAll();ta.focus();return;}
-  if(s.kind==="mcp"){cut(/(?:^|\s)\+[\w.:-]*$/);if(!st.needs.includes(s.id))st.needs.push(s.id);st.menuIdx=0;autosize();renderAll();ta.focus();return;}
-  if(s.kind==="command"){ta.value="";setCommand(s.c.id);return;}
+function pickSug(s){if(s.kind==="skill"){cut(/(?:^|\s)\$[\w.:-]*$/);if(!st.skills.includes(s.label))st.skills.push(s.label);st.menuIdx=0;autosize();undoProg();renderAll();ta.focus();return;}
+  if(s.kind==="mcp"){cut(/(?:^|\s)\+[\w.:-]*$/);if(!st.needs.includes(s.id))st.needs.push(s.id);st.menuIdx=0;autosize();undoProg();renderAll();ta.focus();return;}
+  if(s.kind==="command"){ta.value="";setCommand(s.c.id);undoProg();return;}
   if(s.kind==="pcmd"){const c=s.c||{};st.menuIdx=0;
-    if(c.route){ta.value="";st.menuDismissed=true;autosize();renderAll();
+    if(c.route){ta.value="";st.menuDismissed=true;autosize();undoProg();renderAll();
       if(c.route==="chat-settings")window.dispatchEvent(new CustomEvent("subway:open-sheet",{detail:{kind:"settings"}}));
       else if(PCMD_HASH[c.route])location.hash=PCMD_HASH[c.route];
       return;}
-    ta.value="/"+c.name+" ";ta.setSelectionRange(ta.value.length,ta.value.length);st.menuDismissed=true;autosize();renderAll();ta.focus();return;}
+    ta.value="/"+c.name+" ";ta.setSelectionRange(ta.value.length,ta.value.length);st.menuDismissed=true;autosize();undoProg();renderAll();ta.focus();return;}
   if(s.kind==="file"){cut(/(?:^|\s)#[\w./-]*$/,`#${s.f.path}:1-40 `);}
   else{cut(/(?:^|\s)@[\w.-]*$/);setTarget({kind:s.kind,id:s.id,label:s.label});}
-  st.menuIdx=0;autosize();renderAll();ta.focus();}
+  st.menuIdx=0;autosize();undoProg();renderAll();ta.focus();}
 function setCommand(id){st.command=COMMANDS.find(c=>c.id===id)||null;if(ta.value.startsWith("/"))ta.value="";st.menuIdx=0;autosize();renderAll();ta.focus();}
 function setTarget(t){st.target=t;if(t)st.command=null;renderAll();}
 
@@ -669,7 +712,10 @@ const lines=()=>{const ls=ta.value.split("\n");const n=ls.filter(l=>l.startsWith
 const canSend=()=>!!(ta.value.trim()||st.files.length||(st.command&&["compact","export"].includes(st.command.id)))&&!st.files.some(f=>f.uploading);
 function renderHead(){const t=st.target;
   /* Plain new work: the header line shows the app icons instead of "New work · project". */
-  const plain=!t&&!st.command;headIc.hidden=plain;headTxt.hidden=plain;appsEl.hidden=!plain;
+  const plain=!t&&!st.command,fold=plain&&!!st.chat;
+  head.hidden=fold;headIc.hidden=plain;headTxt.hidden=plain;headGrow.hidden=!plain;
+  if(fold){const xBtn=chatTo.querySelector(".cmp-chatto-x");if(xBtn)chatTo.insertBefore(principalDd.el,xBtn);else chatTo.appendChild(principalDd.el);}
+  else if(principalDd.el.parentNode!==head){head.appendChild(principalDd.el);}
   headIc.replaceChildren(ico(t?(t.kind==="worker"?"steering-wheel":"envelope-simple"):st.command?st.command.i:"arrows-split"));
   headTxt.textContent=t&&t.kind==="worker"?`Steering ${t.label} · ${t.id}`:t?`Mail to ${t.label}`:`New work · ${st.project||"this project"}`;
   steerSeg.hidden=!(t&&t.kind==="worker");
@@ -775,8 +821,8 @@ function submit(now){if(!canSend())return;const t=st.target,c=st.command,p=prov(
   if(!worker&&!t&&!c&&st.mode==="mail"){enqueue(text,"here",st.clock.kind==="now"?{kind:"next"}:st.clock);st.clock={kind:"now"};clear();renderAll();return;}
   if(!worker&&!t&&!c){const tasks=splitTasks(text);if(tasks.length>1)spawnConcurrent(tasks,p,m);else spawnReal(text,p,m);clear();return;}
   if(worker&&st.mode!=="dry"){instructWorker(t,text);clear();return;}
-  if(t&&t.kind==="chat"&&!c&&st.mode!=="dry"){const atts=st.files.map(f=>f.path).filter(Boolean);clear();
-    SCq.send(t.id,{text,source:t.source||laneSrc[t.id]||"",model:st.model||"",effort:st.effort||"",attachments:atts}).then(r=>{const msg=r.ok?`Sent to ${laneLabel(t.id)}.`:`Not sent: ${r.error}`;showResult(msg);live.textContent=msg;});return;}
+  if(t&&t.kind==="chat"&&!c&&st.mode!=="dry"){const atts=st.files.map(f=>f.path).filter(Boolean);const previews=attachPreviews();clear();
+    SCq.send(t.id,{text,source:t.source||laneSrc[t.id]||"",model:st.model||"",effort:st.effort||"",attachments:atts,previews}).then(r=>{const msg=r.ok?`Sent to ${laneLabel(t.id)}.`:`Not sent: ${r.error}`;showResult(msg);live.textContent=msg;});return;}
   if(c&&st.mode!=="dry"){runCommand(c,text);clear();renderAll();return;}
   const msg=c?`Dry run: /${c.id} would run. Nothing sent.`:`Plan: ${n} worker${n>1?"s":""} on ${p.label} · ${m.name}. Nothing sent.`;
   clear();showResult(msg);live.textContent=msg;renderAll();}
@@ -793,7 +839,12 @@ function runCommand(c,text){const arg=String(text||"").replace(new RegExp(`^/${c
   const turnId=()=>{const x=SCq.get(chat.id)||{},ts=(x.turns||(x.d&&x.d.turns)||[]);for(let i=ts.length-1;i>=0;i--){const t=ts[i]||{};const id=t.tid||t.id||t.uuid;if(id)return String(id);}return"";};
   switch(c.id){
     case"iterate":{if(!arg){showResult("Usage: /iterate <task>");return;}const pt={provider:st.prov||"auto",model:st.model||"",effort:st.effort||""};
-      cmdPost("/api/iteration/start",{task:arg,participants:[pt,{...pt}],track:"main"}).then(r=>cmdResult("Iteration",r));return;}
+      const nP=Math.max(2,Math.min(6,Number(st.iter&&st.iter.participants)||2));
+      const payload={task:arg,participants:Array.from({length:nP},()=>({...pt})),track:"main"};
+      if(st.iter&&st.iter.rubric)payload.rubric=st.iter.rubric;
+      if(st.iter&&st.iter.max_rounds)payload.max_rounds=st.iter.max_rounds;
+      if(st.iter&&st.iter.threshold_pct)payload.threshold_pct=st.iter.threshold_pct;
+      cmdPost("/api/iteration/start",payload).then(r=>cmdResult("Iteration",r));return;}
     case"broadcast":{if(!arg){showResult("Usage: /broadcast <decision>");return;}cmdPost("/api/broadcast",{message:arg,track:"main"}).then(r=>cmdResult("Broadcast",r));return;}
     case"mail":{if(!needChat())return;if(!arg){showResult("Usage: /mail <note>");return;}
       SCq.queue.add(chat.id,{text:arg,source:chat.source}).then(r=>cmdResult(`Mail to ${laneLabel(chat.id)}`,r&&r.ok?{ok:true,result:"queued for delivery"}:r));return;}
@@ -844,7 +895,7 @@ function histKey(e){if(e.key!=="ArrowUp"&&e.key!=="ArrowDown")return false;
   const n=hist.list.length,next=up?(hist.at<0?n-1:Math.max(0,hist.at-1)):hist.at+1;
   e.preventDefault();e.stopImmediatePropagation();
   if(!up&&next>=n){hist.at=-1;ta.value=hist.draft;}else{hist.at=next;ta.value=hist.list[next];}
-  const end=up?0:ta.value.length;ta.setSelectionRange(end,end);autosize();pillIn.value=ta.value;renderAll();return true;}
+  const end=up?0:ta.value.length;ta.setSelectionRange(end,end);autosize();pillIn.value=ta.value;undoProg();renderAll();return true;}
 /* ---------- input ---------- */
 ta.addEventListener("input",()=>{hist.at=-1;st.menuDismissed=false;st.menuIdx=0;autosize();renderAll();pillIn.value=ta.value;});
 ta.addEventListener("click",()=>renderMenu());
@@ -866,20 +917,34 @@ let pasteSeen=false;const clipAsks=new Map();
 function insertPlain(text){if(!text)return;const v=String(text);
   const s0=ta.selectionStart??ta.value.length,s1=ta.selectionEnd??s0;
   try{ta.focus();ta.setSelectionRange(s0,s1);}catch(_){}
-  let ok=false;try{ok=typeof document.execCommand==="function"&&document.execCommand("insertText",false,v);}catch(_){ok=false;}
+  const track=inWebview&&undoSt;if(track)undoSt.applying=true;let ok=false;
+  try{ok=typeof document.execCommand==="function"&&document.execCommand("insertText",false,v);}catch(_){ok=false;}
   if(!ok){ta.setRangeText(v,s0,s1,"end");}
-  ta.dispatchEvent(new Event("input",{bubbles:true}));}
-function askClipboard(image,win){try{const id=Math.random().toString(36).slice(2);clipAsks.set(id,typeof win==="function"?win:null);
+  try{ta.dispatchEvent(new Event("input",{bubbles:true}));}finally{if(track){undoSt.applying=false;undoProg();}}}
+function askClipboard(image,win){try{const id=Math.random().toString(36).slice(2);clipAsks.set(id,win||null);
   window.parent.postMessage({type:"subway-clipboard-read",id,image:!!image},(location.ancestorOrigins&&location.ancestorOrigins[0])||"*");}catch(_){}}
 function clipboardImageFile(d){try{const bin=atob(String(d.data||""));if(!bin)return null;
   const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);
   return new File([u],String(d.name||"pasted.png"),{type:String(d.mime||"image/png")});}catch(_){return null;}}
 function fallbackPaste(){
   /* Race the in-webview navigator clipboard (can hang on a permission prompt) against the extension
-     host's OS clipboard read. First image wins; a second result is ignored by the shared done flag and
-     clipAsks ids. Host text is only inserted when neither path produced an image or text. */
-  let done=false;const win=()=>{if(done)return false;done=true;win._done=true;return true;};win._done=false;
-  askClipboard(true,win);  /* ask host at the same time as the local read */
+  host's OS clipboard read. An image always wins. Text the webview offers for a copied file is the
+  bare path, so it is held back briefly and taken back again if the host image lands after it: a
+  pasted screenshot must never turn into a path line instead of a picture. */
+  let got=null; /* "image" | "text"; an image always wins */
+  let held=false; /* the local read settled: hush the host text fallback */
+  let prov=null; /* {start,text} inserted while the host image could still be coming */
+  const revoke=()=>{const p=prov;prov=null;if(!p)return false;
+    if(ta.value.slice(p.start,p.start+p.text.length)!==p.text)return false; /* typed over: leave it */
+    try{ta.setSelectionRange(p.start,p.start+p.text.length);}catch(_){}
+    let ok=false;try{ok=typeof document.execCommand==="function"&&document.execCommand("delete");}catch(_){ok=false;}
+    if(!ok)ta.setRangeText("",p.start,p.start+p.text.length,"end");
+    try{ta.dispatchEvent(new Event("input",{bubbles:true}));}catch(_){}return true;};
+  const ask={get _done(){return held;},
+    image(){if(got==="image")return false;if(got==="text")revoke();got="image";held=true;return true;},
+    text(){if(got)return false;got="text";held=true;return true;},
+    provisional(start,text){prov={start,text};}};
+  askClipboard(true,ask); /* ask host at the same time as the local read */
   const local=(async()=>{try{if(!navigator.clipboard||!navigator.clipboard.read)return null;
     const read=Promise.race([navigator.clipboard.read(),new Promise(r=>setTimeout(()=>r(null),150))]);
     const items=await read;if(!items)return null;
@@ -888,9 +953,37 @@ function fallbackPaste(){
       if(img){const b=await it.getType(img);files.push(new File([b],"pasted."+(img.split("/")[1]||"png"),{type:img}));}
       else if(!text&&(it.types||[]).includes("text/plain"))text=await(await it.getType("text/plain")).text();}
     return{files,text};}catch(_){return null;}})();
-  local.then(r=>{if(!r||done)return;
-    if(r.files.length){if(win())addFiles(r.files);}
-    else if(r.text){if(win())insertPlain(r.text);}});}  /* the webview clipboard is text-only, so the host reads OS images first */
+  local.then(r=>{if(!r)return;
+    if(r.files.length){if(!got&&ask.image())addFiles(r.files);return;}
+    if(!r.text){held=true;return;} /* nothing pasteable here: let the host text reply through */
+    const t=r.text.trim();
+    if(/^file:\/\/.+\.(png|jpe?g|webp|gif|bmp|tiff?|heic)$/i.test(t)){held=true;return;}
+    /* Hold the text back so a slower host image reply can take the image slot first. */
+    setTimeout(()=>{if(got)return;const s0=ta.selectionStart??ta.value.length;
+      if(ask.text()){ask.provisional(s0,r.text);insertPlain(r.text);}},400);});} /* the webview clipboard is text-only, so the host reads OS images first */
+function undoBoundary(prevValue, nextValue, prevSel, elapsedMs){
+  /* Pure grouping decision for the webview undo stack. */
+  const ps = prevSel || {};
+  const s0 = ps.start ?? ps.selectionStart ?? 0;
+  const s1 = ps.end ?? ps.selectionEnd ?? s0;
+  if(s0 !== s1) return true; // replacing or deleting a selection = one step
+  if((elapsedMs || 0) >= 800) return true;
+  const pv = String(prevValue ?? "");
+  const nv = String(nextValue ?? "");
+  if(pv === nv) return false;
+  // Word boundary: space/newline/punctuation typed after letters.
+  if(nv.length > pv.length){
+    let i = 0;
+    while(i < pv.length && i < nv.length && pv[i] === nv[i]) i++;
+    let pe = pv.length, ne = nv.length;
+    while(pe > i && ne > i && pv[pe - 1] === nv[ne - 1]){ pe--; ne--; }
+    const added = nv.slice(i, ne);
+    const before = pv.slice(Math.max(0, i - 1), i);
+    if(added && /[\s.,;:!?'"()\[\]{}<>\/\\|@#%^&*+=`~-]/.test(added.slice(-1)) && /[A-Za-z0-9]/.test(before)) return true;
+  }
+  return false;
+}
+
 /* Copy/cut in the webview: Cmd/Ctrl+C anywhere on the page (and Cmd/Ctrl+X in a text field) never reach the
    iframe, so when no native copy/cut event follows, write the selection ourselves, else through the extension. */
 if(inWebview){
@@ -912,14 +1005,13 @@ if(inWebview){
 if(inWebview){
   window.addEventListener("message",e=>{const d=e.data||{};
     if(e.source!==window.parent||!clipAsks.has(d.id))return;
-    const win=clipAsks.get(d.id);clipAsks.delete(d.id);
-    const claim=()=>!win||win();
+    const ask=clipAsks.get(d.id);clipAsks.delete(d.id);
     if(d.type==="subway-clipboard-image"){
       const f=d.data?clipboardImageFile(d):null;
-      if(f){if(claim())addFiles([f]);return;}
-      if(!win||!win._done)askClipboard(false,win);return;}
+      if(f&&ask&&ask.image){if(ask.image())addFiles([f]);return;}
+      if(!ask||!ask._done)askClipboard(false,ask);return;}
     if(d.type!=="subway-clipboard-text")return;
-    if(d.text&&claim())insertPlain(d.text);});
+    if(d.text&&ask&&ask.text&&ask.text())insertPlain(d.text);});
   ta.addEventListener("keydown",e=>{if((e.metaKey||e.ctrlKey)&&!e.altKey&&String(e.key).toLowerCase()==="v"){
     pasteSeen=false;setTimeout(()=>{if(!pasteSeen)fallbackPaste();},80);}});
   /* Arrow keys: the suggestion menu only owns them while it is visible with items. Otherwise, if the
@@ -936,34 +1028,74 @@ if(inWebview){
       let off=0;for(let i=0;i<nr;i++)off+=lines[i].length+1;
       const np=off+Math.max(0,Math.min(pos-rowStart,lines[nr].length));
       ta.setSelectionRange(np,np);},60);});}
-/* Grouped undo: the composer keeps its own undo stack so Cmd/Ctrl+Z steps back a word, a paste or a
-   replaced selection at a time rather than one character (the webview host can also swallow the keys, and
-   programmatic value changes break the browser's own stack). A new group starts after a pause, on a
-   whitespace boundary, when typing switches between inserting and deleting, or when a selection is replaced. */
-const undoSt={stack:[{v:ta.value,a:0,b:0}],i:0,t:0,kind:"",applying:false,pre:null};
-function undoSnap(){return{v:ta.value,a:ta.selectionStart??ta.value.length,b:ta.selectionEnd??ta.value.length};}
+/* Grouped undo: in the webview the composer keeps its own undo/redo stack so Cmd/Ctrl+Z steps back a
+   word, a paste, a replaced selection or a programmatic change at a time, not one character. Snapshots are
+   {value,selectionStart,selectionEnd}. A new step starts at a word boundary (space/newline/punctuation after
+   letters), after a ~800ms pause, on paste/insertPlain, on delete of a selection, when the selection was
+   non-empty before the edit, and on programmatic value changes. Capped at 200 steps. Cleared after a send.
+   Outside the webview leave native undo alone. */
+const UNDO_MAX=200,UNDO_PAUSE_MS=800;
+const undoSt={stack:[],i:-1,t:0,kind:"",applying:false,pre:null};
+function undoClampSel(x,n){x=Number(x);if(!Number.isFinite(x))return n;return Math.max(0,Math.min(n,Math.floor(x)));}
+function undoSnapOf(value,selectionStart,selectionEnd){const v=String(value??""),n=v.length;
+  const a=undoClampSel(selectionStart,n),b=undoClampSel(selectionEnd==null?selectionStart:selectionEnd,n);
+  return{value:v,selectionStart:a,selectionEnd:b};}
+function undoSnap(){const v=ta.value,n=v.length,a=ta.selectionStart??n;return undoSnapOf(v,a,ta.selectionEnd??a);}
+/* Pure undo-stack transition. prev={stack,i,t,kind}; next={value,selectionStart,selectionEnd,type,data,
+   prevValue,prevSelectionStart,prevSelectionEnd}; now=ms timestamp. Returns {stack,i,t,kind}. */
+function undoStackStep(prev,next,now){
+  prev=prev||{};next=next||{};
+  const inStack=Array.isArray(prev.stack)?prev.stack:[];
+  const i0=(()=>{const x=Number(prev.i);return Number.isFinite(x)?Math.floor(x):inStack.length-1;})();
+  const type=next.type||"";
+  let stack=inStack.slice(0,Math.max(0,i0)+1).map(s=>undoSnapOf(s.value??s.v,s.selectionStart??s.a,s.selectionEnd??s.b));
+  const t0=(()=>{const x=Number(prev.t);return Number.isFinite(x)?x:0;})();
+  let kind=prev.kind||"";
+  if(type==="historyUndo"||type==="historyRedo")return{stack,i:stack.length-1,t:t0,kind};
+  const snap=undoSnapOf(next.value,next.selectionStart,next.selectionEnd);
+  const hasPrev=next.prevValue!=null;
+  const prevValue=hasPrev?String(next.prevValue):"";
+  const prevSelStart=(()=>{const x=Number(next.prevSelectionStart);return Number.isFinite(x)?x:(stack[stack.length-1]?stack[stack.length-1].selectionStart:0);})();
+  const prevSelEnd=(()=>{const x=Number(next.prevSelectionEnd);return Number.isFinite(x)?x:prevSelStart;})();
+  // a programmatic edit slipped past us: keep the pre-edit state as its own step
+  if(hasPrev){const top=stack[stack.length-1];if(!top||top.value!==prevValue)stack.push(undoSnapOf(prevValue,prevSelStart,prevSelEnd));}
+  const editKind=type.startsWith("delete")?"del":"ins";
+  const data=next.data||"";
+  const selBefore=hasPrev&&prevSelStart!==prevSelEnd;
+  const top=stack[stack.length-1]||null;
+  const nowNum=(()=>{const x=Number(now);return Number.isFinite(x)?x:t0;})();
+  const boundary=!hasPrev||!type||stack.length===0||(nowNum-t0)>=UNDO_PAUSE_MS||editKind!==kind||selBefore
+    ||/^insertFrom/.test(type)||type==="insertReplacementText"||undoBoundary(top?top.value:"",snap.value,{selectionStart:prevSelStart,selectionEnd:prevSelEnd},0);
+  if(boundary)stack.push(snap);else stack[stack.length-1]=snap;
+  if(stack.length>UNDO_MAX)stack=stack.slice(stack.length-UNDO_MAX);
+  kind=editKind;
+  return{stack,i:stack.length-1,t:nowNum,kind};}
 function undoReset(){undoSt.stack=[undoSnap()];undoSt.i=0;undoSt.kind="";undoSt.t=0;}
-ta.addEventListener("beforeinput",e=>{if(undoSt.applying)return;
-  undoSt.pre={v:ta.value,a:ta.selectionStart??0,b:ta.selectionEnd??0,type:e.inputType||"",data:e.data||""};});
-ta.addEventListener("input",e=>{if(undoSt.applying)return;const pre=undoSt.pre;undoSt.pre=null;
-  const S=undoSt,now=Date.now(),type=(e&&e.inputType)||(pre&&pre.type)||"";
-  if(type==="historyUndo"||type==="historyRedo")return;
-  S.stack.length=S.i+1;
-  if(pre&&pre.v!==S.stack[S.i].v){S.stack.push({v:pre.v,a:pre.a,b:pre.b});S.i++;S.kind="";}
-  const kind=type.startsWith("delete")?"del":"ins",data=(pre&&pre.data)||"";
-  const fresh=!pre||!type||now-S.t>800||kind!==S.kind||(pre&&pre.a!==pre.b)||/^insertFrom/.test(type)||(kind==="ins"&&/\s/.test(data))||S.i===0;
-  const snap=undoSnap();
-  if(fresh){S.stack.push(snap);S.i++;if(S.stack.length>200){S.stack.shift();S.i--;}}else S.stack[S.i]=snap;
-  S.t=now;S.kind=kind;});
-function undoApply(step){const S=undoSt;
-  if(S.stack[S.i].v!==ta.value){S.stack.length=S.i+1;S.stack.push(undoSnap());S.i++;}
-  const j=S.i+step;if(j<0||j>=S.stack.length)return;S.i=j;S.kind="";S.t=0;
-  const sn=S.stack[j];
-  S.applying=true;try{ta.value=sn.v;const c=Math.min(sn.v.length,sn.b);ta.setSelectionRange(c,c);
-    ta.dispatchEvent(new Event("input",{bubbles:true}));}finally{S.applying=false;}}
-ta.addEventListener("keydown",e=>{if(!(e.metaKey||e.ctrlKey)||e.altKey||e.isComposing)return;
-  const k=String(e.key).toLowerCase();if(k!=="z"&&k!=="y")return;if(k==="y"&&e.metaKey)return;
-  e.preventDefault();undoApply(((k==="z"&&e.shiftKey)||k==="y")?1:-1);});
+undoReset();
+/* Programmatic value changes (history recall, insertPlain, slash picks, ...) create a step too. */
+function undoProg(){if(!inWebview||undoSt.applying)return;const S=undoSt;const snap=undoSnap();
+  S.stack=S.stack.slice(0,S.i+1);const last=S.stack[S.stack.length-1];
+  if(last&&last.value===snap.value&&last.selectionStart===snap.selectionStart&&last.selectionEnd===snap.selectionEnd)return;
+  S.stack.push(snap);S.i=S.stack.length-1;if(S.stack.length>UNDO_MAX){S.stack.shift();S.i=S.stack.length-1;}S.t=Date.now();S.kind="";}
+if(inWebview){
+  ta.addEventListener("beforeinput",e=>{if(undoSt.applying)return;
+    undoSt.pre={value:ta.value,selectionStart:ta.selectionStart??0,selectionEnd:ta.selectionEnd??0,type:e.inputType||"",data:e.data||""};});
+  ta.addEventListener("input",e=>{if(undoSt.applying)return;const pre=undoSt.pre;undoSt.pre=null;
+    const type=(e&&e.inputType)||(pre&&pre.type)||"";const snap=undoSnap();
+    const ns=undoStackStep({stack:undoSt.stack,i:undoSt.i,t:undoSt.t,kind:undoSt.kind},
+      {value:snap.value,selectionStart:snap.selectionStart,selectionEnd:snap.selectionEnd,type,data:(pre&&pre.data)||"",
+       prevValue:pre?pre.value:null,prevSelectionStart:pre?pre.selectionStart:null,prevSelectionEnd:pre?pre.selectionEnd:null},Date.now());
+    undoSt.stack=ns.stack;undoSt.i=ns.i;undoSt.t=ns.t;undoSt.kind=ns.kind;});
+  const undoApply=step=>{const S=undoSt;
+    if(S.stack[S.i]&&S.stack[S.i].value!==ta.value){S.stack=S.stack.slice(0,S.i+1);S.stack.push(undoSnap());S.i=S.stack.length-1;}
+    const j=S.i+step;if(j<0||j>=S.stack.length)return;S.i=j;S.kind="";S.t=0;
+    const sn=S.stack[j];S.applying=true;try{ta.value=sn.value;
+      const a=undoClampSel(sn.selectionStart,ta.value.length),b=undoClampSel(sn.selectionEnd,ta.value.length);ta.setSelectionRange(a,b);
+      ta.dispatchEvent(new Event("input",{bubbles:true}));}finally{S.applying=false;}};
+  ta.addEventListener("keydown",e=>{if(!(e.metaKey||e.ctrlKey)||e.altKey||e.isComposing)return;
+    const k=String(e.key).toLowerCase();if(k!=="z"&&k!=="y")return;if(k==="y"&&e.metaKey)return;
+    e.preventDefault();undoApply(((k==="z"&&e.shiftKey)||k==="y")?1:-1);});
+}
 ta.addEventListener("paste",e=>{pasteSeen=true;const cf=e.clipboardData.files;
   let list=cf.length?[...cf]:[...(e.clipboardData.items||[])].filter(i=>i.kind==="file").map(i=>i.getAsFile()).filter(Boolean);
   if(list.length){e.preventDefault();addFiles(list);}});
@@ -1016,7 +1148,7 @@ pillIn.addEventListener("focus",open);
 pill.addEventListener("submit",e=>{e.preventDefault();open();});
 document.addEventListener("pointerdown",e=>{if(state!=="open")return;
   if(openPop&&!e.target.closest(".cmp-pop"))openPop.close();
-  if(!el.contains(e.target)&&!pill.contains(e.target)&&!e.target.closest(".hp-keep")&&!(document.body.classList.contains("hp-on")&&!e.target.matches(".hp,.hp-slot")))close();},true);
+  if(!el.contains(e.target)&&!pill.contains(e.target)&&!e.target.closest(".hp-keep")&&!document.body.classList.contains("hp-on"))close();},true);
 addEventListener("resize",()=>{if(state==="open")autosize();});
 /* Real send: POST /api/spawn queues a worker here, or on a linked station (it then follows that station's "Start workers" grant). */
 function splitTasks(text){const main=[],par=[];String(text).split("\n").forEach(l=>{if(/^\s*&/.test(l)){const x=l.replace(/^\s*&\s*/,"").trim();if(x)par.push(x);}else main.push(l);});const m=main.join("\n").trim();return[...(m?[m]:[]),...par];}
@@ -1056,11 +1188,46 @@ function spawnReal(prompt,p,m){const peer=st.peers.find(x=>x.peer_id===st.statio
       showResult(out.split("\n").filter(Boolean).slice(0,6).join("\n"));live.textContent=peer?`Sent to ${peerLabel(peer)}.`:"Worker queued.";})
     .catch(e=>{showResult("Couldn't queue the worker: "+e.message);live.textContent="Send failed.";})
     .finally(()=>{st.responding=false;renderAll();});}
+/* Lightweight optimistic preview descriptors for staged attachments (`st.files`):
+   {name, mime, previewUrl, isImage}. `previewUrl` is a local object URL for images
+   (or null); nothing here is sent to the provider - it only feeds the 0ms optimistic
+   rendering of the pending turn. */
+function previewDescriptors(files){
+  return (files||[]).map(f=>{
+    const mime=String((f&&(f.type||f.mime))||"");
+    const name=String((f&&f.name)||"");
+    const previewUrl=(f&&(f.preview||f.previewUrl))||null;
+    const isImage=/^image\//i.test(mime)||(!!previewUrl&&!mime);
+    return {name,mime,previewUrl,isImage};
+  }).filter(d=>d.name||d.previewUrl);
+}
+function attachPreviews(){return previewDescriptors(st.files);}
+
 /* Home panel: a selected chat tab makes Send continue that chat (spin_worker thread=) instead of starting a new worker. */
+async function previewSwapChat(c,toProv){
+  if(!c||!c.id)return;
+  showResult(`Previewing transplant to ${toProv}…`);
+  try{
+    const r=await fetch(`/api/conversation/preview?chat_id=${encodeURIComponent(c.id)}&to_provider=${encodeURIComponent(toProv)}`,{cache:"no-store"});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok||!d.ok){showResult(`Preview failed: ${d.error||"HTTP "+r.status}`);return;}
+    const hs=d.handoff_stats||{},turns=Array.isArray(d.turns)?d.turns:[];
+    const lines=[
+      `Transplant preview: ${c.label||c.id} → ${toProv}`,
+      `Turns carried: ${turns.length}${hs.total_turns!=null?` / ${hs.total_turns}`:""}${hs.estimated_tokens?` · ~${hs.estimated_tokens} tokens`:""}${hs.method?` · ${hs.method}`:""}`,
+    ];
+    if(turns.length){
+      const first=turns[0],last=turns[turns.length-1];
+      if(first&&first.text)lines.push(`First: ${String(first.text).slice(0,100)}`);
+      if(last&&last!==first&&last.text)lines.push(`Latest: ${String(last.text).slice(0,100)}`);
+    }
+    showResult(lines.join("\n"));
+  }catch(e){showResult(`Preview failed: ${e.message||e}`);}
+}
 function renderChatTo(){const c=st.chat;chatTo.hidden=!c;if(!c)return;
   if(c.fresh){chatTo.replaceChildren(h("span",{class:"cmp-chatto-l"},"To"),h("b",{},c.label||("New "+(c.srcLabel||c.source||"chat")+" chat")),h("button",{type:"button",class:"cmp-chatto-x",on:{click:()=>{st.chat=null;document.dispatchEvent(new CustomEvent("composer:chat-cleared"));renderAll();ta.focus();}}},"New worker instead"));return;}
   const diff=!!(st.prov&&(c.current||c.source)&&st.prov!==(c.current||c.source));
-  chatTo.replaceChildren(...(diff?[h("span",{class:"cmp-chatto-swap cmp-chatto-l"},"Continue"),h("b",{},c.label),h("span",{class:"cmp-chatto-swap"},"on"),h("b",{},prov().label)]:[h("span",{class:"cmp-chatto-l"},"To"),h("b",{},c.label),h("span",{class:"cmp-chatto-src"},c.conv?prov().label:(c.srcLabel||c.source))]),
+  chatTo.replaceChildren(...(diff?[h("span",{class:"cmp-chatto-swap cmp-chatto-l"},"Continue"),h("b",{},c.label),h("span",{class:"cmp-chatto-swap"},"on"),h("b",{},prov().label),h("button",{type:"button",class:"cmp-chatto-x",style:"margin-left:4px",on:{click:()=>previewSwapChat(c,st.prov)}},"Preview")]:[h("span",{class:"cmp-chatto-l"},"To"),h("b",{},c.label),h("span",{class:"cmp-chatto-src"},c.conv?prov().label:(c.srcLabel||c.source))]),
     h("button",{type:"button",class:"cmp-chatto-x",on:{click:()=>{st.chat=null;document.dispatchEvent(new CustomEvent("composer:chat-cleared"));renderAll();ta.focus();}}},"New worker instead"));}
 function parseDirectives(text){const rest=[],dirs=[];let cur=null;
   String(text).split("\n").forEach(l=>{const m=l.match(/^\s*@([\w.:-]+)\s*:\s*(.*)$/);
@@ -1092,13 +1259,23 @@ function sendToChat(text,onOk){const c=st.chat;
   const atts=st.files.map(f=>f.path).filter(Boolean);
   /* POST /api/chat: your text straight into that chat as your message (Claude push, Antigravity panel, OpenCode session, Pi). No worker, no mail framing. */
   st.responding=true;live.textContent="Sending to "+c.label+".";renderAll();
-  document.dispatchEvent(new CustomEvent("composer:sending",{detail:{chat:c.id,text,attachments:atts,label:c.label}}));
+  document.dispatchEvent(new CustomEvent("composer:sending",{detail:{chat:c.id,text,attachments:atts,previews:attachPreviews(),label:c.label}}));
   postToChat(c.id,c.source,text)
-    .then(d=>{onOk&&onOk();const nextId=d.handoff_chat_id||d.chat_id||c.id;
+    .then(d=>{/* 200 does not mean delivered: a queued, held or refused send still
+       answers 200 with ok:false / delivered:false. Say that instead of clearing
+       the draft and reporting a hand-off that never happened. */
+      if(d&&(d.ok===false||d.delivered===false)){const why=d.error||d.detail||"not delivered";
+        showResult(`Couldn't send to ${c.label}: ${why}`);live.textContent="Send failed.";
+        document.dispatchEvent(new CustomEvent("composer:send-failed",{detail:{chat:c.id,error:why}}));return;}
+      onOk&&onOk();const nextId=d.handoff_chat_id||d.chat_id||c.id;
       const handedOff=d.handoff_chat_id||(d.chat_id&&d.chat_id!==c.id);
-      if(handedOff){showResult(`Handed off to ${d.provider||st.prov||"provider"} (${d.model||st.model||"model"}).`);live.textContent="Handed off.";}
+      /* The pill was not applied: the send still landed (by design) but on this
+         conversation's own provider, so say that instead of a clean "Delivered". */
+      if(d.provider_ignored){showResult(`Delivered to ${c.label} — ${d.requested_provider||"the picked provider"} was not applied. Use Switch provider to move this conversation.`);live.textContent="Delivered — provider not applied.";}
+      else if(handedOff){showResult(`Handed off to ${d.provider||st.prov||"provider"} (${d.model||st.model||"model"}).`);live.textContent="Handed off.";}
+      else if(d.queued||d.method==="queued"){showResult(`Queued for ${c.label} — ${d.detail||"delivers when the chat is free"}`);live.textContent="Queued for "+c.label+".";}
       else{showResult(`Delivered to ${c.label} (${d.method||"sent"}).`);live.textContent="Sent to "+c.label+".";}
-      document.dispatchEvent(new CustomEvent("composer:sent",{detail:{chat:c.id,handoff_chat_id:d.handoff_chat_id,chat_id:d.chat_id,method:d.method||"",provider:d.provider||st.prov||"",model:d.model||st.model||""}}));})
+      document.dispatchEvent(new CustomEvent("composer:sent",{detail:{chat:c.id,handoff_chat_id:d.handoff_chat_id,chat_id:d.chat_id,provider_ignored:!!d.provider_ignored,method:d.method||"",provider:d.provider||st.prov||"",model:d.model||st.model||""}}));})
     .catch(e=>{showResult("Couldn't send to "+c.label+": "+e.message);live.textContent="Send failed.";
       document.dispatchEvent(new CustomEvent("composer:send-failed",{detail:{chat:c.id,error:e.message}}));})
     .finally(()=>{st.responding=false;renderAll();});}
@@ -1106,7 +1283,7 @@ function sendToChat(text,onOk){const c=st.chat;
 function swapChat(text,onOk){const c=st.chat,p=prov();if(!c||!p.id||(!c.conv&&p.id===c.source))return;
   const atts=st.files.map(f=>f.path).filter(Boolean);
   st.responding=true;live.textContent=`Switching ${c.label} to ${p.label}.`;renderAll();
-  document.dispatchEvent(new CustomEvent("composer:sending",{detail:{chat:c.id,text,attachments:atts,label:`${p.label} (handoff)`}}));
+  document.dispatchEvent(new CustomEvent("composer:sending",{detail:{chat:c.id,text,attachments:atts,previews:previewDescriptors(st.files),label:`${p.label} (handoff)`}}));
   const apps=st.apps.length?st.apps.map(a=>({id:a.id,name:a.name,station:a.station||st.station})):undefined;
   fetch("/api/conversation/swap",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:c.id,to_provider:p.id,model:st.model||"",effort:st.effort||"",text:text||"",attachments:atts,...(apps?{apps}:{})})})
     .then(async r=>{const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||d.message||`HTTP ${r.status}`);
@@ -1171,7 +1348,7 @@ function ensureSelection(){
 function hydrateModels(data){
   if(Array.isArray(data.ladder)&&data.ladder.length) LADDER=data.ladder;
   const pname=data.project_name||data.project||"";
-  if(pname) st.project=String(pname).split("/").filter(Boolean).pop()||String(pname);
+  if(pname) st.project=String(pname).split(/[/\\]/).filter(Boolean).pop()||String(pname);
   let plist=Array.isArray(data.providers)?data.providers:[];
   if(!plist.length&&Array.isArray(data.models)){
     const by={}; for(const m of data.models)(by[m.provider||"unknown"]||(by[m.provider||"unknown"]=[])).push(m);
@@ -1239,7 +1416,7 @@ function applyPenState(arg,holderArg){
 }
 document.addEventListener("pen:state",e=>applyPenState(e.detail||{}));
 document.addEventListener("pen:acquired",()=>applyPenState({heldElsewhere:false}));
-window.SubwayComposer={PROVIDERS,setTarget,setChat(c){const nid=c&&c.id||null;const same=Boolean(nid&&st.chat&&st.chat.id===nid);if(same&&c){if(!c.current&&st.chat.current)c.current=st.chat.current;if(!c.conv&&st.chat.conv)c.conv=st.chat.conv;}if(nid!==st.provFor){try{if(st.chat&&st.chat.id&&st.provPicked)rememberProvPick(st.chat.id,st.prov,st.model,st.effort);}catch{}st.provFor=nid;st.provPicked=false;if(nid){try{const pick=st.provPicks[nid];if(pick&&pick.prov){st.prov=pick.prov;st.model=pick.model||st.model;st.effort=pick.effort||null;st.provPicked=true;}}catch{}}}st.chat=c||null;thAt=0;loadPicker();if(!st.provPicked)followChat();renderAll();},newChat({source,label,project_dir}){const dir=String(project_dir||"");st.chat={id:"",fresh:true,source,srcLabel:label,project_dir:dir,label:"New "+label+" chat"+(dir?" in "+dir.split("/").filter(Boolean).pop():" · no folder")};st.prov=source;st.provPicked=true;const p=PROVIDERS.find(x=>x.id===source),m=p&&((p.models||[]).find(x=>!x.tag)||(p.models||[])[0]);st.model=m?m.id:"";loadPicker();renderAll();},followProvider(id,p){if(st.chat&&st.chat.id===id){st.chat.current=p;st.chat.conv=true;if(!st.provPicked){if(p&&PROVIDERS.some(x=>x.id===p))window.SubwayComposer.setProv(p);else followChat(p);}renderAll();}},setPrincipal(p){st.principal=p||null;renderAll();},get prov(){return st.prov;},get isOpen(){return state==="open";},open,close,
+window.SubwayComposer={PROVIDERS,setTarget,setChat(c){const nid=c&&c.id||null;const same=Boolean(nid&&st.chat&&st.chat.id===nid);if(same&&c){if(!c.current&&st.chat.current)c.current=st.chat.current;if(!c.conv&&st.chat.conv)c.conv=st.chat.conv;}if(nid!==st.provFor){try{if(st.chat&&st.chat.id&&st.provPicked)rememberProvPick(st.chat.id,st.prov,st.model,st.effort);}catch{}st.provFor=nid;st.provPicked=false;if(nid){try{const pick=st.provPicks[nid];if(pick&&pick.prov){st.prov=pick.prov;st.model=pick.model||st.model;st.effort=pick.effort||null;st.provPicked=true;}}catch{}}}st.chat=c||null;thAt=0;loadPicker();if(!st.provPicked)followChat();renderAll();},newChat({source,label,project_dir}){const dir=String(project_dir||"");st.chat={id:"",fresh:true,source,srcLabel:label,project_dir:dir,label:"New "+label+" chat"+(dir?" in "+dir.split(/[/\\]/).filter(Boolean).pop():" · no folder")};st.prov=source;st.provPicked=true;const p=PROVIDERS.find(x=>x.id===source),m=p&&((p.models||[]).find(x=>!x.tag)||(p.models||[])[0]);st.model=m?m.id:"";loadPicker();renderAll();},followProvider(id,p){if(st.chat&&st.chat.id===id){st.chat.current=p;st.chat.conv=true;if(!st.provPicked){if(p&&PROVIDERS.some(x=>x.id===p))window.SubwayComposer.setProv(p);else followChat(p);}renderAll();}},setPrincipal(p){st.principal=p||null;renderAll();},get prov(){return st.prov;},get isOpen(){return state==="open";},open,close,
   setProv(id){const p=PROVIDERS.find(x=>x.id===id);if(!p||p.id===st.prov)return;st.prov=p.id;const m=(p.models||[]).find(x=>!x.tag)||(p.models||[])[0];if(m){st.model=m.id;if(st.effort)st.lastEffort=st.effort;st.effort=carryEffort(m,st.lastEffort);}else{st.model="";st.effort=null;}saveSel();renderAll();},setPenState:applyPenState};
 /* CSS injected for principal switching chip */
 (()=>{const s=document.createElement("style");s.textContent=`.cmp-head-btn:hover{}

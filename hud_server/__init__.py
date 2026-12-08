@@ -3,7 +3,7 @@ sys.modules.setdefault("server", sys.modules[__name__])  # one module object whe
 import server as _s
 # Ensure decorators/attrs used by hud_server submodules are present
 try:
-    from store import ttl_cached  # type: ignore
+    from core.store import ttl_cached  # type: ignore
     mod = sys.modules[__name__]
     # attach to both
     for target in [_s, mod]:

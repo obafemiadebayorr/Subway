@@ -10,8 +10,8 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import terminals
-from local_models import _mark_model_bad
-from permissions import (
+from models.local import _mark_model_bad
+from security.permissions import (
     _command_writes,
     _large_file_read_denial,
     _packet_reread_denial,
@@ -19,7 +19,7 @@ from permissions import (
     get_protected_commands,
     get_protected_exceptions,
 )
-from store import one_line
+from core.store import one_line
 from usage.opencode import _fetch_opencode_usage, _opencode_session_tokens
 from usage.shared import _quota_error_event_text
 
@@ -252,7 +252,7 @@ def _hub_mcp_for(meta: Dict[str, Any], workdir: str) -> list:
         needs = (meta or {}).get("needs") or []
         if not needs:
             return []
-        import mcp_hub
+        from mcp import hub as mcp_hub
         ttl = int((meta or {}).get("timeout_seconds") or 3600) + 300
         return mcp_hub.acp_mcp_servers(mcp_hub.native_specs(needs, workdir or "", worker_id=str((meta or {}).get("id") or ""), ttl=ttl))
     except Exception:
@@ -301,7 +301,7 @@ def _live_permission_mode(meta, worker_id) -> str:
     aliases = {"standard": "ask", "dangerously_skip": "auto_approve"}
     launch = aliases.get(launch, launch)
     try:
-        import permissions
+        import security.permissions as permissions
 
         rank = {"ask": 0, "auto_safe": 1, "auto_approve": 2}
         candidates = [launch]
@@ -734,7 +734,7 @@ def _pump_opencode(
                     with contextlib.suppress(Exception):
                         _persist_acp_capabilities(meta.get("provider"), acp_caps)
                     try:
-                        import slash_commands
+                        import chat.slash_commands as slash_commands
                         slash_commands.learn(
                             meta.get("provider"),
                             [

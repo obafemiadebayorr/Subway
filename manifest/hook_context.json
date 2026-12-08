@@ -1,0 +1,14 @@
+[
+  {
+    "provider": "cursor",
+    "events": ["beforeSubmitPrompt"],
+    "reply": {"additional_context": "{text}"},
+    "notes": "cursor-agent 2026.11.22: BeforeSubmitPromptRequestResponse has additional_context (read from its bundle 2026-12-06). Older builds ignore it; the follow-up path still covers them."
+  },
+  {
+    "provider": "copilot",
+    "events": ["sessionStart"],
+    "reply": {"additionalContext": "{text}"},
+    "notes": "Copilot CLI 1.0.121, measured 2026-12-06: a ~/.copilot/hooks/*.json sessionStart command's additionalContext reached the model. Payload has sessionId and no event name."
+  }
+]

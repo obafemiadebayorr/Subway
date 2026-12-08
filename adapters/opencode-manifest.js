@@ -7,7 +7,7 @@
  * so the HUD updates without the file watcher. Event-driven: one trailing
  * timer per burst, no polling. Subway workers are skipped (their pump streams them).
  */
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -41,41 +41,46 @@ function push(root, sessionID) {
   }
 }
 
-function cutNotice(sessionID) {
-  if (!sessionID) return '';
-  try {
-    const cmd = process.platform === 'win32' ? 'subway.cmd' : 'subway';
-    const out = execFileSync(cmd, ['cut-notice', String(sessionID)], {
-      timeout: 5000,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      shell: false,
-      windowsHide: true,
-    });
-    return String(out || '').trim();
-  } catch (_e) {
-    return '';
-  }
+// Revert notice + thread primer for this session ("" when none). Never throws.
+function sessionContext(root, sessionID) {
+  return new Promise((resolve) => {
+    if (!root || !sessionID) return resolve('');
+    try {
+      execFile(pythonCmd(), [path.join(root, 'server.py'), 'session-context', String(sessionID), '--provider', 'opencode'],
+        { cwd: root, timeout: 5000, encoding: 'utf8', windowsHide: true },
+        (err, out) => resolve(err ? '' : String(out || '').trim()));
+    } catch (_e) {
+      resolve('');
+    }
+  });
 }
+
+const CONTEXT_KEY = 'subway-thread-context';
 
 export default {
   id: 'subway.manifest',
-  // OpenCode chat.message hook (signature unverified against installed OpenCode version).
-  'chat.message': async (input, output) => {
-    try {
-      const sessionID = input?.sessionID || input?.sessionId || input?.session?.id || '';
-      const notice = cutNotice(sessionID);
-      if (notice && output && Array.isArray(output.parts)) {
-        output.parts.push({ type: 'text', text: notice, synthetic: true });
-      }
-    } catch (_e) {
-      // Revert notice must never break the agent.
-    }
-  },
   setup(ctx) {
     if (process.env.SUBWAY_WORKER === '1') return;
     const root = subwayRoot();
     if (!root) return;
+    // OpenCode 2: on each user prompt, attach the thread context as a durable session
+    // instruction entry (replaced when it changes; left as is when nothing is new).
+    try {
+      const entries = ctx?.session?.instructions?.entry;
+      if (typeof ctx?.session?.hook === 'function' && entries && typeof entries.put === 'function') {
+        ctx.session.hook('prompt', async (evt) => {
+          try {
+            const sessionID = evt?.sessionID || evt?.sessionId || '';
+            const text = await sessionContext(root, sessionID);
+            if (text) await entries.put({ sessionID, key: CONTEXT_KEY, value: text });
+          } catch (_e) {
+            // Thread context must never break the agent.
+          }
+        });
+      }
+    } catch (_e) {
+      // older OpenCode without session hooks: Manifest push below still works
+    }
     const timers = new Map();
     const schedule = (sessionID) => {
       const prev = timers.get(sessionID);

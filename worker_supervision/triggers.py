@@ -36,7 +36,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 try:
     import fcntl
@@ -284,7 +284,7 @@ def _note_step_failed(worker_id: str, meta: Dict[str, Any], step: Dict[str, Any]
         tid = str((meta or {}).get("thread_id") or "")
         ptid = str((meta or {}).get("parent_thread_id") or "")
         if tid or ptid:
-            import spawn_thread
+            from threads import spawn as spawn_thread
             from worker_supervision import thread_wake
             target = ptid
             if tid:
@@ -527,7 +527,7 @@ def _run_triggers(worker_id: str, result: Dict[str, Any]) -> None:
             child["verdict"] = bool(step.get("verdict"))
             child["is_reviewer"] = bool(step.get("verdict"))
             _s._save_worker(child)
-            import thread_edges
+            from threads import edges as thread_edges
             thread_edges.edge("reviewed" if step.get("verdict") else "handed_off", worker_id, child_id,
                               {"role": step.get("role"), "when": step.get("when") or "completed"})
         with _s._state_lock("workers"):
@@ -565,6 +565,7 @@ def t_on_worker_done(worker_id: str, then: str = "") -> str:
         current = _s._load_worker(worker_id) or meta
         current["then"] = list(current.get("then") or []) + steps
         _s._save_worker(current)
+    errors_before = len(current.get("trigger_errors") or [])
     result: Dict[str, Any] = {}
     with contextlib.suppress(OSError, ValueError):
         with open(_s._exit_file(worker_id), "r", encoding="utf-8") as f:
@@ -573,6 +574,12 @@ def t_on_worker_done(worker_id: str, then: str = "") -> str:
         result = {"status": meta.get("status"), "exit_code": meta.get("exit_code"),
                   "reason": meta.get("report") or "", "response": meta.get("report") or ""}
     _s._run_triggers(worker_id, result)
+    # Say when a step could not start, instead of claiming they all did.
+    errors = list((_s._load_worker(worker_id) or {}).get("trigger_errors") or [])[errors_before:]
+    if errors:
+        lines = "\n".join(f"- {e.get('role') or 'step'}: {e.get('error')}" for e in errors)
+        return (f"[TRIGGERS FAILED] Worker `{worker_id}` already finished; "
+                f"{len(errors)} follow-up step(s) could not start:\n{lines}")
     return f"[TRIGGERS FIRED] Worker `{worker_id}` already finished; started its follow-up steps."
 
 
@@ -581,7 +588,7 @@ def _originating_chat_for_worker(meta: Dict[str, Any]) -> str:
     chat = str((meta or {}).get("launched_by") or (meta or {}).get("thread") or (meta or {}).get("thread_root") or "").strip()
     if (not chat or chat == "hud" or _s.WORKER_ID_RE.match(chat)) and (meta or {}).get("iteration_id"):
         with contextlib.suppress(Exception):
-            import iteration
+            import workers.iteration as iteration
             st = iteration._load_state((meta or {}).get("iteration_id"))
             if st:
                 chat = iteration._originating_chat_for_iteration(st)
@@ -616,7 +623,7 @@ def _wake_worker_milestone(worker_id: str, meta: Dict[str, Any], result: Dict[st
     tid = str((meta or {}).get("thread_id") or "")
     ptid = str((meta or {}).get("parent_thread_id") or "")
     if tid or ptid:  # Native threads: results go to a thread's inbox, never to a run id.
-        import spawn_thread
+        from threads import spawn as spawn_thread
         from worker_supervision import thread_wake
         target = ptid
         if tid:  # a run of a thread ended: book it; independent threads report to nobody
@@ -636,6 +643,8 @@ def _wake_worker_milestone(worker_id: str, meta: Dict[str, Any], result: Dict[st
             from worker_supervision import thread_wake
             thread_wake.queue(chat_id, worker_id, summary, status)
             thread_wake.join_timers()  # The supervisor exits next; fire the batched wake first.
+        return
+    if (meta or {}).get("_digest_recorded"):
         return
     try:
         import wake_driver

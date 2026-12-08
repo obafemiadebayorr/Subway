@@ -32,12 +32,13 @@ from __future__ import annotations
 
 import sys as _relay_sys
 if __name__ == "__main__" and _relay_sys.argv[1:2] in ([], ["--stdio"]):
-    import mcp_relay as _mcp_relay  # stdlib-only; decides before any heavy import
+    from mcp import relay as _mcp_relay  # stdlib-only; decides before any heavy import
     if _mcp_relay.enabled():
         _relay_sys.exit(_mcp_relay.main())
 
 import atexit
-import subway_home
+import importlib
+from core import subway_home
 import base64
 import concurrent.futures
 import contextlib
@@ -75,7 +76,7 @@ import uuid
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import terminals
-import native_terminals
+from terminals import native as native_terminals
 import threads
 
 try:
@@ -83,7 +84,7 @@ try:
 except ImportError:  # Windows: state stays atomic per write, but not serialized across processes.
     fcntl = None  # type: ignore[assignment]
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 if os.environ.get("_SUBWAY_SANDBOX_INITIALIZED") == "1":
     os.environ.pop("SUBWAY_HUD_NO_OPEN", None)
 HOME = os.path.expanduser("~")
@@ -140,7 +141,9 @@ LOCKS_FILE = os.path.join(SUBWAY_DIR, "locks.json")
 WORKERS_DIR = os.path.join(SUBWAY_DIR, "workers")
 TRACKS_DIR = os.path.join(SUBWAY_DIR, "tracks")
 QUOTAS_FILE = os.path.join(SUBWAY_DIR, "quotas.json")
-HUD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hud")
+# Legacy `hud/` (classic `/classic` UI) retired; hud_next is served at `/`.
+# `HUD_DIR`/`HUD_FILE` are kept (aliased to hud_next) so existing references don't crash on import.
+HUD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hud_next")
 HUD_FILE = os.path.join(HUD_DIR, "index.html")
 HUD_HOST = os.environ.get("SUBWAY_HOST") or "127.0.0.1"
 HUD_PORT = int(os.environ.get("SUBWAY_HUD_PORT", "7890"))
@@ -155,7 +158,7 @@ _ORCHESTRATOR_RULES = (
     "- Delegate, don't do it all yourself: split analysis and investigation into parallel wave-1 sub-workers via spin_worker (passing capabilities=['files:read', 'terminal:safe', 'mcp'] or ['files:read', 'files:write', 'terminal:safe'] as needed).\n"
     "- Multi-wave execution: after launching wave 1, end your turn; you are woken with their reports. Then spin wave-2 builders and reviewers with exact file/line briefs from wave-1 findings. Never call await_worker, or poll worker_status/hud_status/read_track/collect_reports.\n"
     "- Waves that depend on each other or merge results: launch them all at once with spin(topology=\"chain\"|\"bus\"|\"tree\"|\"hybrid\", nodes=[...], links=[{from, to}]); each node starts when its upstreams complete and gets their reports.\n"
-    "- Use diverse models: route sub-workers across antigravity (gemini-3.8-flash-low/medium), opencode and pi; never use pools below shed_at_pct (20%).\n"
+    "- Use diverse models: route sub-workers across antigravity (gemini-4-carbon-low/medium), opencode and pi; never use pools below shed_at_pct (20%).\n"
     "- Several reads or Subway calls in a row: do them in one run_script call (Code Mode) instead of many tool calls.\n"
     "- If a sub-worker or test fails, immediately spin a fixer sub-worker automatically without waiting for user input."
 )
@@ -170,7 +173,7 @@ Clear module caches and restore env/patches. Do not sleep for timing; use thread
 Run the full suite twice; tests must pass in any order."""
 
 
-from store import (ttl_cached, log, clip, one_line, fmt_ts, sort_key_ts)
+from core.store import (ttl_cached, log, clip, one_line, fmt_ts, sort_key_ts)
 
 
 from chat_readers import _opencode_timestamp
@@ -180,7 +183,7 @@ from chat_readers import _opencode_timestamp
 # File extraction & touch tracking
 # --------------------------------------------------------------------------
 
-from heuristics import FILE_PATH_RE  # noqa: E402
+from models.heuristics import FILE_PATH_RE  # noqa: E402
 
 
 from chat_readers import extract_files_from_text
@@ -190,25 +193,25 @@ from chat_readers import extract_files_from_text
 # Stations & Checkpoints (~/.subway/)
 # --------------------------------------------------------------------------
 
-from store import (_ensure_subway_dir, _state_lock, _write_json_atomic, _load_json, _save_json)
+from core.store import (_ensure_subway_dir, _state_lock, _write_json_atomic, _load_json, _save_json)
 
 
 from chat_readers import (slugify_topic, load_aliases)
 
 
-from heuristics import ALIAS_RE, _STUB_MARKER, _STUB_SYNC_INTERVAL  # noqa: E402
+from models.heuristics import ALIAS_RE, _STUB_MARKER, _STUB_SYNC_INTERVAL  # noqa: E402
 # Stub-sync mutable state; rebound as server._last_stub_sync by chat_readers.aliases (keep here).
 _last_stub_sync = 0.0
 
 
-from store import _write_if_changed
+from core.store import _write_if_changed
 
 
 from chat_readers import (_sync_opencode_agent_stubs, save_alias, _checkpoint_key, get_checkpoints, record_checkpoint, to_exchanges, render_exchange)
 
 
 # Comprehensive decision & intent heuristics
-from heuristics import DECISION_PATTERNS, DECISION_RE  # noqa: E402
+from models.heuristics import DECISION_PATTERNS, DECISION_RE  # noqa: E402
 
 
 from chat_readers import (render_decisions, extract_highlights, render_chat)
@@ -224,7 +227,7 @@ _claude_meta_cache: Dict[str, Tuple[Tuple[float, int], Dict[str, Any]]] = {}
 from chat_readers import (claude_open_sessions, _read_tail, _read_head, _claude_is_human, claude_parse_lines, claude_files, claude_meta, _claude_read_full, claude_read, SegmentInfo, opencode_read_segments, agy_read_segments, claude_read_segments, chat_segments_info, chat_turns, _agy_db, _agy_transcript_path, _workspace_name, _workspace_paths, agy_list, _strip_user_request, agy_read, _opencode_db, opencode_list, opencode_read, _copilot_session_store, _copilot_worker_index, _copilot_open_sessions, _copilot_current_session, _copilot_int, _copilot_usage_checkpoint, _copilot_session_usage, _copilot_cli_meta, _vscode_user_dirs, _vscode_workspace_project, _vscode_chat_files, _vscode_patch_path, _vscode_set_path, _vscode_chat_state, _vscode_response_text, _vscode_request_model, _vscode_chat_data, _vscode_transcript_path, _timestamp_seconds, _vscode_transcript_latest_timestamp, _vscode_chat_meta, _copilot_agent_host_ids, copilot_list, pi_files, pi_meta, pi_turns, pi_list)
 
 
-from heuristics import _SECRET_PATTERN  # noqa: E402
+from models.heuristics import _SECRET_PATTERN  # noqa: E402
 
 from chat_readers import (_redact_secrets, _last_tool_line, copilot_read_segments, pi_read_segments, cursor_list, cursor_read, cursor_read_segments, devin_list, devin_read, devin_read_segments)
 
@@ -261,17 +264,17 @@ from cli_tools import t_list_chats
 from chat_readers import _file_may_contain
 
 
-from agent_chat import t_agent_chat
+from chat.agent import t_agent_chat
 from cli_tools import (t_search_chat, t_tag_chat, t_read_chat, t_send_note, t_check_notes, t_whoami, t_reply_note, t_fastmail_status)
 from cli_tools.chats import t_split_compaction
-from fastmail_broadcast import t_ask_room
-from postmail import (t_mail_post, t_mail_list, t_mail_ack, t_mail_cancel, t_mail_edit, t_post_mail, t_list_mail, t_edit_mail, t_cancel_mail, list_mail_items, evaluate_mail_items, recover_interrupted_mail)
+from mail.broadcast import t_ask_room
+from mail.postmail import (t_mail_post, t_mail_list, t_mail_ack, t_mail_cancel, t_mail_edit, t_post_mail, t_list_mail, t_edit_mail, t_cancel_mail, list_mail_items, evaluate_mail_items, recover_interrupted_mail)
 
 
 # --------------------------------------------------------------------------
 # Dynamic Binary Discovery (extracted)
 # --------------------------------------------------------------------------
-from binary_discovery import (
+from system.binary_discovery import (
     find_agy_binary,
     find_claude_binary,
     find_copilot_binary,
@@ -283,7 +286,7 @@ from binary_discovery import (
 
 # ---- Feature B: Live Workspace Guard & Shared Tracks — extracted to guard.py (3/7) ----
 
-from guard import (  # noqa: E402
+from security.guard import (  # noqa: E402
     _ALERTS_TRACK, DESTRUCTIVE_RE, _broadcast_track_internal, _canon_path,
     _clean_locks, _clean_track, _file_sha, _git_head, _track_file,
     _writes_subway_state, hook_guard, load_locks, read_track_entries,
@@ -291,13 +294,13 @@ from guard import (  # noqa: E402
     t_read_track, t_release_file, t_signoff_file,
 )
 from cli_tools.symbols import t_claim_symbol, t_read_symbol, t_read_outline
-from thread_state import t_set_principal
-from composer_context import t_context_slice, t_project_files, t_thread_export
+from threads.state import t_set_principal
+from chat.composer_context import t_context_slice, t_project_files, t_thread_export
 
 
 def t_list_lanes(project: str = "") -> str:
     """List release lanes for a project as a markdown table."""
-    import lanes as _lanes
+    import workers.lanes as _lanes
 
     p = (project or "").strip() or os.environ.get("SUBWAY_PROJECT_DIR") or os.getcwd()
     try:
@@ -364,7 +367,7 @@ def t_lane(
     project: str = "",
 ) -> str:
     """Manage release lanes (create, remove, default, freeze, ensure, get)."""
-    import lanes as _lanes
+    import workers.lanes as _lanes
 
     p = (project or "").strip() or os.environ.get("SUBWAY_PROJECT_DIR") or os.getcwd()
     act = (action or "").strip().lower()
@@ -401,7 +404,7 @@ def t_lane(
 
 def t_ship_lane(lane: str, dry_run: bool = True, run_tests: bool = True) -> str:
     """Run the read-only ship preflight for a release lane."""
-    import lanes as _lanes
+    import workers.lanes as _lanes
 
     if not bool(dry_run):
         return "Outward steps run from the HUD Ship card (1.3.9 Phase 2)."
@@ -418,7 +421,7 @@ def t_ship_lane(lane: str, dry_run: bool = True, run_tests: bool = True) -> str:
     worktree = res.get("worktree") or ""
     if not worktree:
         return f"Error: Lane '{name}' has no worktree."
-    import ship_preflight as _preflight
+    from landing import ship_preflight as _preflight
 
     result = _preflight.run(worktree, run_tests=bool(run_tests))
     ok = bool(result.get("ok", True))
@@ -441,7 +444,7 @@ from worker_supervision.code_items import _extract_code_item, outline
 
 WORKER_ID_RE = re.compile(r"^worker_[0-9a-f]{6}$")
 VALID_CAPABILITIES = {"files:read", "files:write", "terminal:safe", "terminal:full", "browser", "mcp", "subagents", "desktop", "stores:read"}
-from local_models import LADDER, effort_levels, resolve_effort, _claude_efforts  # noqa: E402
+from models.local import LADDER, effort_levels, resolve_effort, _claude_efforts  # noqa: E402
 VALID_EFFORTS = LADDER
 ACTIVE_WORKER_STATES = ("pending_approval", "launching", "running", "stopping")
 DEFAULT_WORKER_TIMEOUT = 3600
@@ -479,17 +482,17 @@ _HEADLESS_DENIAL_RE = re.compile(r'required the "([\w:.\-]+)" permission that he
 from workers import (_headless_permission_denial, _settle_worker_result, _determine_outcome, _record_read_guard_hit, _record_worker_stat, record_worker_outcome, load_routing_weights)
 
 
-from local_models import _load_model_stats
+from models.local import _load_model_stats
 
 
 from workers import (_matches_job_type, _update_worker_status, _all_workers, wait_for_worker)
 from workers import _record_activity_spun, _record_activity_finished, get_worker_activity
 
 
-from caffeinate import (sync_caffeinate, _stop_caffeinate)
+from system.caffeinate import (sync_caffeinate, _stop_caffeinate)
 
 
-from threadlog import _WORD_CACHE, _SCALE_RE  # noqa: E402
+from threads.log import _WORD_CACHE, _SCALE_RE  # noqa: E402
 
 from workers import _has_any  # noqa: E402
 from worker_supervision import classify_mcp_tool  # noqa: E402  (Roadmap 4a: publish/delete always asks)
@@ -499,13 +502,13 @@ from workers import (_scale_of, estimate_complexity)
 
 
 # Section 4/7: threadlog (worker spawner helpers + thread recording state) — extracted/verified.
-from threadlog import (  # noqa: E402
+from threads.log import (  # noqa: E402
     BULK_WORDS, DEFAULT_MODELS, PRIVATE_WORDS, ROLE_SKILLS, TASK_SKILLS, TIER_STRENGTH,
 )
 
 
-from local_models import load_custom_providers
-from model_benchmarks import benchmark_axis_strengths, benchmark_costs, benchmark_strengths, refresh_benchmarks
+from models.local import load_custom_providers
+from models.benchmarks import benchmark_axis_strengths, benchmark_costs, benchmark_strengths, refresh_benchmarks
 
 
 _discovery_lock = threading.Lock()
@@ -513,14 +516,14 @@ _discovery_refreshing: Set[str] = set()
 _discovery_threads: Dict[str, threading.Thread] = {}
 
 
-from local_models import (_refresh_discovery_background, _model_metadata, _antigravity_models, _opencode_models, _local_models, _claude_models, _cursor_models, _devin_models, _pi_models, pi_agent_dir, pi_env)
+from models.local import (_refresh_discovery_background, _model_metadata, _antigravity_models, _opencode_models, _local_models, _claude_models, _cursor_models, _devin_models, _pi_models, pi_agent_dir, pi_env)
 
 
 COPILOT_CLI_MODELS_FILE = "copilot_cli_models.json"
 COPILOT_CLI_MODEL_EXPIRY = 7 * 86400.0  # 7 days
 
 
-from local_models import (_load_copilot_cli_models, _save_copilot_cli_models, record_copilot_cli_refused, record_copilot_cli_accepted, is_copilot_cli_refused, _copilot_models, _catalog_stamp, _discovered_model_ids, _validate_model_for_provider)
+from models.local import (_load_copilot_cli_models, _save_copilot_cli_models, record_copilot_cli_refused, record_copilot_cli_accepted, is_copilot_cli_refused, _copilot_models, _catalog_stamp, _discovered_model_ids, _validate_model_for_provider)
 
 
 _LOCAL_OPENCODE_PROVIDERS = {"ollama", "lmstudio", "llama.cpp", "local"}
@@ -529,7 +532,7 @@ _LOCAL_OPENCODE_PROVIDERS = {"ollama", "lmstudio", "llama.cpp", "local"}
 from usage import (_opencode_free_exhausted_models, _is_opencode_model_exhausted)
 
 
-from local_models import (model_catalog, _model_catalog, set_model_rankings, DynamicModelCatalog, load_discovered_models, save_discovered_models, get_edge_endpoints, _discover_edge_models)
+from models.local import (model_catalog, _model_catalog, set_model_rankings, DynamicModelCatalog, load_discovered_models, save_discovered_models, get_edge_endpoints, _discover_edge_models)
 
 
 from workers import (_skill_for, _pool_left)
@@ -538,7 +541,7 @@ from workers import (_skill_for, _pool_left)
 from usage import _parse_reset_seconds
 
 
-from local_models import (_mark_model_bad, _mark_model_stall_cooldown, _clear_model_stall_cooldown, _match_bad_entry, _model_is_bad, _resolve_agy_model)
+from models.local import (_mark_model_bad, _mark_model_stall_cooldown, _clear_model_stall_cooldown, _match_bad_entry, _model_is_bad, _resolve_agy_model)
 
 
 from workers import (route_task, t_routing_weights)
@@ -559,7 +562,7 @@ PERMISSION_MODES = {
 _MODE_ALIASES = {"standard": "ask", "dangerously_skip": "auto_approve"}
 
 
-from permissions import get_permission_mode
+from security.permissions import get_permission_mode
 
 
 from usage import (chat_tokens_used, _provider_5h_tokens, get_compaction)
@@ -570,11 +573,11 @@ COMPACT_AT_DEFAULT = 300000  # Every turn re-reads the whole context, so a big c
 
 from usage import (compact_at_tokens, _claude_settings_file, _sync_claude_autocompact, set_compaction, chat_context_usage, compaction_threshold_pct, compaction_threshold, is_compaction_quiet, compact_focus_line, compact_opencode_workers, compaction_notice, request_chat_compaction, pending_compaction_requests, clear_compaction_requests, _chat_budget_cfg, chat_budget_for, chat_budget_rows, set_budget, set_chat_budget, budget_state)
 
-from usage_glue import _provider_5h_cache
+from usage.glue import _provider_5h_cache
 
 from usage import (_cached_provider_5h_tokens, _newest_claude_transcript_tokens, budget_rows, budget_ping_notice, _provider_budget_reset, enforce_budgets)
 
-from permissions import (set_permission_mode, get_terminal_mode, set_terminal_mode, get_protected_commands, get_protected_exceptions, thread_permission_rows)
+from security.permissions import (set_permission_mode, get_terminal_mode, set_terminal_mode, get_protected_commands, get_protected_exceptions, thread_permission_rows)
 
 
 AGY_SAFE_COMMANDS = ["ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "mkdir", "git status", "git diff", "git log",
@@ -587,10 +590,10 @@ COPILOT_SANDBOXED_COMMANDS = ["python3", "/usr/bin/python3"]
 PERMISSION_WAIT = 1800
 
 
-from permissions import approval_code
+from security.permissions import approval_code
 
 
-from store import _file_sha256
+from core.store import _file_sha256
 
 
 
@@ -620,12 +623,12 @@ _PERMISSION_RANK = {"ask": 0, "auto_safe": 1, "auto_approve": 2}
 from workers import (_lineage_parent, _inherit_from_parent)
 
 
-from threadlog import _THREAD_PARENT, WORKER_RAM  # noqa: E402 — thread recording (section 4/7)
+from threads.log import _THREAD_PARENT, WORKER_RAM  # noqa: E402 — thread recording (section 4/7)
 
 from hub_tools import t_hub_servers, t_hub_tools, t_hub_call  # noqa: E402
 from code_mode import t_run_script, TOOL_SPEC as _RUN_SCRIPT_SPEC  # noqa: E402 — R29 Code Mode
 from workers import (_thread_parent, _thread_record, _thread_finished, _thread_root, _thread_root_for_caller, _settings_snapshot, t_spin_worker)  # noqa: E402
-from concurrency import (run_concurrent, t_run_concurrent)
+from workers.concurrency import (run_concurrent, t_run_concurrent)
 
 
 from workers import (capacity, _capacity_block, _git, _worktree_base, _prepare_worktree, _fallback_copilot_acp)
@@ -637,13 +640,13 @@ OPENCODE_WATCHDOG_TIMEOUT = 120
 from workers import (_collect_worktree, _repo_has_uncommitted_changes, _supervisor_log_file, _verify_result, verify_worker, start_approved_workers, _launch_worker)
 
 
-from permissions import (_perm_dir, _perm_file, _pending_permissions)
+from security.permissions import (_perm_dir, _perm_file, _pending_permissions)
 
 
 from hud_server import _hud_port
 
 
-from store import _escape_xml
+from core.store import _escape_xml
 
 
 from hud_server.lifecycle import _notification_log_lock
@@ -652,7 +655,7 @@ from hud_server.lifecycle import _notification_log_lock
 from hud_server import (_log_notification_failure, _run_notification_command)
 
 
-from store import _find_executable
+from core.store import _find_executable
 
 
 from hud_server import _send_desktop_notification
@@ -664,7 +667,7 @@ from workers import notify_if_still_waiting
 from hud_server import notify_desktop_event
 
 
-from permissions import (_command_writes, _large_file_read_denial, _packet_reread_denial, _read_target, _readonly_terminal_denial, _terminal_command, request_permission)
+from security.permissions import (_command_writes, _large_file_read_denial, _packet_reread_denial, _read_target, _readonly_terminal_denial, _terminal_command, request_permission)
 
 
 def await_permission(rid: str, wait: int = PERMISSION_WAIT, stop: Optional[Callable[[], bool]] = None) -> str:
@@ -688,13 +691,13 @@ def await_permission(rid: str, wait: int = PERMISSION_WAIT, stop: Optional[Calla
     return "deny"
 
 
-from permissions import _answer_permission
+from security.permissions import _answer_permission
 
 
 from cli_tools import t_answer_permission
 
 
-from permissions import (permission_text, wait_for_activity)
+from security.permissions import (permission_text, wait_for_activity)
 
 
 from cli_tools import (t_permission_requests, t_watch_workers, _terminals_dir, terminal_sharing_enabled, set_terminal_sharing, _tidy_terminals, t_list_terminals, t_read_terminal, t_search_terminal)
@@ -720,12 +723,12 @@ from chat_readers import parse_copilot_jsonl
 
 from worker_supervision import (_pump_copilot, _run_triggers, t_on_worker_done, doctor_mode, doctor_budget_mode, doctor_budget_tokens, doctor_budget_ceiling, worker_doctor_mode, doctor_budget_for, should_doctor, pick_doctor_model, doctor_brief, queue_failure_doctor, maybe_queue_failure_doctor)
 
-from iteration import t_spin_iteration, t_stop_iteration
+from workers.iteration import t_spin_iteration, t_stop_iteration
 
 
 DEFAULT_STALL_TIMEOUT = 120.0
 
-from usage_glue import QUOTA_ERROR_PATTERNS
+from usage.glue import QUOTA_ERROR_PATTERNS
 
 
 from usage import check_quota_error
@@ -753,7 +756,7 @@ from worker_supervision import (_originating_chat_for_worker, _wake_worker_miles
 from workers import (t_spin_batch, _chunks)
 
 
-from local_models import run_batch
+from models.local import run_batch
 
 
 from chat_readers import _opencode_api
@@ -768,14 +771,14 @@ from workers.acp_pump import _opencode_progress_guard, _pump_opencode  # noqa: F
 
 def run_permit_server(worker_id: str) -> int:
     """Thin wrapper: the implementation lives in permissions.py."""
-    from permissions import run_permit_server as _impl
+    from security.permissions import run_permit_server as _impl
     return _impl(worker_id)
 
 
 from workers import (t_approve_worker, t_stop_worker, t_reject_worker, _track_only_workers, _worker_detail, worker_listing, archive_history, t_worker_archive, t_worker_unarchive, t_archive_settings, t_wake_settings)
 from workers.spawn import t_prune_branches
-from land_resolver import t_list_conflicts, t_resolve_conflict
-from chat_branches import t_chat_branch, t_land_chat
+from landing.resolver import t_list_conflicts, t_resolve_conflict
+from chat.branches import t_chat_branch, t_land_chat
 
 
 from cli_tools import (t_worker_status, t_collect_reports, t_instruct_worker, t_await_worker)
@@ -803,7 +806,7 @@ from cli_tools import (t_spin_swarm, t_escalate_worker)
 #   OpenCode     its SQLite database (real tokens, per message). It reports no limits.
 # --------------------------------------------------------------------------
 
-from usage_glue import (
+from usage.glue import (
     LIVE_SECONDS, APPLICATIONS_DIRS, FIVE_H, SEVEN_D,
     _usage, _usage_lock, _viewer_seen, _RESET_RE,
     _ledger_files, _ledger_cache, _usage_tails,
@@ -841,10 +844,10 @@ from usage import _scan_ledger
 from usage import (_parse_claude_usage, _fetch_claude_tokens, _parse_agy_usage, _fetch_agy_tokens, _fetch_opencode_usage, _pi_usage, pi_theos, token_history)
 # ---- Local LLMs -----------------------------------------------------------
 
-from local_models import (_ollama_base, _ollama, memory_snapshot, local_profile)
+from models.local import (_ollama_base, _ollama, memory_snapshot, local_profile)
 
 
-from local_models import (_estimate_local_model_bytes, _fetch_local, local_room, local_fit, choose_local_model, _unload_local, _wait_for_memory, local_capacity)
+from models.local import (_estimate_local_model_bytes, _fetch_local, local_room, local_fit, choose_local_model, _unload_local, _wait_for_memory, local_capacity)
 
 
 # ---- Source registry ------------------------------------------------------
@@ -857,7 +860,7 @@ from usage import (_run_source_task, _fallback_source_record, _refresh_source, _
 from hud_server import (_config_has_subway, _subway_sessions, _app_installed)
 
 
-from store import _home
+from core.store import _home
 
 
 from hud_server import (detect_clients, _window, _state_of)
@@ -891,7 +894,7 @@ from cli_tools import (t_quota_status, t_set_quota)
 # Feature C: Live Station Board HUD (Dashboard & HTTP Server)
 # --------------------------------------------------------------------------
 
-from local_models import get_models_track
+from models.local import get_models_track
 
 
 from usage import get_exhausted_models
@@ -983,8 +986,8 @@ from hud_server.lifecycle import _hud_server_instance, _sampler_running, _hud_op
 
 from hud_server import start_hud_server
 
-from live_reload import (check_and_reload, _server as _lr_server, _last_reload_error)
-from copilot_inline import t_copilot_inline
+from system.live_reload import (check_and_reload, _server as _lr_server, _last_reload_error)
+from providers.copilot_inline import t_copilot_inline
 
 
 # --- first-run onboarding: t_subway(list) returns use-when hints (minimal, owned edit) ---
@@ -1101,43 +1104,43 @@ def t_wake_status() -> str:
 
 
 def t_station_files(station: str, path: str = "") -> str:
-    import peers
+    from network import peers as peers
     return peers.station_files(station, path)
 
 
 def t_fetch_file(station: str, path: str, to: str = "") -> str:
-    import peers
+    from network import peers as peers
     return peers.fetch_file(station, path, to)
 
 
 def t_send_file(station: str, path: str, to: str, overwrite: bool = False) -> str:
-    import peers
+    from network import peers as peers
     return peers.send_file(station, path, to, overwrite)
 
 
 def t_remote_read(station: str, path: str, start_line: int = 1, end_line: int = 0) -> str:
-    import remote_bridge
+    from network import remote_bridge as remote_bridge
     return remote_bridge.remote_read(station, path, start_line, end_line)
 
 
 def t_remote_write(station: str, path: str, content: str, base_sha: Optional[str] = None) -> str:
-    import remote_bridge
+    from network import remote_bridge as remote_bridge
     return remote_bridge.remote_write(station, path, content, base_sha)
 
 
 def t_remote_exec(station: str, cmd: str, cwd: str = "", timeout: int = 60) -> str:
-    import remote_bridge
+    from network import remote_bridge as remote_bridge
     return remote_bridge.remote_exec(station, cmd, cwd, timeout)
 
 
 def t_station_term(station: str, cmd: str, cwd: str = "", timeout: float = 60.0) -> dict:
     """Run a command on an 'own' linked station and return the full terminal result."""
-    import term_remote
+    from terminals import remote as term_remote
     return term_remote.station_term(station, cmd, cwd, timeout)
 
 
 def t_remote_test(station: str, cmd: str = "pytest -q", cwd: str = "", timeout: int = 120) -> str:
-    import remote_bridge
+    from network import remote_bridge as remote_bridge
     return remote_bridge.remote_test(station, cmd, cwd, timeout)
 
 
@@ -1281,7 +1284,7 @@ TOOLS = {
             "keep": {"type": "boolean", "default": False},
         }},
     }),
-    "agent_chat": (t_agent_chat, {
+    "chat.agent": (t_agent_chat, {
         "description": "Threaded agent-to-agent dialogue (consensus, steering, planning). "
                        "Post/list/close conversations; @-address stations; consensus proposals "
                        "collect approve/reject replies and write verdicts to a shared track. "
@@ -1658,7 +1661,7 @@ TOOLS = {
             "attachments": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths returned by /api/composer/upload."},
             "provider": {"type": "string", "default": "auto",
                          "description": "'auto' picks the agent from what the task needs. 'local' uses Ollama through OpenCode."},
-            "model": {"type": "string", "description": "Claude: 'opus', 'sonnet', 'haiku'. Antigravity: e.g. 'gemini-4-argon-high', 'gemini-3.8-flash-medium', 'claude-sonnet-5-5-medium'. OpenCode: e.g. 'gemini-2.5-pro', 'claude-3-5-sonnet'. Copilot: 'auto', or model id. Local: e.g. 'llama3:8b'. Unknown ids are refused with the list of available models."},
+            "model": {"type": "string", "description": "Claude: 'opus', 'sonnet', 'haiku'. Antigravity: e.g. 'gemini-4-carbon-medium', 'gemini-4-hydrogen-high', 'claude-sonnet-5-5-medium'. OpenCode: e.g. 'gemini-2.5-pro', 'claude-3-5-sonnet'. Copilot: 'auto', or model id. Local: e.g. 'llama3:8b'. Unknown ids are refused with the list of available models."},
             "private": {"type": "boolean", "default": False, "description": "The task must stay on this machine."},
             "swarm_id": {"type": "string", "description": "Set by spin_swarm. Leave empty."},
             "isolate": {"type": "boolean", "default": False, "description": "Work in a private git worktree, and return the change as a patch. Use it whenever workers share a repo."},
@@ -1715,7 +1718,7 @@ TOOLS = {
             "peer_relation": {"type": "string", "description": "Internal: the linked station's relation to this device (set by the HUD relay)."},
         }},
     }),
-    "spin_thread": (lambda **kw: __import__("spawn_thread").t_spin_thread(**kw), {
+    "spin_thread": (lambda **kw: importlib.import_module("threads.spawn").t_spin_thread(**kw), {
         "description": "Open a named thread (a new chat, not just a task run): hands it a brief and returns a thread_<6hex> handle. "
                        "Kinds: child (default, spawned under a parent), independent (no parent edge), shadow (watches another thread), "
                        "fork (continues from another thread's context). Same approval, budget and permission rules as spin_worker.",
@@ -1742,19 +1745,24 @@ TOOLS = {
             "native": {"type": "boolean", "description": "Independent only (default true): open it as a native chat of its provider, listed in the chat panel like a HUD-made chat. false runs it as worker turns."},
         }},
     }),
-    "thread_send": (lambda **kw: __import__("spawn_thread").t_thread_send(**kw), {
+    "thread_digest": (lambda **kw: __import__("worker_supervision.thread_digest", fromlist=["x"]).t_thread_digest(**kw), {
+        "description": "On-demand thread digest: pending lifecycle events + last flushed digest for a thread (all threads if empty). flush=true flushes now; question asks a targeted question (Tier 1 if configured, else structured Tier 0).",
+        "inputSchema": {"type": "object", "properties": {
+            "thread": {"type": "string"}, "flush": {"type": "boolean", "default": False}, "question": {"type": "string"}}},
+    }),
+    "thread_send": (lambda **kw: importlib.import_module("threads.spawn").t_thread_send(**kw), {
         "description": "Give an existing thread new work or a result. It lands in the thread's inbox and the thread wakes on its own "
                        "conversation: one record, no new chain. Takes thread_<6hex>, a thread name, or a worker id of an older thread "
                        "(that thread is moved into a native record first).",
         "inputSchema": {"type": "object", "required": ["thread", "text"], "properties": {
             "thread": {"type": "string"}, "text": {"type": "string"}}},
     }),
-    "close_thread": (lambda **kw: __import__("spawn_thread").t_thread_close(**kw), {
+    "close_thread": (lambda **kw: importlib.import_module("threads.spawn").t_thread_close(**kw), {
         "description": "Close a thread for good: status stopped, inbox cleared, pending wake cancelled, active run stopped, child threads closed too (cascade). A closed thread is never woken, doctored or relaunched.",
         "inputSchema": {"type": "object", "required": ["thread"], "properties": {
             "thread": {"type": "string"}, "reason": {"type": "string"}, "cascade": {"type": "boolean", "default": True}}},
     }),
-    "reopen_thread": (lambda **kw: __import__("spawn_thread").t_thread_reopen(**kw), {
+    "reopen_thread": (lambda **kw: importlib.import_module("threads.spawn").t_thread_reopen(**kw), {
         "description": "Reopen a closed thread for fresh work with its memory, without re-running old work: status idle, stale inbox/pending wakes cleared, closed_at kept.",
         "inputSchema": {"type": "object", "required": ["thread"], "properties": {
             "thread": {"type": "string"},
@@ -1768,15 +1776,15 @@ TOOLS = {
             "max_tool_calls": {"type": "integer"},
         }},
     }),
-    "task_add": (lambda **kw: __import__("thread_tasks").t_task_add(**kw), {
+    "task_add": (lambda **kw: __import__("threads.tasks", fromlist=["t_task_add"]).t_task_add(**kw), {
         "description": "Add a task to the shared task departure board (HUD Tasks page). Status: todo, doing, research, blocked, stalled (rate limit/unfinished), handoff, migrate, done, dropped, scrapped.",
         "inputSchema": {"type": "object", "required": ["title"], "properties": {"title": {"type": "string"}, "thread": {"type": "string", "description": "Thread/chat alias or id the task belongs to."}, "status": {"type": "string", "enum": ["todo", "doing", "research", "blocked", "stalled", "handoff", "migrate", "done", "dropped", "scrapped"]}, "track": {"type": "string", "default": "main"}, "owner": {"type": "string"}, "flags": {"type": "array", "items": {"type": "string"}, "description": "Flags (bare name or name:value, e.g. snoozed:1764000000, superseded:t_abc, delegated:worker_x, transformed:t_old, schedule:sch_1): teamwork, priority, settled, ignored, snoozed, trigger, schedule, needs_review, uncommitted, discarded, superseded, delegated, transformed, unresolved, abandoned."}, "due": {"type": "string"}, "detail": {"type": "string", "description": "Free-text plan notes or details (max 4000 chars)."}}},
     }),
-    "task_update": (lambda **kw: __import__("thread_tasks").t_task_update(**kw), {
+    "task_update": (lambda **kw: __import__("threads.tasks", fromlist=["t_task_update"]).t_task_update(**kw), {
         "description": "Change a board task's status, title, flags, owner, due date, or detail.",
         "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}, "status": {"type": "string", "enum": ["todo", "doing", "research", "blocked", "stalled", "handoff", "migrate", "done", "dropped", "scrapped"]}, "title": {"type": "string"}, "flags_add": {"type": "array", "items": {"type": "string"}, "description": "Flags to add (bare name or name:value): teamwork, priority, settled, ignored, snoozed, trigger, schedule, needs_review, uncommitted, discarded, superseded, delegated, transformed, unresolved, abandoned."}, "flags_remove": {"type": "array", "items": {"type": "string"}, "description": "Flags to remove (bare name or name:value): teamwork, priority, settled, ignored, snoozed, trigger, schedule, needs_review, uncommitted, discarded, superseded, delegated, transformed, unresolved, abandoned."}, "owner": {"type": "string"}, "due": {"type": "string"}, "detail": {"type": "string", "description": "Free-text plan notes or details (max 4000 chars); pass empty string to clear."}}},
     }),
-    "task_get": (lambda **kw: __import__("thread_tasks").t_task_get(**kw), {
+    "task_get": (lambda **kw: __import__("threads.tasks", fromlist=["t_task_get"]).t_task_get(**kw), {
         "description": "Get a single board task by id, including its detail.",
         "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}},
     }),
@@ -1784,11 +1792,11 @@ TOOLS = {
         "description": "Workers: report a step of your [SUBWAY STEPS] plan (ok|failed|skipped) and get the next step with the previous output.",
         "inputSchema": {"type": "object", "required": ["n", "status"], "properties": {"n": {"type": "integer"}, "status": {"type": "string", "enum": ["ok", "failed", "skipped"]}, "output": {"type": "string"}}},
     }),
-    "task_list": (lambda **kw: __import__("thread_tasks").t_task_list(**kw), {
+    "task_list": (lambda **kw: __import__("threads.tasks", fromlist=["t_task_list"]).t_task_list(**kw), {
         "description": "List board tasks as a table, optionally for one thread, or pass id for a single task with its detail.",
         "inputSchema": {"type": "object", "required": [], "properties": {"thread": {"type": "string"}, "include_archived": {"type": "boolean", "default": False}, "id": {"type": "string", "description": "Optional task id to show a single task with its detail."}}},
     }),
-    "my_state": (lambda **kw: __import__("state_card").build(
+    "my_state": (lambda **kw: __import__("core.state_card", fromlist=["*"]).build(
         str(kw.get("chat_id") or "").strip() or str((__import__("server").detect_self() or {}).get("id") or "")
     ), {
         "description": "This chat's live workers, spawned threads and open tasks in <=20 lines. Call after compaction or when results pile up.",
@@ -1813,11 +1821,11 @@ TOOLS = {
             "worker_id": {"type": "string"}, "name": {"type": "string"},
             "save": {"type": "boolean", "default": False}, "root": {"type": "string"}}}
     }),
-    "task_archive": (lambda **kw: __import__("thread_tasks").t_task_archive(**kw), {
+    "task_archive": (lambda **kw: __import__("threads.tasks", fromlist=["t_task_archive"]).t_task_archive(**kw), {
         "description": "Archive board tasks by id (list or comma-separated).",
         "inputSchema": {"type": "object", "required": ["ids"], "properties": {"ids": {"type": ["array", "string"], "items": {"type": "string"}}}},
     }),
-    "task_share": (lambda **kw: __import__("thread_tasks").t_task_share(**kw), {
+    "task_share": (lambda **kw: __import__("threads.tasks", fromlist=["t_task_share"]).t_task_share(**kw), {
         "description": "Export board tasks (one thread or all) as a markdown table to share.",
         "inputSchema": {"type": "object", "required": [], "properties": {"thread": {"type": "string"}}},
     }),
@@ -2337,7 +2345,7 @@ _closed: Set[str] = set()
 from cli_tools import (send, _note_client, _elicitation_step, _elicitation_loop)
 
 
-from permissions import _handle_elicitation_reply
+from security.permissions import _handle_elicitation_reply
     # Anything else stays pending. Some clients decline these prompts by themselves, with nobody having seen them.
 
 
@@ -2347,8 +2355,11 @@ from workers import (pending_worker_pings, _worker_ping_loop)
 from hud_server import _maybe_open_hud_on_use
 
 
-from cli_tools import handle as _base_handle
 import cli_tools as _cli_tools
+# server wraps cli_tools.handle (see the end of this module). A second import of
+# server (a reload) must wrap the original, not its own wrapper, or every call recurses.
+_base_handle = getattr(_cli_tools, "_base_handle_unwrapped", None) or _cli_tools.handle
+_cli_tools._base_handle_unwrapped = _base_handle
 
 
 # --- first-run onboarding: MCP initialize carries a compact capability playbook ---
@@ -2453,7 +2464,7 @@ def handle(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             if station and ("worker_" in station or station.startswith("worker-")):
                 is_worker = True
             if not is_worker:
-                import governor
+                import models.governor as governor
                 params = req.get("params") or {}
                 tool_name = params.get("name") or ""
                 args = params.get("arguments") or {}
@@ -2484,7 +2495,7 @@ def handle(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             _p = req.get("params") or {}
             _tool = _p.get("name") or ""
             if _tool in AUDITED_TOOLS:
-                import audit
+                import security.audit as audit
                 _wid = live_worker_id()
                 _who = _wid or (locals().get("station") or "agent")
                 _r = res.get("result") if isinstance(res, dict) else None
@@ -2515,7 +2526,7 @@ def handle(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                     p = "pi"
                 else:
                     p = "mcp"
-                import reply_styles
+                import chat.reply_styles as reply_styles
                 suffix = " " + reply_styles.text_for(p)
             except Exception:
                 suffix = ""
@@ -2578,7 +2589,7 @@ USAGE = """Subway v{version}
   subway <tool> '<json args>' Call any MCP tool directly"""
 
 
-from permissions import run_hook_guard
+from security.permissions import run_hook_guard
 
 from usage import hook_prompt
 

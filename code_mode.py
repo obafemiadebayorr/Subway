@@ -193,7 +193,7 @@ class _Run:
     def guard(self, tool_name: str, tool_input: Dict[str, Any]) -> str:
         """Run the PreToolUse guard under the inner call's own name. Fails closed."""
         try:
-            import guard
+            import security.guard as guard
             res = guard.hook_guard({"hook_event_name": "PreToolUse", "session_id": self.sid,
                                     "tool_name": tool_name, "tool_input": tool_input,
                                     "cwd": self.cwd, "provider": self.provider})

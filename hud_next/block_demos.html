@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Subway · Block Demos</title>
+<style>
+:root{--dot:4px;--ground:#F3F4EE;--surface:#FFFFFF;--ink:#0F2F3A;--muted:#5E7275;--hair:#E1E5DB;--accent:#2C86B0;--sky-deep:#296A7F;--sky:#2692A6;--sky-shade:#74A5A9;--cloud:#F7F9F3;--sky-ink:#1F6E86;--sky-chip:linear-gradient(135deg,#D9ECEF 0%,#F4F8F3 100%);--sky-chip-hi:linear-gradient(135deg,#CBE4E9 0%,#EEF5F0 100%);--ochre:#D4A64A;
+:root[data-theme="dark"]{--ground:#0B0E11;--surface:#14181C;--ink:#F5F8FA;--muted:#A9B3BA;--hair:#2A3036;--accent:#4FB3E0;--sky-deep:#0E2A35;--sky:#123844;--sky-shade:#2A4A52;--cloud:#1C2328;--sky-ink:#7CC4D8;--sky-chip:linear-gradient(135deg,#16262C 0%,#1A2226 100%);--sky-chip-hi:linear-gradient(135deg,#1C323A 0%,#20292E 100%);--ochre:#E0B25A;--nav:#050607;--nav-text:#8A949B;--nav-on:#FFFFFF;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--ground);color:var(--ink);font-family:"Instrument Sans",system-ui,sans-serif;-webkit-font-smoothing:antialiased;padding-bottom:140px}
+.bar{position:sticky;top:0;z-index:10;display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;padding:10px 14px;background:var(--surface);border-bottom:1px solid var(--hair)}
+.bar h1{font-size:15px;margin:0 auto 0 0;font-weight:700}
+.seg,.filters{display:flex;gap:4px;flex-wrap:wrap}
+.chip{font:inherit;font-size:12px;font-weight:600;padding:6px 12px;min-height:32px;border-radius:99px;border:1px solid var(--hair);background:var(--ground);color:var(--muted);cursor:pointer}
+.chip[aria-pressed="true"]{background:var(--sky-chip);color:var(--sky-ink);border-color:var(--sky-ink)}
+.filters{flex:1 1 100%}
+main{max-width:820px;margin:0 auto;padding:12px 14px}
+section{margin:22px 0}
+section h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin:0 0 4px}
+section h3{font-size:12px;font-weight:600;color:var(--muted);margin:14px 0 0}
+body[data-density="compact"] .sem-card,body[data-density="compact"] .sbg-card{padding:8px 10px;gap:6px;margin:3px 0;font-size:12px}
+.log{position:fixed;left:0;right:0;bottom:0;max-height:130px;overflow:auto;background:var(--surface);border-top:1px solid var(--hair);padding:8px 14px;font:11px/1.5 ui-monospace,Menlo,monospace}
+.log b{color:var(--sky-ink)}
+.log .empty{color:var(--muted)}
+@media (min-width:640px){.bar{padding:12px 24px}.filters{flex:0 1 auto}}
+@media (min-width:1024px){main{padding:20px 24px}}
+</style>
+<link rel="stylesheet" href="rail.css">
+<link rel="stylesheet" href="generic_block.css">
+<link rel="stylesheet" href="blocks_semantic.css">
+</head>
+<body data-density="comfortable">
+<div class="bar">
+<h1>Subway · Block Demos</h1>
+<div class="seg" role="group" aria-label="Theme"><button class="chip" data-theme-set="light" aria-pressed="true">Day</button><button class="chip" data-theme-set="dark" aria-pressed="false">Night</button></div>
+<div class="seg" role="group" aria-label="Density"><button class="chip" data-density-set="compact" aria-pressed="false">Compact</button><button class="chip" data-density-set="comfortable" aria-pressed="true">Comfortable</button></div>
+<div class="filters" id="filters" role="group" aria-label="Filter"></div>
+</div>
+<main id="demos"></main>
+<div class="log" id="log" aria-live="polite"><span class="empty">subway:block-reply events appear here. Click anything interactive.</span></div>
+<script src="blocks.js"></script>
+<script src="generic_block.js"></script>
+<script src="blocks_semantic.js"></script>
+<script src="block_demos.js"></script>
+</body>
+</html>

@@ -27,6 +27,193 @@ _MAX_LINE = 64 * 1024
 _CHUNK = 64 * 1024
 
 
+# ---------------------------------------------------------------------------
+# Resilient partial-JSON field extraction for live tool-call arguments.
+#
+# Provider tool-call arguments stream in as JSON fragments (e.g. Claude
+# `input_json_delta.partial_json`).  While a tool call is still streaming the
+# accumulated fragment is usually NOT valid JSON: strings may be unterminated,
+# keys may be half-written, and closing braces may not have arrived yet.  This
+# extractor scans the raw fragment and recovers complete-or-partial scalar
+# values for the fields the HUD needs to render a live tool card / diff, without
+# requiring the document to be valid JSON.
+# ---------------------------------------------------------------------------
+
+# Canonical field -> accepted aliases in provider JSON.
+_PARTIAL_ARG_ALIASES: dict[str, tuple[str, ...]] = {
+    "path": ("path", "file_path", "filePath", "file", "filename", "target_file", "absolute_path"),
+    "old_string": ("old_string", "old_str", "old", "Target", "target", "oldText", "old_text", "search"),
+    "new_string": ("new_string", "new_str", "new", "Replacement", "replacement", "newText", "new_text", "replace"),
+    "content": ("content", "Content", "contents", "text", "body", "new_content"),
+    "command": ("command", "CommandLine", "command_line", "cmd", "script", "shell"),
+}
+
+# Scalar (string/number/bool/null) keys we accept anywhere in the fragment.
+def _unescape_json_string(s: str) -> str:
+    """Decode JSON string escapes in `s`, tolerating a truncated escape at the end."""
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c != "\\":
+            out.append(c)
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            break  # dangling backslash at end of fragment
+        e = s[i]
+        i += 1
+        if e == "n":
+            out.append("\n")
+        elif e == "t":
+            out.append("\t")
+        elif e == "r":
+            out.append("\r")
+        elif e == "b":
+            out.append("\b")
+        elif e == "f":
+            out.append("\f")
+        elif e == "/":
+            out.append("/")
+        elif e == "\\":
+            out.append("\\")
+        elif e == '"':
+            out.append('"')
+        elif e == "u":
+            hexs = s[i:i + 4]
+            if len(hexs) == 4 and all(ch in "0123456789abcdefABCDEF" for ch in hexs):
+                try:
+                    out.append(chr(int(hexs, 16)))
+                    i += 4
+                except Exception:
+                    out.append("u" + hexs)
+                    i += 4
+            else:
+                # truncated \uXXXX at end of fragment: keep what we have
+                out.append("u" + hexs)
+                i += len(hexs)
+        else:
+            out.append(e)
+    return "".join(out)
+
+
+def _scan_json_string_value(raw: str, start: int) -> tuple[str, bool]:
+    """Read a JSON string value starting at `start` (the opening quote index).
+
+    Returns (value, terminated).  `terminated` is False when the string runs off
+    the end of the fragment without a closing quote; the partial value is still
+    returned.  Escapes are decoded; a truncated trailing escape is dropped.
+    """
+    i = start + 1
+    n = len(raw)
+    buf: list[str] = []
+    while i < n:
+        c = raw[i]
+        if c == '"':
+            return _unescape_json_string("".join(buf)), True
+        if c == "\\":
+            # keep escape sequence verbatim; unescape at the end.  A dangling
+            # backslash at end-of-fragment is dropped.
+            if i + 1 < n:
+                buf.append(raw[i])
+                buf.append(raw[i + 1])
+                i += 2
+                continue
+            break
+        buf.append(c)
+        i += 1
+    return _unescape_json_string("".join(buf)), False
+
+
+def _find_field_value(raw: str, key: str) -> Optional[tuple[str, bool]]:
+    """Find `"key": <value>` in raw JSON fragment; return (value, terminated) or None.
+
+    Only string scalar values are extracted.  The key itself must be complete.
+    """
+    needle = json.dumps(key)
+    pos = 0
+    n = len(raw)
+    while True:
+        idx = raw.find(needle, pos)
+        if idx < 0:
+            return None
+        # ensure `needle` is a key (next non-space char after it is ':')
+        j = idx + len(needle)
+        while j < n and raw[j] in " \t\r\n":
+            j += 1
+        if j < n and raw[j] == ":":
+            k = j + 1
+            while k < n and raw[k] in " \t\r\n":
+                k += 1
+            if k < n and raw[k] == '"':
+                return _scan_json_string_value(raw, k)
+            return None  # value present but not a string scalar (yet)
+        pos = idx + len(needle)
+
+
+def extract_partial_tool_args(raw_json_fragment: Any) -> dict:
+    """Resiliently extract tool-call argument fields from an incomplete JSON fragment.
+
+    `raw_json_fragment` may be a partial / unclosed JSON string, truncated
+    mid-key, mid-value, or mid-escape.  Never raises.  Returns a dict with any
+    subset of canonical keys ``path``, ``old_string``, ``new_string``,
+    ``content``, ``command``; original alias keys are also preserved.  String
+    values that are still streaming are returned with whatever prefix has
+    arrived so far.  Aliases map onto canonical keys when the canonical key is
+    absent.
+    """
+    out: dict = {}
+    if raw_json_fragment is None:
+        return out
+    if isinstance(raw_json_fragment, (bytes, bytearray)):
+        raw = bytes(raw_json_fragment).decode("utf-8", "replace")
+    elif isinstance(raw_json_fragment, str):
+        raw = raw_json_fragment
+    elif isinstance(raw_json_fragment, Mapping):
+        # Already-parsed args: normalize aliases onto canonical keys.
+        src = raw_json_fragment
+        for canonical, aliases in _PARTIAL_ARG_ALIASES.items():
+            for a in aliases:
+                v = src.get(a)
+                if isinstance(v, str) and v != "" and canonical not in out:
+                    out[canonical] = v
+                elif isinstance(v, str) and v != "":
+                    out.setdefault(a, v)
+        return out
+    else:
+        raw = str(raw_json_fragment)
+
+    if not raw:
+        return out
+
+    # First try a full parse; fall back to fragment scanning.
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, Mapping):
+            return extract_partial_tool_args(parsed)
+    except Exception:
+        pass
+
+    for canonical, aliases in _PARTIAL_ARG_ALIASES.items():
+        for alias in aliases:
+            found = _find_field_value(raw, alias)
+            if found is None:
+                continue
+            value, _terminated = found
+            if value == "" and not _terminated:
+                # empty/unclosed string: still record canonical key as present-but-empty
+                out.setdefault(canonical, "")
+            else:
+                out[canonical] = value
+            # preserve original alias key too
+            if alias != canonical:
+                out[alias] = value
+            break  # first matching alias wins for canonical key
+    return out
+
+
 def _json_line(line: Any) -> Optional[dict]:
     """Parse a stdout line. Malformed lines are skipped."""
     try:
@@ -149,6 +336,7 @@ class _ClaudeAdapter:
         self._blocks: dict[int, dict] = {}
         self._delta_ids: dict[int, str] = {}
         self.replacements: dict[str, str] = {}
+        self.tool_names: dict[str, str] = {}
         self._line_index = 0
 
     def feed_line(self, line: str) -> tuple[list[Delta], list[ManifestEvent]]:
@@ -163,10 +351,10 @@ class _ClaudeAdapter:
             sid = rec.get("session_id") or rec.get("sessionId")
             if isinstance(sid, str) and sid:
                 self.session_id = sid
-            sc = rec.get("slash_commands")
+            sc = rec.get("chat.slash_commands")
             if isinstance(sc, list) and sc:
                 try:
-                    import slash_commands
+                    import chat.slash_commands as slash_commands
 
                     prov = slash_commands.CLAUDE
                     names = tuple(
@@ -194,12 +382,25 @@ class _ClaudeAdapter:
                         self.message_id = mid
                 self._blocks.clear()
                 self._delta_ids.clear()
+                self.tool_names.clear()
                 return [], []
             if et == "content_block_start":
                 idx = ev.get("index")
                 block = ev.get("content_block") or {}
                 if isinstance(idx, int) and isinstance(block, Mapping):
                     self._blocks[idx] = dict(block)
+                    # remember tool name for partial tool_call streaming
+                    name = block.get("name") or block.get("tool_name") or block.get("tool") or block.get("toolName")
+                    if isinstance(name, str) and name:
+                        keys = []
+                        tid = block.get("id") or block.get("tool_use_id") or block.get("call_id")
+                        if isinstance(tid, str) and tid:
+                            keys.append(tid)
+                        msg = self.message_id or self.session_id or "stream"
+                        keys.append(f"{msg}:{idx}")
+                        keys.append(str(idx))
+                        for k in keys:
+                            self.tool_names[k] = name
                 return [], []
             if et == "content_block_delta":
                 idx = ev.get("index")
@@ -653,7 +854,7 @@ class _AcpAdapter(_TurnAdapter):
                 avail = up.get("availableCommands")
                 if prov and isinstance(avail, list) and avail:
                     try:
-                        import slash_commands
+                        import chat.slash_commands as slash_commands
                         slash_commands.learn(prov, avail)
                     except Exception:
                         pass
@@ -913,12 +1114,27 @@ class LiveWriter:
         self.key = str(key or self.thread)
         self._adapter = self._make_adapter(self.provider)
         self._sender: Any = None
+        # Per-tool-call accumulated raw JSON + recovered partial args.
+        self._tool_stream: dict[str, dict] = {}
+        self.partial_tool_calls: list[dict] = []
 
     def _make_adapter(self, provider: str) -> Any:
         cls = _PROVIDER_ADAPTERS.get(str(provider).lower()) or _shape_adapter(str(provider).lower())
         if cls is None:
             return _NullAdapter()
         return cls(self.thread, self.provider)
+
+    def retarget(self, thread: str) -> None:
+        """Write finals into *thread* from now on (a new chat's real id replaced its launch
+        placeholder). The relay key is kept: the HUD is still listening on it."""
+        thread = str(thread or "")
+        if not thread or thread == self.thread:
+            return
+        self.thread = thread
+        inner = getattr(self._adapter, "_adapter", None)  # wrappers that build a bus adapter lazily
+        for obj in (self._adapter, inner):
+            if obj is not None and hasattr(obj, "thread"):
+                obj.thread = thread
 
     def _sender_obj(self) -> Any:
         if self._sender is None:
@@ -935,10 +1151,18 @@ class LiveWriter:
             text = ""
         if not isinstance(text, str):
             text = str(text)
+        k = _norm_kind(kind)
+        # Live tool-call streaming: accumulate raw JSON fragments per tool call
+        # id and emit partial `tool_call` SSE events with extracted args.  This
+        # is independent of the UDP relay (works with no HUD attached).
+        if k == KIND_TOOL_INPUT:
+            try:
+                self._emit_partial_tool_call(str(event_id), text)
+            except Exception:
+                pass
         sender = self._sender_obj()
         if sender is None:
             return
-        k = _norm_kind(kind)
         # Lines over 64 KB are chunked.
         for piece in _chunks(text, _CHUNK):
             frame = {
@@ -953,6 +1177,58 @@ class LiveWriter:
             except Exception:
                 # UDP frames can drop; only deltas may be lost.
                 return
+
+    def _tool_name(self, event_id: str) -> str:
+        names = getattr(self._adapter, "tool_names", None)
+        if isinstance(names, Mapping):
+            v = names.get(event_id)
+            if isinstance(v, str) and v:
+                return v
+        # other adapters expose per-call tool info under different names
+        for attr in ("_tools", "tools", "tool_names_by_call", "tool_names"):
+            m = getattr(self._adapter, attr, None)
+            if isinstance(m, Mapping):
+                rec = m.get(event_id)
+                if isinstance(rec, str) and rec:
+                    return rec
+                if isinstance(rec, Mapping):
+                    name = rec.get("tool") or rec.get("name") or rec.get("tool_name") or rec.get("toolName")
+                    if isinstance(name, str) and name:
+                        return name
+        return ""
+
+    def _emit_partial_tool_call(self, event_id: str, fragment: str) -> dict:
+        """Accumulate a raw JSON tool-input fragment and emit a partial `tool_call`.
+
+        Produces `{type: "tool_call", id, tool, args_partial, input, streaming: True}`.
+        """
+        st = self._tool_stream.setdefault(event_id, {"raw": "", "tool": ""})
+        st["raw"] += fragment or ""
+        if not st["tool"]:
+            st["tool"] = self._tool_name(event_id)
+        args_partial = extract_partial_tool_args(st["raw"])
+        tool = st["tool"] or "tool"
+        event = {
+            "event": "tool_call",
+            "type": "tool_call",
+            "kind": "tool_call",
+            "id": event_id,
+            "tool": tool,
+            "args_partial": args_partial,
+            "input": args_partial,
+            "streaming": True,
+            "partial": True,
+            "raw_input": st["raw"],
+            "thread": self.thread,
+        }
+        self.partial_tool_calls.append(event)
+        # Emit as SSE `tool_call` partial through the manifest broker.
+        try:
+            from manifest.sse import get_default_broker
+            get_default_broker().publish(self.thread, event)
+        except Exception:
+            pass
+        return event
 
     def commit(
         self,
@@ -1041,4 +1317,4 @@ def chunk_text(text: str, size: int = _CHUNK) -> list[str]:
     return _chunks(text, size)
 
 
-__all__ = ["LiveWriter", "KIND_TEXT", "KIND_THINKING", "KIND_TOOL_INPUT", "chunk_text"]
+__all__ = ["LiveWriter", "KIND_TEXT", "KIND_THINKING", "KIND_TOOL_INPUT", "chunk_text", "extract_partial_tool_args"]

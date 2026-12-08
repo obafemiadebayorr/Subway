@@ -22,7 +22,11 @@ class Action(TypedDict):
     ok: bool
 
 
-class Turn(TypedDict):
+class _OptionalTurnFields(TypedDict, total=False):
+    thought: str
+
+
+class Turn(_OptionalTurnFields):
     role: str
     text: str
     actions: List[Action]
@@ -193,7 +197,7 @@ def exchanges(conv) -> List[List[Turn]]:
 
 
 def _copy_turn(t: Turn) -> Turn:
-    return {
+    copied: Turn = {
         "role": t.get("role") or "",
         "text": t.get("text") or "",
         "actions": [dict(a) for a in t.get("actions") or []],
@@ -203,10 +207,14 @@ def _copy_turn(t: Turn) -> Turn:
         "provider": t.get("provider") or "",
         "ts": t.get("ts") if isinstance(t.get("ts"), (int, float)) else 0.0,
     }
+    thought = t.get("thought")
+    if isinstance(thought, str):
+        copied["thought"] = thought
+    return copied
 
 
 def _turn_chars(t) -> int:
-    total = len(t.get("text") or "")
+    total = len(t.get("text") or "") + len(t.get("thought") or "")
     for a in t.get("actions") or []:
         total += len(a.get("args") or "") + len(a.get("result") or "")
     return total
@@ -244,7 +252,13 @@ def trim(conv, k: int = 12, budget_chars: int = 0, full: bool = False) -> Conver
 def _scan_forbidden(obj: Any, path: str, problems: List[str]) -> None:
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k in FORBIDDEN_KEYS:
+            is_assistant_thought = (
+                k == "thought"
+                and path.startswith(".turns[")
+                and path.count(".") == 1
+                and obj.get("role") == "assistant"
+            )
+            if k in FORBIDDEN_KEYS and not is_assistant_thought:
                 problems.append(f"{path}: forbidden key {k!r}")
             _scan_forbidden(v, f"{path}.{k}", problems)
     elif isinstance(obj, (list, tuple)):
@@ -276,8 +290,12 @@ def validate(conv) -> List[str]:
         if isinstance(ts, bool) or not isinstance(ts, (int, float)):
             problems.append(f"turn {i}: non-float ts {ts!r}")
         for key in FORBIDDEN_KEYS:
+            if key == "thought" and t.get("role") == "assistant":
+                continue
             if key in t:
                 problems.append(f"turn {i}: forbidden key {key!r}")
+        if "thought" in t and not isinstance(t.get("thought"), str):
+            problems.append(f"turn {i}: thought must be a string")
     _scan_forbidden(conv, "", problems)
     return problems
 
@@ -338,8 +356,6 @@ def from_manifest(thread_id: str, *, k: int = 12, budget_chars: int = 0, full: b
                 "ts": norm_ts(ev.ts),
             })
         if ev.role == "assistant":
-            if btype == "thinking":
-                continue
             if cur_assistant is None:
                 cur_assistant = {
                     "role": "assistant",
@@ -352,6 +368,11 @@ def from_manifest(thread_id: str, *, k: int = 12, budget_chars: int = 0, full: b
                     "ts": norm_ts(ev.ts),
                 }
                 turns.append(cur_assistant)
+            if btype == "thinking":
+                thought = str(blk.get("text") or blk.get("thought") or "")
+                if thought:
+                    prior = str(cur_assistant.get("thought") or "")
+                    cur_assistant["thought"] = f"{prior}\n{thought}" if prior else thought
             if btype == "text":
                 txt = str(blk.get("text") or "")
                 if cur_assistant["text"]:
