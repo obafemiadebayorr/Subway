@@ -405,6 +405,15 @@ def _build_threads_payload(
                 _child_threads_by_parent().get(str(_row.get("thread_id") or ""))
             if _kids:
                 _row["child_threads"] = _kids
+    # Chats whose provider was uninstalled stay readable; the row says so.
+    with contextlib.suppress(Exception):
+        from providers import registry as _registry
+        _gone = {str(p.get("id") or "").lower() for p in _registry.providers()
+                 if p.get("kind") == "catalog" and not p.get("installed")}
+        if _gone:
+            for _row in thread_items:
+                if str(_row.get("source") or "").lower() in _gone:
+                    _row["uninstalled"] = True
     if project_filter:
         thread_items = [t for t in thread_items if str(t.get("project") or "") == project_filter]
     if open_only:

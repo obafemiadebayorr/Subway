@@ -46,6 +46,10 @@ To rebuild and install the latest local extension build into detected editors:
 subway update-extension
 ```
 
+### The server
+
+This extension is the HUD front-end; the HUD itself runs on a small local Python server that is the shared backend for every Subway front-end (this editor, the desktop app, terminals and the CLI). The extension does **not** bundle the server — it starts one for you when you open the HUD, trying the repo `server.py` (dev checkout), then a `subway` command on PATH, then `npx -y @obafemi_adebayorr/subway`, then `python -m server`. So the one-time requirement is Python 3 (for an installed `subway`) or Node (so `npx` can fetch it). If none is found the HUD shows "Subway runs on the machine with your code" with a Start button; you can also run **Subway: Run / Restart Server** from the Command Palette.
+
 ## Usage
 
 1. Start or connect Subway.

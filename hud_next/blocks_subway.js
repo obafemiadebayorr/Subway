@@ -1594,10 +1594,12 @@
     const toModel = firstText(block.to_model);
     const method = firstText(block.method, block.mode);
     const failed = block.ok === false || firstText(block.status) === "failed";
+    const crossProvider = Boolean(fromProvider && toProvider && fromProvider !== toProvider);
     const node = railCard(rawType, { live: false, extra: ["blk-frame", "blk-handoff"] });
     setStandardAttrs(node, ev, rawType, firstText(block.title, "Handoff"));
     node.dataset.fromProvider = fromProvider;
     node.dataset.toProvider = toProvider;
+    if (crossProvider) node.dataset.crossProvider = "true";
     if (method) node.dataset.method = method;
 
     const fromLabel = fromProvider && fromModel ? `${fromProvider}/${fromModel}` : fromProvider || "unknown";
@@ -1657,6 +1659,13 @@
         folded.setAttribute("aria-expanded", String(open));
       });
     }
+    // A cross-provider hop settles like a model switch: one joined pill, no second
+    // "Handed over to …" line. The folded summary stays in the DOM for assistive
+    // tech and tests, but the joined pill below is the visible toggle. Failures keep
+    // the folded line because it is the only visible explanation of what went wrong.
+    if (crossProvider && !failed && folded.style && typeof folded.style.setProperty === "function") {
+      folded.style.setProperty("display", "none", "important");
+    }
     node.appendChild(folded);
 
     if (!failed) {
@@ -1668,6 +1677,30 @@
       who.appendChild(el("span", null, toModel && toProvider ? ` from ${toProvider} joined` : " joined"));
       joined.appendChild(who);
       joined.appendChild(el("span", ["blk-handoff-rule"]));
+      if (crossProvider) {
+        // The pill is the summary; clicking it unveils the full handoff card.
+        joined.dataset.toggle = "true";
+        if (joined.setAttribute) {
+          joined.setAttribute("role", "button");
+          joined.setAttribute("tabindex", "0");
+          joined.setAttribute("aria-expanded", "false");
+          joined.setAttribute("aria-label", `${agentName}${toProvider ? ` from ${toProvider}` : ""} joined. Show handoff details`);
+        }
+        if (joined.style) joined.style.cursor = "pointer";
+        const toggle = () => {
+          const open = node.dataset.open !== "true";
+          node.dataset.open = open ? "true" : "false";
+          if (joined.setAttribute) joined.setAttribute("aria-expanded", String(open));
+        };
+        if (typeof joined.addEventListener === "function") {
+          joined.addEventListener("click", toggle);
+          joined.addEventListener("keydown", (e) => {
+            if (!e || (e.key !== "Enter" && e.key !== " " && e.key !== "Spacebar")) return;
+            if (typeof e.preventDefault === "function") e.preventDefault();
+            toggle();
+          });
+        }
+      }
       node.appendChild(joined);
     }
 

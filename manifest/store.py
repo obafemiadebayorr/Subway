@@ -1,6 +1,7 @@
 from __future__ import annotations
 import json
 import os
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -572,6 +573,15 @@ _PAIR_WINDOW_S = 30 * 60
 _HUD_PAIR_WINDOW_S = 2 * 60
 
 
+_LEADING_NOTICE_RE = re.compile(
+    r"^(?:"
+    r"\[The user reverted this conversation\.[^\n]*?available in the HUD\.\]\s*"
+    r"|\[Subway:[^\]]*\]\s*"
+    r")+",
+    re.IGNORECASE,
+)
+
+
 def _user_text_value(event: ManifestEvent | Mapping[str, Any]) -> str | None:
     """Return the whitespace-normalised text of a user text event, or None."""
     if isinstance(event, Mapping):
@@ -585,6 +595,9 @@ def _user_text_value(event: ManifestEvent | Mapping[str, Any]) -> str | None:
     text = block.get("text")
     if not isinstance(text, str) or not text.strip():
         return None
+    text = _LEADING_NOTICE_RE.sub("", text.lstrip())
+    if not text.strip():
+        return None
     return " ".join(text.split())
 
 
@@ -592,6 +605,12 @@ def _user_pair_key(event: ManifestEvent | Mapping[str, Any]) -> tuple[str, str] 
     """Return a pairing key for a user text or user attachment event, or None."""
     text = _user_text_value(event)
     if text is not None:
+        # Unwrap Subway away-delta / primer handoff envelopes so the provider's echoed
+        # `[SUBWAY CONTEXT] ... User message: <msg>` pairs & hides behind the clean HUD bubble.
+        if text.startswith("[SUBWAY") and "User message:" in text:
+            tail = text.rsplit("User message:", 1)[1].strip()
+            if tail:
+                text = tail
         return ("text", text)
     if isinstance(event, Mapping):
         role = event.get("role")
@@ -772,12 +791,67 @@ def append_event(
                 ev.meta["pairs"] = best.id
                 ev.meta["hidden"] = True
 
+        # Pair duplicate assistant text events from file readers against live-streamed
+        # finals (e.g. stream_tee + .pb/.jsonl reader), same-turn stream+result doubles,
+        # or transplanted cross-provider echoes. Never folds across a new user turn.
+        if (
+            not getattr(ev, "hidden", False)
+            and str(getattr(ev, "role", "") or "").lower() == "assistant"
+            and isinstance(ev.block, Mapping)
+            and str(ev.block.get("type") or "").lower() == "text"
+        ):
+            _atxt = str(ev.block.get("text") or "").strip()
+            _aorig = str(getattr(ev, "origin", "") or "").lower()
+            if _atxt:
+                _recent_a = _recent_events(manifest_path)
+                _aprov = str(getattr(ev, "provider", "") or "").lower()
+                _ats = _event_ts(ev) or time.time()
+                _saw_handoff = any(
+                    isinstance(getattr(p, "block", None), Mapping)
+                    and str(p.block.get("type") or "").lower() == "handoff"
+                    for p in _recent_a[-12:]
+                )
+                _saw_user_between = False
+                for prior in reversed(_recent_a[-20:]):
+                    if getattr(prior, "hidden", False):
+                        continue
+                    prole = str(getattr(prior, "role", "") or "").lower()
+                    if prole == "user":
+                        _saw_user_between = True
+                        continue
+                    if prole != "assistant":
+                        continue
+                    pblk = getattr(prior, "block", None)
+                    if not isinstance(pblk, Mapping) or str(pblk.get("type") or "").lower() != "text":
+                        continue
+                    if str(pblk.get("text") or "").strip() != _atxt:
+                        continue
+                    porig = str(getattr(prior, "origin", "") or "").lower()
+                    pprov = str(getattr(prior, "provider", "") or "").lower()
+                    pts = _event_ts(prior) or 0.0
+                    is_same_turn_dup = (not _saw_user_between and abs(_ats - pts) <= 180.0 and (
+                        (_aorig not in ("live", "hud") and porig == "live")
+                        or (pprov == _aprov and abs(_ats - pts) <= 30.0)
+                    ))
+                    is_transplant_echo = (_saw_handoff and _aorig not in ("live", "hud") and pprov and _aprov and pprov != _aprov)
+                    if is_same_turn_dup or is_transplant_echo:
+                        ev.pairs = prior.id
+                        ev.hidden = True
+                        if not isinstance(ev.meta, dict):
+                            ev.meta = {}
+                        ev.meta["pairs"] = prior.id
+                        ev.meta["hidden"] = True
+                        break
+
         scrub_envelope(ev)
 
-        if isinstance(ev.block, Mapping):
+        if isinstance(ev.block, Mapping) or isinstance(ev.meta, Mapping):
             from manifest.blobs import offload_block_payloads
 
-            ev.block = offload_block_payloads(thread, ev.block, base_dir=base_dir)
+            if isinstance(ev.block, Mapping):
+                ev.block = offload_block_payloads(thread, ev.block, base_dir=base_dir)
+            if isinstance(ev.meta, Mapping) and ev.meta:
+                ev.meta = offload_block_payloads(thread, ev.meta, base_dir=base_dir)
 
         line_str = to_json(ev)
         if not line_str.startswith("{"):
@@ -926,6 +1000,153 @@ def reset_thread(thread: str, *, keep=None, base_dir: str | None = None) -> int:
     for ev in kept:
         append_event(thread, ev, base_dir=base_dir)
     return len(kept)
+
+
+# Resequence throttle: a full manifest rewrite costs O(file size), and triggers
+# (out-of-order appends, segment mirrors) can fire on every ingest for busy
+# aggregate threads.  Skip the pass when one ran recently; the interval grows
+# with manifest size so a 300MB+ thread is not rewritten every few seconds.
+_RESEQ_BASE_INTERVAL_S = 30.0
+_RESEQ_BYTES_PER_INTERVAL_S = 500_000.0
+_RESEQ_MAX_INTERVAL_S = 900.0
+
+
+def _reseq_interval_s(size: int) -> float:
+    return min(_RESEQ_MAX_INTERVAL_S,
+               _RESEQ_BASE_INTERVAL_S + size / _RESEQ_BYTES_PER_INTERVAL_S)
+
+
+def resequences_thread(thread: str, base_dir: str | None = None, *, force: bool = False) -> int:
+    """Rewrite manifest.jsonl ordered by event time, renumbering seq from 1.
+
+    Append-only seqs cannot express "this old event belongs back in the middle",
+    which is what reader-version resets, segment mirrors and backlog ingests
+    produce.  This pass merges everything back into (ts, file-order) sequence.
+    Runs under ``thread_lock`` so no append can interleave with the rewrite;
+    readers see either the old or the new file because the replace is atomic.
+    Throttled per thread (``.reseq_ts`` stamp, interval scaled by file size);
+    pass ``force=True`` for correctness-critical callers (reader re-ingest).
+    Returns the number of events rewritten, or 0 when there was nothing to do
+    or the throttle skipped the pass.
+    """
+    with thread_lock(thread, base_dir=base_dir):
+        tdir = get_thread_dir(thread, base_dir=base_dir)
+        manifest_path = os.path.join(tdir, "manifest.jsonl")
+        if not os.path.exists(manifest_path) or os.path.getsize(manifest_path) <= 0:
+            return 0
+
+        stamp_path = os.path.join(tdir, ".reseq_ts")
+
+        def _stamp() -> None:
+            try:
+                with open(stamp_path, "w", encoding="utf-8") as sf:
+                    sf.write(str(time.time()))
+            except OSError:
+                pass
+
+        if not force:
+            try:
+                interval = _reseq_interval_s(os.path.getsize(manifest_path))
+                with open(stamp_path, "r", encoding="utf-8") as sf:
+                    last = float(sf.read().strip() or 0)
+            except (OSError, ValueError):
+                last = 0.0
+            if last and time.time() - last < interval:
+                return 0
+
+        events = read_events(thread, base_dir=base_dir)
+        if len(events) < 2:
+            return 0
+
+        # Effective timestamp: forward-fill missing ts so ts-less meta events
+        # stay with the run they belong to instead of jumping to an edge.
+        keyed: list[tuple[float, int, ManifestEvent]] = []
+        last_ts = 0.0
+        for idx, ev in enumerate(events):
+            ts = _event_ts(ev)
+            if ts is not None:
+                last_ts = ts
+            keyed.append((last_ts, idx, ev))
+        # Stable sort: equal timestamps keep manifest order.
+        keyed.sort(key=lambda k: (k[0], k[1]))
+        ordered = [ev for _, _, ev in keyed]
+        if all(old.seq == new_seq for old, new_seq in zip(events, range(1, len(events) + 1))):
+            # Already 1..N in order AND same sequence as before? seq equality alone
+            # is not enough - the sort may still have moved events. Compare ids.
+            if [getattr(e, "id", None) for e in events] == [getattr(e, "id", None) for e in ordered]:
+                _stamp()
+                return 0
+
+        tmp_path = manifest_path + ".reseq.tmp"
+        ids_tmp = _ids_path(manifest_path) + ".reseq.tmp"
+        idx_path = os.path.join(tdir, "manifest.idx")
+        idx_tmp = idx_path + ".reseq.tmp"
+        id_offsets: dict[str, int] = {}
+        seq_by_id: dict[str, int] = {}
+        idx_lines: list[str] = []
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                for new_seq, ev in enumerate(ordered, start=1):
+                    off = f.tell()
+                    ev.seq = new_seq
+                    ev.thread = thread
+                    line = to_json(ev)
+                    if not line.startswith("{"):
+                        raise ValueError(f"refusing to rewrite non-object manifest line: {line[:40]!r}")
+                    f.write(line + "\n")
+                    eid = getattr(ev, "id", None)
+                    if isinstance(eid, str) and eid:
+                        id_offsets[eid] = off
+                        seq_by_id[eid] = new_seq
+                    idx_lines.append('{"seq":%d,"offset":%d}\n' % (new_seq, off))
+                f.flush()
+                os.fsync(f.fileno())
+            with open(ids_tmp, "w", encoding="utf-8") as f:
+                for eid, off in sorted(id_offsets.items(), key=lambda kv: kv[1]):
+                    f.write(f"{off}\t{seq_by_id.get(eid, 0)}\t{eid}\n")
+            with open(idx_tmp, "w", encoding="utf-8") as f:
+                f.write("".join(idx_lines))
+            os.replace(tmp_path, manifest_path)
+            os.replace(ids_tmp, _ids_path(manifest_path))
+            os.replace(idx_tmp, idx_path)
+        except BaseException:
+            for p in (tmp_path, ids_tmp, idx_tmp):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            raise
+
+        abs_manifest_path = os.path.abspath(manifest_path)
+        key = abs_manifest_path
+        with _LOG_CACHE_LOCK:
+            _LOG_CACHE.pop(abs_manifest_path, None)
+        with _HEAD_LOCK:
+            h = _HEAD_STATE.get(key)
+            if h is not None:
+                h["head"] = len(ordered)
+                h["flushed"] = len(ordered)
+                h["pending"] = 0
+        try:
+            from manifest.index import clear_index_cache
+            clear_index_cache()
+        except Exception:
+            pass
+        try:
+            from manifest.state import load_state, save_state
+            st = load_state(thread, base_dir=base_dir)
+            st["head_seq"] = len(ordered)
+            st["updated"] = time.time()
+            save_state(thread, st, base_dir=base_dir, durable=False)
+        except Exception:
+            pass
+        try:
+            from hud_server import live_relay as _lr
+            _lr.reset_thread_cursor(thread, len(ordered))
+        except Exception:
+            pass
+        _stamp()
+        return len(ordered)
 
 
 def flush_thread(thread: str, base_dir: str | None = None) -> bool:

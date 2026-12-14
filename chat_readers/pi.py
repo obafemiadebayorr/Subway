@@ -544,8 +544,50 @@ def _pi_meta_compute(path: str) -> Dict[str, Any]:
 
 
 def _is_worker_session(path: str) -> bool:
-    """Worker worktree sessions are temporary and are never listed as chats."""
-    return ".subway-worktrees-worker_" in os.path.basename(os.path.dirname(path))
+    """Worker worktree sessions are temporary and are never listed as chats.
+
+    ~/.subway-context is a symlink to ~/.subway, so the cwd slug shows up spelled
+    both ways; match the worktrees-worker_<id> tail either spelling produces.
+    """
+    slug = os.path.basename(os.path.dirname(path))
+    return ".subway-worktrees-worker_" in slug or ".subway-context-worktrees-worker_" in slug
+
+
+_PI_WORKER_IDS_CACHE: Dict[str, Any] = {"ids": None, "ts": 0.0}
+_PI_WORKER_IDS_TTL = 120.0
+
+
+def _pi_worker_session_ids() -> set:
+    """Session ids of pi-provider Subway workers: a worker run's transcript is not a chat.
+
+    Workers and interactive chats share the same session root (~/.subway-context/pi is a
+    real pi agent dir), so the path alone cannot tell them apart; the worker registry can.
+    """
+    now = time.time()
+    workers_dir = os.path.join(getattr(_s, "SUBWAY_DIR", ""), "workers")
+    cached = _PI_WORKER_IDS_CACHE.get("ids")
+    if (cached is not None and _PI_WORKER_IDS_CACHE.get("dir") == workers_dir
+            and now - float(_PI_WORKER_IDS_CACHE.get("ts") or 0.0) < _PI_WORKER_IDS_TTL):
+        return cached
+    ids: set = set()
+    for wdir in (workers_dir, os.path.join(workers_dir, "archive")):
+        for path in glob.glob(os.path.join(wdir, "worker_*.json")):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            if '"provider": "pi"' not in raw and '"provider":"pi"' not in raw:
+                continue
+            try:
+                meta = json.loads(raw)
+            except ValueError:
+                continue
+            conv = str((meta or {}).get("conversation") or "").strip()
+            if conv:
+                ids.add(conv)
+    _PI_WORKER_IDS_CACHE["ids"], _PI_WORKER_IDS_CACHE["ts"], _PI_WORKER_IDS_CACHE["dir"] = ids, now, workers_dir
+    return ids
 
 
 def _hud_pi_sessions() -> set:
@@ -566,8 +608,7 @@ def pi_list(include_subagents: bool = False) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     seen_ids: set = set()
     thread_ids = _pi_thread_conversations()
-    hud_ids = _hud_pi_sessions()
-    sub_root = _pi_worker_sessions_root()
+    worker_ids = _pi_worker_session_ids()
     paths = list(pi_files(include_subagents))
     paths += glob.glob(os.path.join(_pi_worker_sessions_root(), "**", "*.jsonl"), recursive=True)
     for path in paths:
@@ -581,9 +622,11 @@ def pi_list(include_subagents: bool = False) -> List[Dict[str, Any]]:
         sid = str(meta.get("id") or "")
         if sid in seen_ids:
             continue
-        if sid not in thread_ids and (_is_worker_session(path) or (
-                path.startswith(sub_root) and not (sid.startswith("subway-") or sid in hud_ids))):
-            continue  # Subway's pi root holds worker runs; only HUD-made chats and threads are chats
+        # ~./subway-context/pi/sessions is a real pi agent dir: interactive chats live
+        # next to worker runs there, so only registered worker sessions and worker
+        # worktree paths are hidden - never the whole root.
+        if sid not in thread_ids and (sid in worker_ids or _is_worker_session(path)):
+            continue
         if meta.get("subagent") and not include_subagents:
             continue
         out.append(meta)

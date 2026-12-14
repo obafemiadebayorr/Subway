@@ -187,8 +187,8 @@ def _pi_reference_window(at: int, model: Optional[str] = None) -> int:
     for m in models:
         if not isinstance(m, dict):
             continue
-        ctx = m.get("context")
-        if isinstance(ctx, (int, float)) and ctx > best:
+        ctx = _parse_ctx_size(m.get("context")) or _parse_ctx_size(m.get("contextWindow"))
+        if ctx > best:
             best = int(ctx)
     return max(best, max(0, int(at)), _PI_COMPACT_DEFAULT_WINDOW)
 
@@ -255,18 +255,44 @@ def _sync_pi_autocompact(mode: str, at: int) -> str:
             ctx = _parse_ctx_size(m.get("context")) or _parse_ctx_size(m.get("contextWindow"))
             if not mid or ctx <= 0:
                 continue
+            prior = overrides.get(mid) if isinstance(overrides.get(mid), dict) else {}
+            prior_res = prior.get("reserveTokens")
+            stale_impossible = isinstance(prior_res, (int, float)) and prior_res >= ctx
             if ctx <= int(at):
                 # Subway's point sits above this model's window, so an override could only
-                # be 0 ("never compact") — worse than pi's own default. Leave it alone.
+                # be 0 ("never compact") — worse than pi's own default. Remove any impossible
+                # (>= ctx) or prior Subway-owned override so pi doesn't compact on turn 1.
+                if stale_impossible or (prior_res is not None and mid in our_overrides):
+                    rest = {k: v for k, v in prior.items() if k != "reserveTokens"}
+                    if rest:
+                        overrides[mid] = rest
+                    else:
+                        overrides.pop(mid, None)
+                    our_overrides.pop(mid, None)
                 continue
-            prior = overrides.get(mid) if isinstance(overrides.get(mid), dict) else {}
-            # Leave a value the user chose themselves alone.
-            if prior.get("reserveTokens") is not None and prior.get("reserveTokens") != our_overrides.get(mid):
+            # Leave a sane value the user chose themselves alone (models Subway never managed),
+            # but always update Subway-managed models and heal impossible reserveTokens >= ctx.
+            if prior_res is not None and mid not in our_overrides and not stale_impossible:
                 continue
             overrides[mid] = {**prior, "reserveTokens": ctx - int(at)}
             our_overrides[mid] = overrides[mid]["reserveTokens"]
+        known_ids = {str(m.get("id") or "").strip() for m in known if isinstance(m, dict)}
+        for mid in list(overrides.keys()):
+            if mid in known_ids:
+                continue
+            entry = overrides.get(mid)
+            res_v = entry.get("reserveTokens") if isinstance(entry, dict) else None
+            if isinstance(res_v, (int, float)) and (res_v == our_overrides.get(mid) or res_v >= 500_000):
+                rest = {k: v for k, v in entry.items() if k != "reserveTokens"}
+                if rest:
+                    overrides[mid] = rest
+                else:
+                    overrides.pop(mid, None)
+                our_overrides.pop(mid, None)
         if overrides:
             comp["modelOverrides"] = overrides
+        else:
+            comp.pop("modelOverrides", None)
         data["compaction"] = comp
         cfg["pi_autocompact_set"] = {"enabled": True, "reserveTokens": reserve, "at": at,
                                      "modelOverrides": our_overrides}
@@ -924,7 +950,18 @@ def _auto_split(session_id: Optional[str]) -> str:
     res = execute_compaction_split(sid, auto=True)
     saved = _load_split_plan(sid) or {}
     saved["era"] = era
-    _save_split_plan(str(saved.get("thread_id") or sid), saved)
+    tid = str(saved.get("thread_id") or sid)
+    _save_split_plan(tid, saved)
+    if res.get("spun") or res.get("continued"):
+        try:
+            from cli_tools.chats import _emit_split_manifest, _split_manifest_era
+            m_era = _split_manifest_era(tid)
+            hls = [h for h in (saved.get("highlights") or []) if isinstance(h, dict) and h.get("status") in ("spun", "continued")]
+            summary = str(res.get("index") or saved.get("compact_index_markdown") or "")
+            _emit_split_manifest(tid, m_era, m_era, "spun", highlights=hls, summary=summary)
+            _emit_split_manifest(tid, m_era, m_era + 1, "compacted", highlights=hls, summary=summary)
+        except Exception:
+            pass
     return str(res.get("index") or "") if (res.get("spun") or res.get("continued")) else ""
 
 
@@ -1091,10 +1128,22 @@ def compaction_notice(session_id: Optional[str] = None, prompt: str = "") -> Opt
             if isinstance(raw, list):
                 highlights = [h for h in raw if isinstance(h, dict)]
 
+    pct = (usage / window) * 100.0
+    level = 90 if pct >= 90 else (80 if pct >= 80 else (75 if (pct >= 75 and thresh_pct <= 75) else 60))
+    level = f"{level}|{usage // 100000}"  # Warn again for every 100K more, not only at window shares.
+    sid = session_id or _s._self_id() or "unknown-chat"
+    key = f"compaction_warning|{sid}|{level}"
+    now = time.time()
+    with _s._state_lock("pings"):
+        sent = _s._load_json("limit_pings.json")
+        if key in sent:
+            return None
+        sent[key] = now
+        _s._save_json("limit_pings.json", {k: v for k, v in sent.items() if now - v < 8 * 86400})
+
     # Auto mode: ask the client to compact for real, instead of only warning the model.
-    # Claude Code does it natively via autoCompactWindow; pi has no such threshold that
-    # Subway can rely on, so it gets an explicit request the wake extension turns into
-    # `/compact`. Deduped per session so a long chat is not asked on every turn.
+    # Runs AFTER the limit_pings dedupe gate so a long chat is not spammed with /compact
+    # on every turn.
     if mode == "auto":
         instructions = compact_focus_line()
         try:
@@ -1115,26 +1164,13 @@ def compaction_notice(session_id: Optional[str] = None, prompt: str = "") -> Opt
         except Exception:
             pass
 
-    pct = (usage / window) * 100.0
-    level = 90 if pct >= 90 else (80 if pct >= 80 else (75 if (pct >= 75 and thresh_pct <= 75) else 60))
-    level = f"{level}|{usage // 100000}"  # Warn again for every 100K more, not only at window shares.
-    sid = session_id or _s._self_id() or "unknown-chat"
-    key = f"compaction_warning|{sid}|{level}"
-    now = time.time()
-    with _s._state_lock("pings"):
-        sent = _s._load_json("limit_pings.json")
-        if key in sent:
-            return None
-        sent[key] = now
-        _s._save_json("limit_pings.json", {k: v for k, v in sent.items() if now - v < 8 * 86400})
-
     focus = _s.compact_focus_line()
     x_pct = int(round(pct))
     if highlights:
         ids = [str(h.get("id") or f"hl_{i + 1}") for i, h in enumerate(highlights)]
         msg = (f"This chat holds {usage // 1000:,}K tokens of context ({x_pct}% of its window), "
                f"re-read on every turn. It spans {len(highlights)} open highlights; a proposed split was saved "
-               f"(status=proposed). Call split_compaction(action='spin', highlight_ids={ids!r}) or pick in the "
+               f"(status=proposed). Call split_compaction(action='spin', ids={ids!r}) or pick in the "
                f"HUD, then compact into the index.")
         for hid, hl in zip(ids, highlights):
             title = str(hl.get("title") or hl.get("goal") or "").strip()
@@ -1589,6 +1625,11 @@ def _continuation_brief(tid: str, h: Dict[str, Any]) -> str:
     ])
 
 
+# Caps for a split's threads when the parent set none: a split never runs unbounded.
+SPLIT_DEFAULT_TOKENS = 300_000
+SPLIT_DEFAULT_SECONDS = 3600
+
+
 def execute_compaction_split(session_id: str, choose: Optional[List[str]] = None, track: str = "main",
                              auto: bool = False, continue_ids: Optional[List[str]] = None) -> Dict[str, Any]:
     """Turn chosen highlights into threads with lineage, budget and permission gates (R17 U8).
@@ -1610,9 +1651,12 @@ def execute_compaction_split(session_id: str, choose: Optional[List[str]] = None
     depth = (_st.thread_depth(parent_tid) + 1) if parent_tid else 0  # a main chat splits at lead fan-out
     link_parent = parent_tid or (tid if kind == "child" else "")  # children of a main chat point back at it
     cap = _lin.fanout_cap(depth)
-    budget = _lin.split_budget(int(snap.get("max_tokens") or 0), min(len(hls), cap)) or None
+    budget = _lin.split_budget(int(snap.get("max_tokens") or 0), min(len(hls), cap)) or SPLIT_DEFAULT_TOKENS
+    max_secs = snap.get("max_seconds") or SPLIT_DEFAULT_SECONDS
     mode = str(snap.get("permission_mode") or "")
-    perm = mode if mode in ("plan", "read-only", "readonly") else ""  # never looser than the parent; '' = user default
+    # Never looser than the parent: plan/read-only pass through, anything else runs at ask. An empty
+    # mode used to fall back to the user default (auto_approve), so a split worker ran unattended.
+    perm = mode if mode in ("plan", "read-only", "readonly") else "ask"
     spun: List[str] = []
     parked: List[str] = []
     continued: List[str] = []
@@ -1622,7 +1666,8 @@ def execute_compaction_split(session_id: str, choose: Optional[List[str]] = None
         if (h.get("id") in want_chat or (auto and h.get("open_questions"))) and not snap.get("private"):
             res = str(_st.t_spin_thread(name=str(h.get("slug") or h["id"]), brief=_continuation_brief(tid, h),
                                         provider=str(h.get("provider") or "auto"), parent_thread_id=link_parent or tid,
-                                        model=str(h.get("model") or ""), track=track, kind="independent"))
+                                        model=str(h.get("model") or ""), track=track, kind="independent",
+                                        permission_mode=perm, max_tokens=budget, max_seconds=max_secs))
             m = _re.search(r"thread_id:\s*(\S+)", res)
             if not m:
                 h["status"], h["disposition"] = "parked", res[:200]
@@ -1638,6 +1683,10 @@ def execute_compaction_split(session_id: str, choose: Optional[List[str]] = None
             why = "private chat: split by hand"
         if not why and len(spun) >= cap:
             why = f"fan-out cap {cap} at depth {depth}"
+        if not why and auto:
+            # Auto continues only topics with open questions (as continuation chats, above); a topic
+            # without one is finished or the parent's own work, not something to restart unasked.
+            why = "auto split continues open topics only; continue it by hand if it isn't done"
         if not why and h.get("open_questions") and mode == "ask":
             why = "open question needs you"
         if why:
@@ -1654,7 +1703,8 @@ def execute_compaction_split(session_id: str, choose: Optional[List[str]] = None
         ])
         res = str(_st.t_spin_thread(name=str(h.get("slug") or h["id"]), brief=brief, provider=str(h.get("provider") or "auto"),
                                     parent_thread_id=link_parent, permission_mode=perm, model=str(h.get("model") or ""),
-                                    max_tokens=budget, max_seconds=snap.get("max_seconds"), track=track, kind=kind))
+                                    max_tokens=budget, max_seconds=max_secs, track=track, kind=kind,
+                                    capabilities=["files:read", "files:write", "terminal:safe"]))
         m = _re.search(r"thread_id:\s*(\S+)", res)
         if not m:
             h["status"], h["disposition"] = "parked", res[:200]

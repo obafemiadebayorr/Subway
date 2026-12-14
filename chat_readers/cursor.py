@@ -133,6 +133,31 @@ def cursor_list(include_subagents: bool = False) -> List[Dict[str, Any]]:
             finally:
                 vcon.close()
 
+    # Grok Build is Cursor's successor and shares this reader: include its
+    # sessions (source "grok") so @cursor still finds the newer chats.
+    try:
+        from chat_readers.grok import grok_list as _grok_list
+
+        seen_ids = {str(c.get("id") or "") for c in out}
+        for entry in _grok_list(include_subagents):
+            eid = str(entry.get("id") or "")
+            if not eid or eid in seen_ids:
+                continue
+            seen_ids.add(eid)
+            out.append(entry)
+    except Exception:
+        pass
+
+    def _sort_ts(c: Dict[str, Any]) -> float:
+        fn = getattr(_s, "sort_key_ts", None)
+        if fn is not None:
+            try:
+                return float(fn(c.get("updated")))
+            except Exception:
+                pass
+        return 0.0
+
+    out.sort(key=_sort_ts, reverse=True)
     return out
 
 

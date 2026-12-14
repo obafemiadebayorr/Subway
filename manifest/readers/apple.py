@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from manifest.envelope import ManifestEvent, make_envelope
+from manifest.readers import is_transplanted
 
 PROVIDER_ID = Path(__file__).stem
 READER_VERSION = 1
@@ -90,6 +91,8 @@ def record_to_events(
     current_model: str = "",
 ) -> list[ManifestEvent]:
     events: list[ManifestEvent] = []
+    if is_transplanted(record):
+        return events
     base = _base_id(record, line_index)
     part = 0
 

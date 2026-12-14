@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from manifest.envelope import ManifestEvent, make_envelope
+from manifest.readers import is_transplanted
 
 PROVIDER_ID = Path(__file__).stem
 READER_VERSION = 1
@@ -74,6 +75,8 @@ def item_to_events(
     item_json = _parse_json(row.get("item_json"))
     if not isinstance(item_json, dict):
         item_json = {"raw": item_json} if item_json is not None else {}
+    if is_transplanted(row) or is_transplanted(item_json):
+        return []
     item_type = str(row.get("item_type") or item_json.get("type") or "")
     started = row.get("started_at_ms")
     completed = row.get("completed_at_ms")

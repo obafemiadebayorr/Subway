@@ -488,7 +488,7 @@ def run_concurrent(tasks: List[Dict[str, Any]], track: str = "main", auto_schedu
     group_id = f"conc_{uuid.uuid4().hex[:8]}"
     for i, t in enumerate(tasks):
         files = task_files_map[i]
-        role = t.get("role", "Worker")
+        role = str(t.get("role") or "").strip() or str(t.get("title") or "").strip() or "Worker"
         proj_dir = t.get("project_dir") or ""
         for f in files:
             # Lease each target file for the caller / group
@@ -506,16 +506,22 @@ def run_concurrent(tasks: List[Dict[str, Any]], track: str = "main", auto_schedu
         "depends_on", "after_worker", "wait_for", "after", "parent_task", "requires",
     }
     for i, t in enumerate(tasks):
-        role = t.get("role") or f"Worker #{i+1}"
+        role_raw = str(t.get("role") or "").strip()
+        title_raw = str(t.get("title") or "").strip()
+        role = role_raw or title_raw or f"Worker #{i+1}"
 
         # Build kwargs for t_spin_worker forwarding task parameters
         spin_kwargs: Dict[str, Any] = {k: v for k, v in t.items() if k not in drop_keys}
         spin_kwargs["role"] = role
+        if title_raw:
+            spin_kwargs["title"] = title_raw
+        else:
+            spin_kwargs.pop("title", None)
         spin_kwargs.setdefault("provider", "auto")
         spin_kwargs["track"] = track
         spin_kwargs.setdefault("isolate", True)
         if spin_kwargs.get("verify"):  # spin_worker has no verify=: a verified task is a one-unit chain
-            spin_kwargs["units"] = [{"title": role, "prompt": spin_kwargs.pop("prompt", ""), "verify": spin_kwargs.pop("verify"),
+            spin_kwargs["units"] = [{"title": title_raw or role, "prompt": spin_kwargs.pop("prompt", ""), "verify": spin_kwargs.pop("verify"),
                                      **({"code": spin_kwargs.pop("code")} if spin_kwargs.get("code") else {})}]
         spin_kwargs.pop("verify", None)
 

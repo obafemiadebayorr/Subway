@@ -144,12 +144,18 @@ def supervise_worker(worker_id: str) -> int:
     deadline = time.time() + limit if limit else None
     is_pi = meta.get("provider") == "pi"
     is_cursor = meta.get("provider") == "cursor"
+    is_codex = meta.get("provider") == "codex"
+    is_qwen = meta.get("provider") == "qwen"
+    is_kiro = meta.get("provider") == "kiro"
+    is_kimi = meta.get("provider") == "kimi"
+    is_vibe = meta.get("provider") == "vibe"
     is_apple = meta.get("provider") == "apple"
     is_agy = meta.get("provider") == "antigravity"
     is_claude = meta.get("provider") == "claude"
     is_copilot = meta.get("provider") == "copilot"
     is_local = meta.get("provider") == "local"
     cmd = list(meta["cmd"])
+    is_grok = is_cursor and bool(cmd) and os.path.basename(cmd[0]).lower().startswith("grok")
     is_acp = meta.get("provider") in ("opencode", "local") or (
         meta.get("provider") == "copilot" and "--acp" in cmd
     )
@@ -517,7 +523,7 @@ def supervise_worker(worker_id: str) -> int:
                 )
                 stderr_thread.start()
 
-                if is_agy or is_claude or is_acp or is_copilot or is_pi or is_cursor or is_apple:
+                if is_agy or is_claude or is_acp or is_copilot or is_pi or is_cursor or is_codex or is_qwen or is_kiro or is_kimi or is_vibe or is_apple:
                     run["spent"] = max(run.get("spent", 0), sum(meta.get("usage", {}).get(k, 0) for k in ("input", "output")))
                     run["cap"], run["on_cap"] = turn_cap or int(budget.get("max_tokens") or 0), budget_stop
                     run["max_tool_calls"] = int(budget.get("max_tool_calls") or 0)
@@ -537,8 +543,20 @@ def supervise_worker(worker_id: str) -> int:
                     else:
                         if is_pi:
                             target_pump = _s._pump_pi
+                        elif is_grok:
+                            target_pump = _s._pump_grok
                         elif is_cursor:
                             target_pump = _s._pump_cursor
+                        elif is_codex:
+                            target_pump = _s._pump_codex
+                        elif is_qwen:
+                            target_pump = _s._pump_qwen
+                        elif is_kiro:
+                            target_pump = _s._pump_kiro
+                        elif is_kimi:
+                            target_pump = _s._pump_kimi
+                        elif is_vibe:
+                            target_pump = _s._pump_vibe
                         elif is_apple:
                             target_pump = _s._pump_apple
                         elif is_agy:

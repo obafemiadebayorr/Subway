@@ -1,5 +1,9 @@
 {
   "id": "antigravity",
+  "warm_wake": {
+    "driver": "antigravity_ade_wake",
+    "method": "connectrpc"
+  },
   "store": {
     "kind": "sqlite",
     "path": [

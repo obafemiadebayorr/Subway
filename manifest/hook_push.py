@@ -82,11 +82,24 @@ def _ingest_and_notify(provider: str, path: str, session_id: str, live_mod: Any,
     appended = int(ingest.ingest_path(path, provider=provider,
                                       thread=(session_id if thread == "" else thread),
                                       base_dir=base_dir) or 0)
+    # Wake the HUD on the session's own thread AND its conversation root: a
+    # segment's rows are routed straight into the root by ingest, so a notice
+    # naming only the segment would leave the root's live stream asleep.
+    notice_threads = {session_id}
     try:
-        live_mod.LiveWriter(thread=session_id, provider=provider).commit([])
+        from transplant import engine as _eng
+
+        _root, _rec = _eng.conversation_for(session_id, provider)
+        if _root:
+            notice_threads.add(str(_root))
     except Exception:
         pass
-    if True:  # even with nothing new here: another path may have ingested the rows first
+    if appended > 0:
+        for _t in notice_threads:
+            try:
+                live_mod.LiveWriter(thread=_t, provider=provider).commit([])
+            except Exception:
+                pass
         try:  # a switched conversation also shows this session's events in its first chat
             from manifest.segment_mirror import mirror_segment
 

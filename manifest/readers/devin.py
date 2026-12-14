@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from manifest.envelope import ManifestEvent, make_envelope
+from manifest.readers import is_transplanted
 
 PROVIDER_ID: str = Path(__file__).stem
 READER_VERSION = 2
@@ -66,6 +67,8 @@ def _call_parts(call: Mapping[str, Any], idx: int) -> tuple[str, str, Any]:
 
 def message_to_events(msg: Mapping[str, Any], *, session: str, ts: float, node_meta: Any = None,
                       model: str = "", era: int = 0, provider: str = PROVIDER_ID) -> list[ManifestEvent]:
+    if is_transplanted(msg):
+        return []
     role = str(msg.get("role") or "")
     mid = str(msg.get("message_id") or "")
     meta = msg.get("metadata") if isinstance(msg.get("metadata"), Mapping) else {}

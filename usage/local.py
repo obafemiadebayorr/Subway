@@ -396,7 +396,7 @@ def _sampler_loop() -> None:
 
 def load_quotas(refresh: bool = True) -> Dict[str, Any]:
     """Usage across every detected client, from each tool's own source."""
-    providers = _s.discover_connected_providers(refresh)
+    providers = _s.discover_connected_providers(refresh, used_only=True)
     return {"providers": providers,
             "sources": {k: dict(v) for k, v in _s._usage.items()},
             "updated_at": _dt.datetime.now().astimezone().isoformat()}

@@ -1,14 +1,36 @@
 {
   "stream_flags": {
-    "pi": ["--mode", "json"],
-    "claude": ["--output-format", "stream-json", "--include-partial-messages", "--verbose"],
-    "opencode": ["--format", "json"],
-    "local": ["--format", "json"],
+    "pi": [
+      "--mode",
+      "json"
+    ],
+    "claude": [
+      "--output-format",
+      "stream-json",
+      "--include-partial-messages",
+      "--verbose"
+    ],
+    "opencode": [
+      "--format",
+      "json"
+    ],
+    "local": [
+      "--format",
+      "json"
+    ],
     "antigravity": [],
     "copilot": [],
     "codex": [],
-    "cursor": ["--output-format", "stream-json", "--stream-partial-output"],
-    "devin": []
+    "cursor": [
+      "--output-format",
+      "stream-json",
+      "--stream-partial-output"
+    ],
+    "devin": [],
+    "kimi": [],
+    "qwen": [],
+    "kiro": [],
+    "vibe": []
   },
   "stream_kind": {
     "pi": "event_delta",
@@ -19,15 +41,41 @@
     "copilot": "message_delta",
     "codex": "item_text",
     "cursor": "partial_messages",
-    "devin": "plain_text"
+    "devin": "plain_text",
+    "kimi": "cli_stream",
+    "qwen": "cli_stream",
+    "kiro": "cli_stream",
+    "vibe": "cli_stream"
   },
   "db_sig": {
     "opencode": {
-      "dir": ["{xdg_data}", "opencode"],
-      "names": ["opencode.db", "opencode.sqlite", "opencode.sqlite3", "db.sqlite", "opencode"]
+      "dir": [
+        "{xdg_data}",
+        "opencode"
+      ],
+      "names": [
+        "opencode.db",
+        "opencode.sqlite",
+        "opencode.sqlite3",
+        "db.sqlite",
+        "opencode"
+      ]
     }
   },
-  "streaming_ids": ["pi", "claude", "opencode", "local", "antigravity", "copilot", "codex", "cursor"],
+  "streaming_ids": [
+    "pi",
+    "claude",
+    "opencode",
+    "local",
+    "antigravity",
+    "copilot",
+    "codex",
+    "cursor",
+    "kimi",
+    "qwen",
+    "kiro",
+    "vibe"
+  ],
   "cli_noise_re": "^(pi-deep: using subway config\\b.*|Warning: No project session found with id .*)$",
   "live_adapter": {
     "cursor": "tool_call_events",

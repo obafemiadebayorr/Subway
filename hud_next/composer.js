@@ -26,7 +26,11 @@ const PSTYLE={
  devin:{label:"Devin",c:"#4B5563",src:"icons/devin.svg"},
  cursor:{label:"Cursor",c:"#111111",src:"icons/cursor_light.svg"},
  codex:{label:"Codex",c:"#10A37F",src:"icons/codex.svg"},
- apple:{label:"Apple (on-device)",c:"#6E6E73",src:"icons/apple.svg"}};
+ apple:{label:"Apple (on-device)",c:"#6E6E73",src:"icons/apple.svg"},
+ kimi:{label:"Kimi Code",c:"#1F6FEB"},
+ qwen:{label:"Qwen Code",c:"#615CED"},
+ kiro:{label:"Kiro",c:"#FF9900"},
+ vibe:{label:"Vibe",c:"#FA520F"}};
 window.SubwayProviderStyle=PSTYLE; /* chat avatars and spawn badges read the same logos */
 let PROVIDERS=[];
 let LADDER=["none","minimal","low","medium","high","xhigh","max"];
@@ -90,13 +94,17 @@ const dot=c=>h("i",{class:"bul",style:`background:${c}`});
 const PICON={opencode:"icons/opencode.svg",antigravity:"icons/antigravity.svg",local:"icons/ollama_light.svg",copilot:"icons/copilot.svg",claude:"icons/claude-ai-icon.svg",pi:"icons/pi.png",devin:"icons/devin.svg",cursor:"icons/cursor_light.svg",codex:"icons/codex.svg",apple:"icons/apple.svg"};
 const pmark=p=>PICON[p.id]?h("img",{class:"cmp-pic",src:PICON[p.id],alt:"",width:16,height:16,draggable:"false"}):dot(p.c);
 CI.plug='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2v5M15 2v5M6 7h12v4a6 6 0 0 1-12 0zM12 17v5"/></svg>';
+CI.mic='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1M12 18v4"/></svg>';
+CI.play='<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z"/></svg>';
+CI.pause='<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
 let APPS=[],SKILLS=[];
-const appsIcs=h("div",{class:"cmp-apps-ics"});
+const appsLbl=h("span",{class:"cmp-lbl"},"Connect apps");
 function loadApps(force){
   const qs=(st.station&&st.station!=="here")?`?station=${encodeURIComponent(st.station)}`:"";
   fetch(`/api/apps${qs}`,{cache:"no-store"}).then(r=>r.ok?r.json():null).then(d=>{
     APPS=((d&&(d.apps||(d.data&&d.data.apps)))||[]);
-    appsIcs.replaceChildren(...APPS.filter(a=>a&&a.icon).slice(0,6).map(a=>h("img",{src:a.icon,alt:a.name||a.id,title:`${a.name||a.id}: ${(a.status||"").replace(/_/g," ")}`,width:18,height:18,draggable:"false"})));
+    {const on=APPS.filter(a=>a&&a.status==="connected");appsLbl.textContent=on.length?`Apps · ${on.length}`:"Connect apps";
+     const ab=appsLbl.closest("button");if(ab)ab.title=on.length?`Apps: ${on.map(a=>a.name||a.id).join(", ")}`:"Connect apps";}
     if(typeof renderAll==="function")renderAll();
   }).catch(()=>{});}
 function loadSkills(){window.SubwayChat?.skills?.().then(r=>{SKILLS=((r&&r.ok&&r.data&&r.data.skills)||[]).filter(k=>k&&k.name&&k.installed!==false&&!k.subway);}).catch(()=>{});}
@@ -169,6 +177,8 @@ const ta=h("textarea",{id:"cmpText",rows:"1","aria-label":"Message","aria-autoco
 const fileIn=h("input",{type:"file",multiple:true,hidden:true,on:{change:e=>{addFiles(e.target.files);e.target.value="";}}});
 const plusBtn=h("button",{class:"cmp-icon",type:"button","aria-label":"Attach files and code packets",title:"Attach files, or drop or paste them"},ico("plus"));
 const plusDd=pop(plusBtn,buildPlus);
+const stashBtn=h("button",{class:"cmp-icon",type:"button","aria-label":"Mat-trans stash","title":"Mat-trans — stash composer text and bring it back"},ico("lightning"));
+const stashDd=pop(stashBtn,buildStash);
 const stBtn=h("button",{class:"cmp-chipbtn",type:"button",title:"Which station runs it"});const stDd=pop(stBtn,buildStations,{wide:true});
 const laneBtn=h("button",{class:"cmp-chipbtn",type:"button",title:"Which release lane runs it"});const laneDd=pop(laneBtn,buildLanes,{wide:true});laneDd.el.hidden=true;
 const provBtn=h("button",{class:"cmp-chipbtn",type:"button"});const provDd=pop(provBtn,buildProviders,{wide:true});
@@ -177,10 +187,35 @@ const effortBtn=h("button",{class:"cmp-chipbtn",type:"button"});const effortDd=p
 const clockBtn=h("button",{class:"cmp-chipbtn",type:"button",title:"When it runs: a time or a trigger"});const clockDd=pop(clockBtn,buildClock,{align:"end"});clockDd.el.querySelector(".cmp-pmenu").classList.add("sched");
 const modeBtn=h("button",{class:"cmp-chipbtn",type:"button",title:"Delegation mode"});const modeDd=pop(modeBtn,buildMode,{align:"end"});
 const sendBtn=h("button",{class:"cmp-send",type:"button",on:{click:()=>(st.responding||busy(laneOf()))&&!canSend()?stop():submit(false)}});
-const appsBtn=h("button",{type:"button",class:"cmp-apps-go",title:"Connect apps"},ico("plug"),h("span",{class:"cmp-lbl"},"Connect apps"));
+/* Voice note: record -> attach (uploads like any file) -> play back from the tray. Emits mp:voice-note for multiplayer. */
+const VOICE=window.SubwayVoice||null;const voiceViz=VOICE?VOICE.visualizer({size:"sm",bars:7}):null;
+const voiceT=h("span",{class:"cmp-voice-t"});
+const micBtn=h("button",{type:"button",class:"cmp-mic","aria-pressed":"false","aria-label":"Record a voice note",title:"Record a voice note",on:{click:()=>toggleVoice()}},ico("mic"));
+const voiceEl=h("div",{class:"cmp-voice",on:{keydown:e=>{if(e.key==="Escape"&&voiceRec){e.preventDefault();e.stopPropagation();cancelVoice();}}}},voiceViz?voiceViz.el:null,voiceT,micBtn);
+if(!VOICE)voiceEl.hidden=true;
+let voiceRec=null,voicePlay=null;
+function voiceUi(s){if(voiceViz)voiceViz.setState(s);voiceEl.classList.toggle("on",s!=="idle");const rec=s==="listening";
+  micBtn.setAttribute("aria-pressed",String(rec));const t=rec?"Stop and attach the voice note (Esc cancels)":"Record a voice note";micBtn.setAttribute("aria-label",t);micBtn.title=t;
+  micBtn.replaceChildren(rec?h("span",{class:"cmp-stop-sq"}):ico("mic"));if(!rec)voiceT.textContent="";}
+async function toggleVoice(){if(!VOICE)return;if(voiceRec&&voiceRec.recording)return finishVoice();
+  if(!VOICE.supported()){showResult("This browser can't record audio");return;}
+  stopVoicePlay();const r=VOICE.recorder({onLevel:v=>{if(voiceViz)voiceViz.setLevel(v);if(voiceRec===r&&r.recording)voiceT.textContent=VOICE.fmt(r.elapsedMs);},onAutoStop:()=>finishVoice()});voiceRec=r;
+  try{await r.start();}catch(e){if(voiceRec===r)voiceRec=null;showResult(e&&e.name==="NotAllowedError"?"Microphone access is blocked. Allow it in the browser's site settings.":(e&&e.message)||"Couldn't start recording");return;}
+  if(voiceRec!==r)return;voiceUi("listening");voiceT.textContent="0:00";}
+function finishVoice(){const r=voiceRec;if(!r||!r.recording)return;voiceUi("thinking");
+  r.stop().then(v=>{if(voiceRec===r)voiceRec=null;voiceUi("idle");if(v.durationMs<400){URL.revokeObjectURL(v.url);showResult("Voice note too short");return;}
+    addFiles([v.file],{voice:{url:v.url,durationMs:v.durationMs}});
+    window.dispatchEvent(new CustomEvent("mp:voice-note",{detail:{audioUrl:v.url,durationMs:v.durationMs,scope:"composer",mime:v.mime,name:v.file.name}}));})
+   .catch(()=>{if(voiceRec===r)voiceRec=null;voiceUi("idle");});}
+function cancelVoice(){if(voiceRec){voiceRec.cancel();voiceRec=null;voiceUi("idle");}}
+function stopVoicePlay(){if(voicePlay){voicePlay.a.pause();voicePlay=null;if(!voiceRec)voiceUi("idle");}}
+function playVoice(f){const same=voicePlay&&voicePlay.f===f;stopVoicePlay();if(same||voiceRec){renderAll();return;}
+  const a=new Audio(f.voice.url);a.onended=()=>{if(voicePlay&&voicePlay.a===a){voicePlay=null;voiceUi("idle");renderAll();}};
+  a.play().catch(()=>{if(voicePlay&&voicePlay.a===a){voicePlay=null;voiceUi("idle");renderAll();}});voicePlay={f,a};voiceUi("speaking");renderAll();}
+const appsBtn=h("button",{type:"button",class:"cmp-apps-go",title:"Connect apps"},ico("plug"),appsLbl);
 const appsDd=pop(appsBtn,buildApps);
-const appsEl=h("div",{class:"cmp-apps"},appsIcs,appsDd.el);
-const bar=h("div",{class:"cmp-bar"},plusDd.el,fileIn,stDd.el,laneDd.el,provDd.el,modelDd.el,effortDd.el,appsEl,h("span",{class:"cmp-grow"}),clockDd.el,modeDd.el,sendBtn);
+const appsEl=h("div",{class:"cmp-apps"},appsDd.el);
+const bar=h("div",{class:"cmp-bar"},plusDd.el,stashDd.el,fileIn,stDd.el,laneDd.el,provDd.el,modelDd.el,effortDd.el,appsEl,h("span",{class:"cmp-grow"}),clockDd.el,modeDd.el,voiceEl,sendBtn);
 const drop=h("div",{class:"cmp-drop","aria-hidden":"true"},"Drop files to attach");
 const card=h("div",{class:"cmp-card"},queueEl,trayList,cmdMenu,ta,bar,drop);
 const resSum=h("summary",{}),resBody=h("pre",{class:"cmp-result-body"});
@@ -229,8 +264,54 @@ async function openIterDialog(){
 }
 const footEdit=h("button",{class:"cmp-foot-btn",type:"button",hidden:true,on:{click:()=>openIterDialog()}},"Edit rounds");
 const foot=h("div",{class:"cmp-foot"},footPlan,footEdit,footBudget);
+/* ---------- git bar: checkout, branch, changes, commit & push, project scripts ---------- */
+Object.assign(CI,{"git-branch":_S('<circle cx="4.5" cy="3.5" r="1.5"/><circle cx="4.5" cy="12.5" r="1.5"/><circle cx="11.5" cy="5.5" r="1.5"/><path d="M4.5 5v6M11.5 7c0 2.5-2 3.5-7 4"/>'),
+ "folder":_S('<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/>'),
+ "upload":_S('<path d="M8 10.5V3M5 6l3-3 3 3M3 10.5v2h10v-2"/>'),"terminal":_S('<path d="M3 4.5l3 3.5-3 3.5M8 12h5"/>'),"dots":_S('<circle cx="3.5" cy="8" r=".9"/><circle cx="8" cy="8" r=".9"/><circle cx="12.5" cy="8" r=".9"/>')});
+const git={dir:"",info:null,err:"",busy:false,scripts:[],lastRun:null};
+const toast=m=>{live.textContent=m;try{window.toast?.(m);}catch{}};
+const gitDir=()=>(st.chat&&st.chat.project_dir)||"";
+const gitJ=(u,o)=>fetch(u,Object.assign({cache:"no-store"},o||{})).then(r=>r.json().then(d=>r.ok?d:Promise.reject(new Error(d.detail||d.error||r.status))));
+const gitPost=(u,b)=>gitJ(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(Object.assign({dir:git.dir},b))});
+function gitLoad(force){const d=gitDir();if(!force&&d===git.dir)return;git.dir=d;git.info=null;git.err="";renderGit();if(!d)return;
+  gitJ("/api/git/info?dir="+encodeURIComponent(d)).then(i=>{if(git.dir===d){git.info=i;renderGit();}}).catch(e=>{if(git.dir===d){git.err=e.message;renderGit();}});
+  gitJ("/api/project/scripts?dir="+encodeURIComponent(d)).then(r=>{if(git.dir===d){git.scripts=r.scripts||[];}}).catch(()=>{git.scripts=[];});}
+const gitFolder=h("span",{class:"cmp-git-folder"});
+const gitChanges=h("span",{class:"cmp-git-changes"});
+const gitBranchBtn=h("button",{class:"cmp-chipbtn cmp-git-branch",type:"button",title:"Switch branch"});
+const gitBranchDd=pop(gitBranchBtn,close=>{const q=h("input",{class:"cmp-git-q",type:"search",placeholder:"Search branches","aria-label":"Search branches"});
+  const list=h("div",{class:"cmp-git-refs",role:"group"}),more=h("div",{class:"cmp-mfoot"});let t=0;
+  const fill=()=>gitJ(`/api/git/refs?dir=${encodeURIComponent(git.dir)}&q=${encodeURIComponent(q.value)}`).then(r=>{
+    list.replaceChildren(...(r.refs||[]).map(x=>item({icon:"git-branch",title:x.name,tag:x.kind==="branch"?null:x.kind,checked:x.current,close,onSelect:()=>gitSwitch(x.name)})));
+    if(!(r.refs||[]).length)list.replaceChildren(h("div",{class:"cmp-mlabel"},"No branches match."));
+    more.textContent=r.total>(r.refs||[]).length?`Showing ${(r.refs||[]).length} of ${r.total}`:"";}).catch(e=>{list.replaceChildren(h("div",{class:"cmp-mlabel"},e.message));});
+  q.addEventListener("input",()=>{clearTimeout(t);t=setTimeout(fill,200);});fill();setTimeout(()=>q.focus(),0);
+  return [q,list,more];},{wide:true,align:"end"});
+const gitMenuBtn=h("button",{class:"cmp-chipbtn cmp-git-more",type:"button","aria-label":"Commit and project scripts",title:"Commit & push, project scripts"},ico("dots"));
+const gitMenuDd=pop(gitMenuBtn,close=>{const c=(git.info&&git.info.changes)||{files:0};
+  const rows=[label("Changes"),item({icon:"upload",title:"Commit & push",hint:c.files?`${c.files} file${c.files===1?"":"s"} · +${c.added} −${c.removed}`:"Nothing to commit",disabled:!c.files||git.busy,role:"menuitem",close,onSelect:gitCommit}),
+    label("Project scripts"),...git.scripts.map(sc=>item({icon:"terminal",title:sc.name,hint:sc.command,role:"menuitem",close,onSelect:()=>gitRun(sc)})),
+    item({icon:"plus",title:"Add project script",hint:"A command you run often in this folder",role:"menuitem",close,onSelect:gitAddScript})];
+  if(git.lastRun)rows.push(item({icon:"terminal",title:`Last run: ${git.lastRun.name}`,hint:"Show its output",role:"menuitem",close,onSelect:gitShowLog}));
+  return rows;},{align:"end"});
+const gitBar=h("div",{class:"cmp-git",hidden:true},gitFolder,gitChanges,h("span",{class:"cmp-grow"}),gitBranchDd.el,gitMenuDd.el);
+function renderGit(){const i=git.info;gitBar.hidden=!git.dir;if(!git.dir)return;
+  const name=(i&&i.name)||git.dir.split(/[/\\]/).filter(Boolean).pop()||git.dir;
+  gitFolder.replaceChildren(ico("folder"),h("span",{class:"cmp-git-lbl"},i&&i.worktree?"Worktree":"Local checkout"),h("span",{class:"cmp-git-dot","aria-hidden":"true"},"·"),h("span",{class:"cmp-git-name",title:git.dir},name));
+  if(git.err){gitChanges.textContent=git.err==="not a git checkout"?"Not a git folder":"";gitBranchDd.el.hidden=true;gitMenuDd.el.hidden=true;return;}
+  gitBranchDd.el.hidden=!i;gitMenuDd.el.hidden=!i;if(!i){gitChanges.textContent="";return;}
+  gitBranchBtn.replaceChildren(ico("git-branch"),h("span",{},i.branch),i.ahead?h("span",{class:"cmp-git-ahead",title:`${i.ahead} commit${i.ahead===1?"":"s"} not pushed`},`↑${i.ahead}`):null);
+  const c=i.changes||{};gitChanges.replaceChildren(...(c.files?[h("span",{class:"cmp-git-add"},`+${c.added}`),h("span",{class:"cmp-git-del"},`−${c.removed}`)]:[h("span",{},"No changes")]));}
+function gitSwitch(ref){git.busy=true;gitPost("/api/git/switch",{ref}).then(r=>{git.busy=false;if(r.moved_to){toast(`${ref} is open in a worktree at ${r.moved_to}`);return;}git.info=r;renderGit();toast(`Switched to ${r.branch}`);}).catch(e=>{git.busy=false;toast(`Couldn't switch: ${e.message}`);});}
+function gitCommit(){const msg=(window.prompt("Commit message for every change in this folder:")||"").trim();if(!msg)return;git.busy=true;
+  gitPost("/api/git/commit_push",{message:msg,push:true}).then(r=>{git.busy=false;git.info=r;renderGit();toast(r.pushed?`Committed ${r.commit} and pushed`:`Committed ${r.commit}; push failed: ${r.push_error}`);}).catch(e=>{git.busy=false;toast(`Couldn't commit: ${e.message}`);});}
+function gitAddScript(){const name=(window.prompt("Script name (e.g. Test):")||"").trim();if(!name)return;const command=(window.prompt(`Command for "${name}":`)||"").trim();if(!command)return;
+  gitPost("/api/project/scripts/add",{name,command}).then(r=>{git.scripts=r.scripts||[];toast(`Added ${name}`);}).catch(e=>toast(`Couldn't add: ${e.message}`));}
+function gitRun(sc){gitPost("/api/project/scripts/run",{id:sc.id}).then(r=>{git.lastRun={run:r.run,name:sc.name};toast(`Running ${sc.name}`);}).catch(e=>toast(`Couldn't run: ${e.message}`));}
+function gitShowLog(){if(!git.lastRun)return;gitJ("/api/project/script_log?run="+encodeURIComponent(git.lastRun.run)).then(r=>{resSum.textContent=`${git.lastRun.name} output`;resBody.textContent=r.log||"(no output yet)";resultEl.hidden=false;resultEl.open=true;}).catch(e=>toast(e.message));}
+window.addEventListener("focus",()=>{if(git.dir)gitLoad(true);});
 const chatTo=h("div",{class:"cmp-chatto",hidden:true});
-const frame=h("div",{class:"cmp-frame"},head,chatTo,card,resultEl,foot);
+const frame=h("div",{class:"cmp-frame"},head,chatTo,card,gitBar,resultEl,foot);
 const live=h("output",{class:"sr","aria-live":"polite"});
 const el=h("div",{class:"cmp",role:"dialog","aria-label":"Composer",hidden:true},frame,live);
 document.body.appendChild(el);
@@ -242,13 +323,14 @@ function buildApps(close){
   for(const a of APPS){
     const status=a.status||"";
     const name=a.name||a.id;
+    const mark=a.icon?h("img",{class:"cmp-pic",src:a.icon,alt:"",width:16,height:16,draggable:"false"}):null;
     const attached=st.apps.some(x=>x.id===a.id);
     if(status==="unsupported"){
-      items.push(item({title:name,hint:a.reason||"Unsupported",close,onSelect:()=>{showResult(a.reason||"Unsupported");}}));
+      items.push(item({mark,title:name,hint:a.reason||"Unsupported",close,onSelect:()=>{showResult(a.reason||"Unsupported");}}));
       continue;
     }
     if(status==="not_connected"){
-      items.push(item({title:name,hint:"Not connected · click to connect (macOS will ask for permission)",checked:false,close,onSelect:()=>{
+      items.push(item({mark,title:name,hint:"Not connected · click to connect (macOS will ask for permission)",checked:false,close,onSelect:()=>{
         showResult("Waiting for macOS permission…");
         window.SubwayChat.connectApp(a.id).then(r=>{
           if(r&&r.ok){showResult(`${name} connected`);}else{showResult((r&&r.error)||`${name} failed to connect`);}
@@ -263,14 +345,14 @@ function buildApps(close){
       else st.apps.push({id:a.id,name:a.name||a.id,station:a.station||st.station});
       renderAll();
     };
-    items.push(item({title:name,hint:attached?"Remove from brief":"Attach to brief",checked:attached,close,onSelect:toggle}));
+    items.push(item({mark,title:name,hint:attached?"Remove from brief":"Attach to brief",checked:attached,close,onSelect:toggle}));
     if(status==="connected"&&(window.SubwayChat&&window.SubwayChat.disconnectApp)){
       items.push(item({title:`Disconnect ${name}`,hint:"Disconnect from Subway",close,onSelect:()=>{const idx=st.apps.findIndex(x=>x.id===a.id);if(idx>=0){st.apps.splice(idx,1);renderAll();}window.SubwayChat.disconnectApp(a.id).then(()=>{loadApps(true);}).catch(()=>loadApps(true));}}));
     }
   }
   return items;
 }
-function buildPlus(close){const ins=s=>{ta.value+=(ta.value&&!ta.value.endsWith("\n")?"\n":"")+s;autosize();renderAll();ta.focus();};
+function buildPlus(close){const ins=s=>{ta.value+=(ta.value&&!ta.value.endsWith("\n")?"\n":"")+s;pillIn.value=ta.value;autosize();renderAll();ta.focus();};
   return[label("Attach"),
    item({icon:"paperclip",title:"Files",hint:"Text files go in the brief; drop or paste works too",close,onSelect:()=>fileIn.click()}),
    item({icon:"code",title:"Code packet",hint:"#path:start-end, sent as exact lines",close,onSelect:()=>ins("#path/to/file.py:1-40")}),
@@ -281,6 +363,44 @@ function buildPlus(close){const ins=s=>{ta.value+=(ta.value&&!ta.value.endsWith(
    label("Tools"),
    item({icon:"magic-wand",title:"Skills",hint:"Type $ to add a skill",close,onSelect:()=>ins("$")}),
    item({icon:"plug",title:"MCP servers",hint:"Type + to pick servers the worker needs",close,onSelect:()=>ins("+")})];}
+/* ---------- Mat-trans stash ----------
+   A small clipboard for composer text: stash the draft, bring it back in any thread.
+   Kept in localStorage so it survives reloads; newest first, capped. */
+const STASH_KEY="subway:composer-stash",STASH_MAX=20;
+function stashList(){try{const v=JSON.parse(localStorage.getItem(STASH_KEY)||"[]");return Array.isArray(v)?v.filter(x=>x&&(typeof x.text==="string"||Array.isArray(x.files))):[];}catch{return[];}}
+function stashWrite(list){try{localStorage.setItem(STASH_KEY,JSON.stringify(list.slice(0,STASH_MAX)));}catch{}}
+const stashFiles=()=> (st.files||[]).filter(f=>f&&f.path).map(f=>({name:f.name,size:f.size,type:f.type,path:f.path}));
+const stashSig=e=>String(e.text||"")+""+(e.files||[]).map(f=>f.path).join("");
+function stashSave(){const t=String((state==="closed"?pillIn.value:ta.value)||"").trim();const files=stashFiles();
+  if(!t&&!files.length)return false;
+  const sig=stashSig({text:t,files});
+  const list=stashList().filter(x=>stashSig(x)!==sig);
+  list.unshift({id:`${Date.now().toString(36)}${Math.random().toString(36).slice(2,6)}`,text:t,files,ts:Date.now()});
+  stashWrite(list);stashDd.rebuild();
+  showResult(`Stashed ${[t?`${t.length} chars`:"",files.length?`${files.length} file${files.length>1?"s":""}`:""].filter(Boolean).join(" + ")} — open Mat-trans to bring it back.`);return true;}
+function stashDelete(id){stashWrite(stashList().filter(x=>x.id!==id));stashDd.rebuild();}
+function stashTake(e){const t=String((e&&e.text)||"");
+  if(t){const cur=String(ta.value||"");
+    ta.value=cur.trim()?cur.replace(/\s+$/,"")+"\n\n"+t:t;
+    pillIn.value=ta.value;}
+  const files=Array.isArray(e.files)?e.files:[];
+  if(files.length){const have=new Set((st.files||[]).map(f=>f.name));
+    for(const f of files){if(!f||!f.path||have.has(f.name))continue;
+      st.files.push({name:f.name,size:f.size,type:f.type,path:f.path,preview:null,uploading:false,err:""});}}
+  autosize();undoReset();renderAll();ta.focus();}
+const stashWhen=ts=>{const x=Math.max(0,Date.now()-Number(ts||0));return x<60?"just now":x<3600?`${Math.floor(x/60)}m ago`:x<86400?`${Math.floor(x/3600)}h ago`:`${Math.floor(x/86400)}d ago`;};
+function buildStash(close){const list=stashList();
+  const rows=[label("Mat-trans"),
+    item({icon:"lightning",title:"Stash current draft",hint:"Text and attachments in the composer",close,onSelect:()=>stashSave()})];
+  if(!list.length)rows.push(h("div",{class:"cmp-pop-empty"},"Stash is empty — attach files or write a draft, then stash it to bring it back in any thread."));
+  for(const e of list){const nFiles=(e.files||[]).length;
+    const preview=String(e.text||"").split("\n").map(l=>l.trim()).find(Boolean)||((e.files||[]).map(f=>f.name).join(", ")||"(empty)");
+    rows.push(h("div",{class:"cmp-stash-row"},
+      h("button",{type:"button",class:"cmp-stash-main","data-item":"",on:{click:()=>{close();stashTake(e);}}},
+        h("span",{class:"cmp-item-txt"},h("span",{class:"cmp-item-title"},preview.slice(0,90)),h("span",{class:"cmp-item-hint"},[stashWhen(e.ts),nFiles?`${nFiles} file${nFiles>1?"s":""}`:""].filter(Boolean).join(" · "))),
+        ico("arrow-counter-clockwise","cmp-check")),
+      h("button",{type:"button",class:"cmp-stash-del","aria-label":"Delete stash entry",title:"Delete",on:{click:ev=>{ev.stopPropagation();stashDelete(e.id);}}},ico("x"))));}
+  return rows;}
 function buildProviders(close){return[label("Provider"),...PROVIDERS.map(p=>item({mark:pmark(p),title:p.label,tag:p.tag,
   hint:`${p.models.length} model${p.models.length>1?"s":""}${p.id===st.prov?` · ${model().name}`:""}`,checked:p.id===st.prov,close,
   onSelect:()=>{st.provPicked=true;if(p.id!==st.prov){st.prov=p.id;const m=p.models.find(x=>!x.tag)||p.models[0];st.model=m.id;if(st.effort)st.lastEffort=st.effort;st.effort=carryEffort(m,st.lastEffort);}try{rememberProvPick(st.chat&&st.chat.id,st.prov,st.model,st.effort);}catch{}saveSel();renderAll();modelDd.open();}}))];}
@@ -734,10 +854,11 @@ function renderTray(){const kids=[];
   st.needs.forEach((k,i)=>kids.push(h("li",{class:"cmp-chip cmd"},h("span",{class:"cmp-slash"},"+"),k,h("button",{type:"button",class:"cmp-chip-x","aria-label":`Remove MCP server ${k}`,on:{click:()=>{st.needs.splice(i,1);renderAll();ta.focus();}}},ico("x")))));
   st.apps.forEach((a,i)=>kids.push(h("li",{class:"cmp-chip cmd"},h("span",{class:"cmp-slash"},"@"),a.name,h("button",{type:"button",class:"cmp-chip-x","aria-label":`Remove app ${a.name}`,on:{click:()=>{st.apps.splice(i,1);renderAll();ta.focus();}}},ico("x")))));
   st.files.forEach((f,i)=>{const thumb=h("span",{class:"cmp-thumb"});
-    if(f.preview){const openPreview=e=>{e.stopPropagation();const imgs=st.files.filter(x=>x.preview);const idx=imgs.indexOf(f);if(window.SubwayLightbox&&idx!==-1)window.SubwayLightbox.open(imgs.map(x=>({src:x.preview,name:x.name})),idx);};
+    if(f.voice){const on=!!(voicePlay&&voicePlay.f===f);thumb.classList.add("voice");thumb.append(h("button",{type:"button",class:"cmp-thumb-play","aria-label":on?"Pause voice note":"Play voice note",on:{click:e=>{e.stopPropagation();playVoice(f);}}},ico(on?"pause":"play")));}
+    else if(f.preview){const openPreview=e=>{e.stopPropagation();const imgs=st.files.filter(x=>x.preview);const idx=imgs.indexOf(f);if(window.SubwayLightbox&&idx!==-1)window.SubwayLightbox.open(imgs.map(x=>({src:x.preview,name:x.name})),idx);};
       thumb.append(h("img",{alt:"",src:f.preview,width:"32",height:"32",role:"button",tabindex:"0","aria-label":`Preview ${f.name}`,style:"cursor:pointer",on:{click:openPreview,keydown:e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();openPreview(e);}}}}));}else thumb.append(ico("file"));
-    kids.push(h("li",{class:"cmp-chip file"+(f.uploading?" cmp-chip-up":"")+(f.err?" cmp-chip-err":""),title:f.err||""},thumb,h("span",{class:"cmp-chip-txt"},h("span",{class:"cmp-chip-name"},f.name),h("span",{class:"cmp-chip-sub"},f.uploading?"Uploading…":f.err?size(f.size):size(f.size))),
-      h("button",{type:"button",class:"cmp-chip-x","aria-label":`Remove ${f.name}`,on:{click:()=>{if(f.preview)URL.revokeObjectURL(f.preview);st.files.splice(i,1);renderAll();ta.focus();}}},ico("x"))));});
+    kids.push(h("li",{class:"cmp-chip file"+(f.uploading?" cmp-chip-up":"")+(f.err?" cmp-chip-err":""),title:f.err||""},thumb,h("span",{class:"cmp-chip-txt"},h("span",{class:"cmp-chip-name",title:f.name},f.voice?"Voice note":f.name),h("span",{class:"cmp-chip-sub"},f.uploading?"Uploading…":f.voice&&VOICE?`${VOICE.fmt(f.voice.durationMs)} · ${size(f.size)}`:size(f.size))),
+      h("button",{type:"button",class:"cmp-chip-x","aria-label":`Remove ${f.name}`,on:{click:()=>{if(f.preview)URL.revokeObjectURL(f.preview);if(f.voice){if(voicePlay&&voicePlay.f===f)stopVoicePlay();URL.revokeObjectURL(f.voice.url);}st.files.splice(i,1);renderAll();ta.focus();}}},ico("x"))));});
   trayList.replaceChildren(...kids);trayList.hidden=!kids.length;}
 function renderBar(){const p=prov(),m=model(),hide=!!st.target;const fname=m.fusion?fusionLabel(m):m.name;
   provBtn.replaceChildren(pmark(p),h("span",{class:"cmp-lbl"},p.label),ico("caret-down","cmp-chev"));provBtn.setAttribute("aria-label",`Provider: ${p.label}. Change`);
@@ -772,16 +893,20 @@ function renderFoot(){const p=prov(),m=model();let plan="";footEdit.hidden=true;
 function tightest(pid){let best=null;((QUOTAS.find(x=>x&&x.id===pid)||{}).pools||[]).forEach(pl=>(pl.windows||[]).forEach(w=>{if(w&&!w.disabled&&typeof w.left_pct==="number"&&(!best||w.left_pct<best.left_pct))best=w;}));return best;}
 function quotaLine(pid){const w=tightest(pid);if(!w)return"";const t=w.resets_at?new Date(w.resets_at*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}):"";return`${Math.round(w.left_pct)}% left (${w.label||w.key})${t?` · resets ${t}`:""}`;}
 function quotaLow(pid){const w=tightest(pid);return!!w&&w.left_pct<=10;}
-function renderAll(){renderChatTo();renderStation();renderLane();renderHead();renderTray();renderMenu();renderBar();renderFoot();renderQueue();document.dispatchEvent(new CustomEvent("composer:render",{detail:{prov:st.prov}}));}
+function renderAll(){if(state!=="closed"){pillIn.value=ta.value;const askSend=document.getElementById("askSend");if(askSend)askSend.disabled=!ta.value.trim();}renderChatTo();renderStation();renderLane();renderHead();renderTray();renderMenu();renderBar();renderFoot();gitLoad();renderQueue();document.dispatchEvent(new CustomEvent("composer:render",{detail:{prov:st.prov}}));}
 function size(b){return b<1024?`${b} B`:b<1048576?`${Math.round(b/1024)} KB`:`${(b/1048576).toFixed(1)} MB`;}
-function autosize(){ta.style.height="56px";ta.style.height=Math.max(56,Math.min(ta.scrollHeight,Math.max(240,innerHeight*.5)))+"px";}
+let _taCapH=0;
+function taCap(){if(!_taCapH){const cs=getComputedStyle(ta);const lh=parseFloat(cs.lineHeight)||23;const pad=parseFloat(cs.paddingTop)+parseFloat(cs.paddingBottom)||18;_taCapH=Math.ceil(pad+lh*4);}return _taCapH;}
+function autosize(){ta.style.height="56px";ta.style.height=Math.max(56,Math.min(ta.scrollHeight,taCap()))+"px";}
 function showResult(t){resSum.textContent=t.split("\n")[0];resBody.textContent=t;resultEl.hidden=false;}
 
 /* ---------- send (demo) ---------- */
 function submit(now){if(!canSend())return;const t=st.target,c=st.command,p=prov(),m=model(),n=lines(),lane=laneOf(),worker=t&&t.kind==="worker";
   const text=ta.value.trim()||(c?`/${c.id}`:`${st.files.length} attachment${st.files.length>1?"s":""}`);
-  const clear=()=>{histPush(ta.value);ta.value="";st.files=[];st.skills=[];st.needs=[];st.apps=[];st.command=null;autosize();undoReset();};
-  if(!c&&st.mode!=="dry"){const pd=parseDirectives(ta.value);if(pd.directives.length){sendDirectives(pd.directives,ok=>{if(ok){ta.value=pd.rest;autosize();if(pd.rest)submit(now);else clear();}});return;}}
+  const sentKey=draftKey(),sentVal=ta.value;
+  const clear=()=>{histPush(ta.value);ta.value="";clearDraftTail(sentKey);autosize();undoReset();};
+  const clearAsync=()=>{if(clearSentDraft(sentKey,sentVal)){autosize();undoReset();}};
+  if(!c&&st.mode!=="dry"){const pd=parseDirectives(ta.value);if(pd.directives.length){sendDirectives(pd.directives,ok=>{if(ok){ta.value=pd.rest;pillIn.value=pd.rest;autosize();if(pd.rest)submit(now);else clear();}});return;}}
   if(c&&(c.id==="principal"||c.id==="initiator")){const arg=(ta.value.trim().replace(/^\/(principal|initiator)\s*/,"")||(c.id==="principal"&&st.principal?st.principal.id:"")).trim();const th=threadId();
     if(!arg||!th){window.toast?.(!th?"Pick a chat first":`Usage: /${c.id} <chat>`);return;}
     const body=c.id==="principal"?{thread:th,principal_id:arg}:{thread:th,initiator_id:arg};
@@ -815,8 +940,8 @@ function submit(now){if(!canSend())return;const t=st.target,c=st.command,p=prov(
           document.dispatchEvent(new CustomEvent("composer:send-failed",{detail:{chat:st.chat&&st.chat.id,error:e.message}}));})
         .finally(()=>{st.responding=false;renderAll();});
       clear();return;}
-    const onNow=st.chat.current||st.chat.source;if(st.prov&&onNow&&st.prov!==onNow){swapChat(text,clear);return;}
-    sendToChat(text,clear);return;}
+    const onNow=st.chat.current||st.chat.source;if(st.prov&&onNow&&st.prov!==onNow){swapChat(text,clearAsync);return;}
+    sendToChat(text,clearAsync);return;}
   if(!worker&&!t&&!c&&st.mode==="dry"){dryRun(text,p,m);return;}
   if(!worker&&!t&&!c&&st.mode==="mail"){enqueue(text,"here",st.clock.kind==="now"?{kind:"next"}:st.clock);st.clock={kind:"now"};clear();renderAll();return;}
   if(!worker&&!t&&!c){const tasks=splitTasks(text);if(tasks.length>1)spawnConcurrent(tasks,p,m);else spawnReal(text,p,m);clear();return;}
@@ -896,10 +1021,36 @@ function histKey(e){if(e.key!=="ArrowUp"&&e.key!=="ArrowDown")return false;
   e.preventDefault();e.stopImmediatePropagation();
   if(!up&&next>=n){hist.at=-1;ta.value=hist.draft;}else{hist.at=next;ta.value=hist.list[next];}
   const end=up?0:ta.value.length;ta.setSelectionRange(end,end);autosize();pillIn.value=ta.value;undoProg();renderAll();return true;}
+/* ---------- per-thread drafts ----------
+   The composer draft belongs to the chat it targets: switching threads saves the
+   current text under the old key and restores the new thread's own draft (empty
+   when it has none). Keyed like provPicks — chat id, "new:<source>" for a fresh
+   chat, "home" when nothing is targeted. In memory only; a reload starts clean. */
+const threadDrafts=new Map();
+function draftKey(){const c=st.chat;if(c&&c.id)return "chat:"+c.id;if(c&&c.fresh)return "new:"+String(c.source||"");return "home";}
+function saveThreadDraft(){const k=draftKey(),v=String((state==="closed"?pillIn.value:ta.value)||"");if(v.trim())threadDrafts.set(k,v);else threadDrafts.delete(k);}
+function clearDraftTail(sentKey){
+  pillIn.value="";
+  threadDrafts.delete(sentKey);
+  const askSend=document.getElementById("askSend");
+  if(askSend)askSend.disabled=true;
+  st.files=[];st.skills=[];st.needs=[];st.apps=[];st.command=null;
+  renderAll();
+}
+function clearSentDraft(sentKey,sentVal){
+  histPush(sentVal);
+  threadDrafts.delete(sentKey);
+  if(draftKey()===sentKey&&(ta.value===sentVal||!ta.value)){ta.value="";clearDraftTail(sentKey);return true;}
+  return false;
+}
+function swapThreadDraft(prevKey){const next=draftKey();if(prevKey===next)return;
+  const v=threadDrafts.get(next)||"";
+  ta.value=v;pillIn.value=v;autosize();undoReset();renderAll();}
 /* ---------- input ---------- */
 ta.addEventListener("input",()=>{hist.at=-1;st.menuDismissed=false;st.menuIdx=0;autosize();renderAll();pillIn.value=ta.value;});
 ta.addEventListener("click",()=>renderMenu());
 ta.addEventListener("keydown",e=>{if(e.isComposing)return;
+  if(e.key==="Escape"&&voiceRec){e.preventDefault();cancelVoice();return;}
   if(!cmdMenu.hidden&&sugs.length){
     if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();st.menuIdx=(st.menuIdx+(e.key==="ArrowDown"?1:-1)+sugs.length)%sugs.length;renderMenu();return;}
     if(e.key==="Enter"||e.key==="Tab"){e.preventDefault();pickSug(sugs[st.menuIdx]);return;}
@@ -1112,11 +1263,11 @@ function uploadLimitBytes(){/* from the settings the HUD already serves; null = 
     .catch(()=>null);
   return uploadLimitPromise;}
 
-function addFiles(list){uploadLimitBytes().then(lim=>{const limMb=lim?Math.round(lim/(1024*1024)):null;
+function addFiles(list,extra){uploadLimitBytes().then(lim=>{const limMb=lim?Math.round(lim/(1024*1024)):null;
   for(const f of list){let name=f.name;
   if(!name&&/^image\//.test(f.type))name=`pasted-${Date.now()}.png`;
   if(st.files.some(x=>x.name===name&&x.size===f.size))continue;
-  const entry={name,size:f.size,type:f.type,preview:/^image\//.test(f.type)?URL.createObjectURL(f):null,path:null,uploading:true,err:""};
+  const entry={name,size:f.size,type:f.type,preview:/^image\//.test(f.type)?URL.createObjectURL(f):null,path:null,uploading:true,err:"",...(extra||{})};
   st.files.push(entry);renderAll();
   if(lim&&f.size>lim){entry.uploading=false;entry.err=`Over ${limMb} MB`;renderAll();continue;}
   const rd=new FileReader();rd.onload=()=>{const b64=String(rd.result).replace(/^data:[^;]*;base64,/,"");
@@ -1225,10 +1376,10 @@ async function previewSwapChat(c,toProv){
   }catch(e){showResult(`Preview failed: ${e.message||e}`);}
 }
 function renderChatTo(){const c=st.chat;chatTo.hidden=!c;if(!c)return;
-  if(c.fresh){chatTo.replaceChildren(h("span",{class:"cmp-chatto-l"},"To"),h("b",{},c.label||("New "+(c.srcLabel||c.source||"chat")+" chat")),h("button",{type:"button",class:"cmp-chatto-x",on:{click:()=>{st.chat=null;document.dispatchEvent(new CustomEvent("composer:chat-cleared"));renderAll();ta.focus();}}},"New worker instead"));return;}
+  if(c.fresh){chatTo.replaceChildren(h("span",{class:"cmp-chatto-l"},"To"),h("b",{},c.label||("New "+(c.srcLabel||c.source||"chat")+" chat")),h("button",{type:"button",class:"cmp-chatto-x",on:{click:clearChatTarget}},"New worker instead"));return;}
   const diff=!!(st.prov&&(c.current||c.source)&&st.prov!==(c.current||c.source));
   chatTo.replaceChildren(...(diff?[h("span",{class:"cmp-chatto-swap cmp-chatto-l"},"Continue"),h("b",{},c.label),h("span",{class:"cmp-chatto-swap"},"on"),h("b",{},prov().label),h("button",{type:"button",class:"cmp-chatto-x",style:"margin-left:4px",on:{click:()=>previewSwapChat(c,st.prov)}},"Preview")]:[h("span",{class:"cmp-chatto-l"},"To"),h("b",{},c.label),h("span",{class:"cmp-chatto-src"},c.conv?prov().label:(c.srcLabel||c.source))]),
-    h("button",{type:"button",class:"cmp-chatto-x",on:{click:()=>{st.chat=null;document.dispatchEvent(new CustomEvent("composer:chat-cleared"));renderAll();ta.focus();}}},"New worker instead"));}
+    h("button",{type:"button",class:"cmp-chatto-x",on:{click:clearChatTarget}},"New worker instead"));}
 function parseDirectives(text){const rest=[],dirs=[];let cur=null;
   String(text).split("\n").forEach(l=>{const m=l.match(/^\s*@([\w.:-]+)\s*:\s*(.*)$/);
     if(m){const id=m[1];cur=dirs.find(d=>d.target===id)||null;if(!cur){cur={target:id,text:""};dirs.push(cur);}cur.text+=(cur.text?"\n":"")+m[2];}
@@ -1281,6 +1432,7 @@ function sendToChat(text,onOk){const c=st.chat;
     .finally(()=>{st.responding=false;renderAll();});}
 /* Explicit provider swap (roadmap 72): POST /api/conversation/swap moves this conversation to the picked provider. */
 function swapChat(text,onOk){const c=st.chat,p=prov();if(!c||!p.id||(!c.conv&&p.id===c.source))return;
+  const sentKey=draftKey(),sentVal=ta.value;
   const atts=st.files.map(f=>f.path).filter(Boolean);
   st.responding=true;live.textContent=`Switching ${c.label} to ${p.label}.`;renderAll();
   document.dispatchEvent(new CustomEvent("composer:sending",{detail:{chat:c.id,text,attachments:atts,previews:previewDescriptors(st.files),label:`${p.label} (handoff)`}}));
@@ -1290,7 +1442,7 @@ function swapChat(text,onOk){const c=st.chat,p=prov();if(!c||!p.id||(!c.conv&&p.
       const targetId=d.handoff_chat_id||d.chat_id||c.id;
       if(window.SubwayChat && typeof window.SubwayChat.openManifestWindow==="function" && targetId) window.SubwayChat.openManifestWindow(targetId).catch(()=>{});
       return d;})
-    .then(d=>{st.provPicked=true;if(st.chat){st.chat.current=(d&&d.provider)||p.id;st.chat.conv=true;try{rememberProvPick(st.chat.id,p.id,st.model,st.effort);}catch{}}onOk?onOk():(ta.value="",autosize());const hs=d.handoff_stats;
+    .then(d=>{st.provPicked=true;if(st.chat){st.chat.current=(d&&d.provider)||p.id;st.chat.conv=true;try{rememberProvPick(st.chat.id,p.id,st.model,st.effort);}catch{}}if(onOk)onOk();else if(clearSentDraft(sentKey,sentVal)){autosize();undoReset();}const hs=d.handoff_stats;
       const sum=hs?` (${hs.full?"full":`k=${hs.k}`}, ${hs.raw_tokens||0}→${hs.normalized_tokens||0} tok, -${hs.reduction_pct||0}%)`:"";
       showResult(`Switched to ${p.label}${d.model?` (${d.model})`:""}${sum}.`);live.textContent="Switched.";
       document.dispatchEvent(new CustomEvent("composer:sent",{detail:{chat:c.id,handoff_chat_id:d.handoff_chat_id,chat_id:d.chat_id,method:d.method||"swap",provider:d.provider||p.id,model:d.model||st.model||"",handoff_stats:hs||null}}));})
@@ -1416,7 +1568,8 @@ function applyPenState(arg,holderArg){
 }
 document.addEventListener("pen:state",e=>applyPenState(e.detail||{}));
 document.addEventListener("pen:acquired",()=>applyPenState({heldElsewhere:false}));
-window.SubwayComposer={PROVIDERS,setTarget,setChat(c){const nid=c&&c.id||null;const same=Boolean(nid&&st.chat&&st.chat.id===nid);if(same&&c){if(!c.current&&st.chat.current)c.current=st.chat.current;if(!c.conv&&st.chat.conv)c.conv=st.chat.conv;}if(nid!==st.provFor){try{if(st.chat&&st.chat.id&&st.provPicked)rememberProvPick(st.chat.id,st.prov,st.model,st.effort);}catch{}st.provFor=nid;st.provPicked=false;if(nid){try{const pick=st.provPicks[nid];if(pick&&pick.prov){st.prov=pick.prov;st.model=pick.model||st.model;st.effort=pick.effort||null;st.provPicked=true;}}catch{}}}st.chat=c||null;thAt=0;loadPicker();if(!st.provPicked)followChat();renderAll();},newChat({source,label,project_dir}){const dir=String(project_dir||"");st.chat={id:"",fresh:true,source,srcLabel:label,project_dir:dir,label:"New "+label+" chat"+(dir?" in "+dir.split(/[/\\]/).filter(Boolean).pop():" · no folder")};st.prov=source;st.provPicked=true;const p=PROVIDERS.find(x=>x.id===source),m=p&&((p.models||[]).find(x=>!x.tag)||(p.models||[])[0]);st.model=m?m.id:"";loadPicker();renderAll();},followProvider(id,p){if(st.chat&&st.chat.id===id){st.chat.current=p;st.chat.conv=true;if(!st.provPicked){if(p&&PROVIDERS.some(x=>x.id===p))window.SubwayComposer.setProv(p);else followChat(p);}renderAll();}},setPrincipal(p){st.principal=p||null;renderAll();},get prov(){return st.prov;},get isOpen(){return state==="open";},open,close,
+function clearChatTarget(){const prev=draftKey();saveThreadDraft();st.chat=null;swapThreadDraft(prev);document.dispatchEvent(new CustomEvent("composer:chat-cleared"));renderAll();ta.focus();}
+window.SubwayComposer={PROVIDERS,setTarget,setChat(c){const prevDraft=draftKey();const nid=c&&c.id||null;const same=Boolean(nid&&st.chat&&st.chat.id===nid);if(same&&c){if(!c.current&&st.chat.current)c.current=st.chat.current;if(!c.conv&&st.chat.conv)c.conv=st.chat.conv;}if(nid!==st.provFor){try{if(st.chat&&st.chat.id&&st.provPicked)rememberProvPick(st.chat.id,st.prov,st.model,st.effort);}catch{}st.provFor=nid;st.provPicked=false;if(nid){try{const pick=st.provPicks[nid];if(pick&&pick.prov){st.prov=pick.prov;st.model=pick.model||st.model;st.effort=pick.effort||null;st.provPicked=true;}}catch{}}}saveThreadDraft();st.chat=c||null;swapThreadDraft(prevDraft);thAt=0;loadPicker();if(!st.provPicked)followChat();renderAll();},newChat({source,label,project_dir}){const prevDraft=draftKey();const dir=String(project_dir||"");saveThreadDraft();st.chat={id:"",fresh:true,source,srcLabel:label,project_dir:dir,label:"New "+label+" chat"+(dir?" in "+dir.split(/[/\\]/).filter(Boolean).pop():" · no folder")};swapThreadDraft(prevDraft);st.prov=source;st.provPicked=true;const p=PROVIDERS.find(x=>x.id===source),m=p&&((p.models||[]).find(x=>!x.tag)||(p.models||[])[0]);st.model=m?m.id:"";loadPicker();renderAll();},followProvider(id,p){if(st.chat&&st.chat.id===id){st.chat.current=p;st.chat.conv=true;if(!st.provPicked){if(p&&PROVIDERS.some(x=>x.id===p))window.SubwayComposer.setProv(p);else followChat(p);}renderAll();}},setPrincipal(p){st.principal=p||null;renderAll();},get prov(){return st.prov;},get isOpen(){return state==="open";},open,close,
   setProv(id){const p=PROVIDERS.find(x=>x.id===id);if(!p||p.id===st.prov)return;st.prov=p.id;const m=(p.models||[]).find(x=>!x.tag)||(p.models||[])[0];if(m){st.model=m.id;if(st.effort)st.lastEffort=st.effort;st.effort=carryEffort(m,st.lastEffort);}else{st.model="";st.effort=null;}saveSel();renderAll();},setPenState:applyPenState};
 /* CSS injected for principal switching chip */
 (()=>{const s=document.createElement("style");s.textContent=`.cmp-head-btn:hover{}

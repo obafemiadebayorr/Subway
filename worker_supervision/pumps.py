@@ -261,6 +261,47 @@ def _is_read_call(tool_name: str, kind: str = "") -> bool:
     return bare in _READ_TOOLS
 
 
+_SHELL_READ_CMDS = frozenset({
+    "cat", "sed", "head", "tail", "grep", "ls", "rg", "find", "wc",
+})
+_SHELL_READ_GIT_SUBCMDS = frozenset({"show", "log", "diff"})
+
+
+def _shell_read_paths(cmd: str) -> Set[str]:
+    """Extract target paths from a read-only shell command (cat/sed/head/grep/ls/rg/find/wc/git show|log|diff)."""
+    import shlex
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    if not tokens:
+        return set()
+    head = os.path.basename(tokens[0]).lower()
+    args: List[str] = []
+    if head in _SHELL_READ_CMDS:
+        args = tokens[1:]
+    elif head == "git" and len(tokens) >= 2 and tokens[1].lower() in _SHELL_READ_GIT_SUBCMDS:
+        args = tokens[2:]
+    else:
+        return set()
+    paths: Set[str] = set()
+    skip_next = False
+    for i, tok in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("|", "||", "&&", ";", ">", ">>", "<"):
+            break
+        if tok.startswith("-"):
+            if tok in ("-n", "-e", "-f", "-m", "-A", "-B", "-C", "-g", "-t") and head != "ls":
+                skip_next = True
+            continue
+        if head == "sed" and i == 0 and re.match(r"^\d+(?:,\d+)?[pd]$", tok):
+            continue
+        paths.add(tok.lstrip("./") or tok)
+    return paths or {head}
+
+
 def _read_target_paths(tool_name: str, params: Any, kind: str = "") -> Set[str]:
     """Repo-relative paths a read/grep call targets, normalised like brief_paths."""
     if not _is_read_call(tool_name, kind):
@@ -437,6 +478,8 @@ def _progress_guard_note_tool(
     # file read for the stop reason; exempt at most two reads per named file from
     # the guard's counters so a worker can re-check the brief but cannot loop on it.
     read_paths = _read_target_paths(tool_name, params, k)
+    if is_term and not counts_as_edit and not is_test_run and cmd:
+        read_paths = set(read_paths) | _shell_read_paths(cmd)
     if read_paths:
         seen = run.setdefault("files_read", {})
         for path in sorted(read_paths):
@@ -700,9 +743,24 @@ def _pump_pi(
     quota_handler: Optional[Callable[[str, str], None]] = None,
 ) -> None:
     """Log pi JSON stream, track tokens and enforce caps."""
+    def _send_steer(text: str) -> None:
+        stdin = getattr(proc, "stdin", None)
+        if stdin is None or getattr(stdin, "closed", False) or text.startswith("["):
+            return
+        payload = json.dumps({"type": "steer", "message": text.rstrip("\n")}) + "\n"
+        try:
+            try:
+                stdin.write(payload.encode("utf-8", "replace"))
+            except TypeError:
+                stdin.write(payload)
+            stdin.flush()
+        except Exception:
+            pass
+
     def write(text: str) -> None:
         out.write((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
         out.flush()
+        _send_steer(text)
 
     live_writer = _live_writer_for_run(run, "pi")
 
@@ -901,6 +959,698 @@ def _pump_cursor(
                     run["cap_logged"] = spent
                     write(f"[cap] spent {spent} of {run['cap']}, soft {run.get('soft', 0)}")
             _s._check_cap(run)
+
+
+def _pump_codex(
+    proc: subprocess.Popen, out: Any, run: Dict[str, Any],
+    quota_handler: Optional[Callable[[str, str], None]] = None,
+) -> None:
+    """Read `codex exec --json` events, track activity, final text and usage.
+
+    Event shapes (one JSON object per line): thread.started carries the
+    thread id, item.completed with an agent_message item carries assistant
+    text, and turn.completed carries the token usage. The cursor-style
+    assistant/result shapes are accepted too, so a flat fixture parses.
+    """
+    def write(text: str) -> None:
+        out.write((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
+        out.flush()
+
+    def _set_text(text: Any) -> None:
+        if text is not None and str(text).strip():
+            run["last_text"] = str(text)
+            run["response"] = str(text)
+
+    def _apply_usage(usage: Any) -> None:
+        if not isinstance(usage, dict):
+            return
+        usage_out = run.setdefault("usage", {})
+        for k, alt in (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
+                       ("thinking_tokens", "reasoning_output_tokens"), ("cache_read_tokens", "cached_input_tokens")):
+            v = usage.get(k)
+            if v is None and alt in usage:
+                v = usage.get(alt)
+            if v is not None:
+                try:
+                    usage_out[k] = int(v or 0)
+                except Exception:
+                    pass
+        # camelCase fallbacks for reasoning/cache under their other names
+        for k, alt in (("thinking_tokens", "reasoningTokens"), ("cache_read_tokens", "cacheReadTokens")):
+            if usage_out.get(k) in (None, 0) and usage.get(alt) is not None:
+                try:
+                    usage_out[k] = int(usage.get(alt) or 0)
+                except Exception:
+                    pass
+        inp = int(usage_out.get("input_tokens") or 0)
+        outp = int(usage_out.get("output_tokens") or 0)
+        think = int(usage_out.get("thinking_tokens") or 0)
+        cache = int(usage_out.get("cache_read_tokens") or 0)
+        spent = inp + outp + think + int(cache * _cache_weight())
+        # A turn's usage replaces the running total only when it is not
+        # smaller than what we already counted for this same turn stream.
+        if spent > run.get("spent", 0) or not run.get("usage_seen"):
+            run["usage_seen"] = True
+            run["spent"] = run.get("spent", 0) + spent if run.get("usage_events", 0) else spent
+            run["usage_events"] = run.get("usage_events", 0) + 1
+        run["last_step"] = (inp + outp) or run.get("last_step", 0)
+        if run.get("cap"):
+            spent_now = run.get("spent", 0)
+            if run.get("cap_logged") != spent_now:
+                run["cap_logged"] = spent_now
+                write(f"[cap] spent {spent_now} of {run['cap']}, soft {run.get('soft', 0)}")
+        with contextlib.suppress(Exception):
+            _s._check_cap(run)
+
+    for raw in proc.stdout:  # type: ignore[union-attr]
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if not line:
+            continue
+        out.write((line + "\n").encode("utf-8", "replace"))
+        out.flush()
+        if quota_handler:
+            quota_handler(line, "stdout")
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        # Any JSON line is activity.
+        run["last_activity"] = time.time()
+        kind = ev.get("type")
+        thread_id = ev.get("thread_id") or ev.get("session_id")
+        if thread_id:
+            run["conversation"] = thread_id
+        item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
+        if kind in ("item.completed", "item.updated") and item:
+            if item.get("type") == "agent_message":
+                _set_text(item.get("text") or item.get("content"))
+            continue
+        if kind == "turn.completed":
+            _apply_usage(ev.get("usage"))
+            continue
+        if kind in ("turn.failed", "error"):
+            err = ev.get("error") or ev.get("message")
+            if isinstance(err, dict):
+                err = err.get("message") or ""
+            if err and str(err).strip():
+                run["error"] = str(err)
+                run["last_error"] = str(err)
+            continue
+        # Cursor-style fallbacks (assistant / result / agent_message events).
+        if kind == "assistant":
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else ev
+            content = msg.get("content")
+            if isinstance(content, str):
+                _set_text(content)
+            elif isinstance(content, list):
+                parts = [str(p.get("text")) for p in content
+                         if isinstance(p, dict) and p.get("text") and p.get("type") in (None, "text", "output_text")]
+                if parts:
+                    _set_text("\n".join(parts))
+            elif msg.get("text"):
+                _set_text(msg.get("text"))
+        elif kind in ("result", "agent_message"):
+            _set_text(ev.get("result") or ev.get("response") or ev.get("text") or item.get("text"))
+        if ev.get("usage"):
+            _apply_usage(ev.get("usage"))
+
+
+pump_codex = _pump_codex
+
+
+def _pump_grok(
+    proc: subprocess.Popen, out: Any, run: Dict[str, Any],
+    quota_handler: Optional[Callable[[str, str], None]] = None,
+) -> None:
+    """Read `grok -p --output-format streaming-json` events, track activity,
+    final text, token usage and the session id."""
+
+    def _set_text(text: Any) -> None:
+        if text is not None and str(text).strip():
+            run["last_text"] = str(text)
+            run["response"] = str(text)
+
+    for raw in proc.stdout:  # type: ignore[union-attr]
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if not line:
+            continue
+        out.write((line + "\n").encode("utf-8", "replace"))
+        out.flush()
+        if quota_handler:
+            quota_handler(line, "stdout")
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        run["last_activity"] = time.time()
+        kind = ev.get("type")
+        if kind == "text":
+            _set_text(ev.get("data"))
+        elif kind == "tool_call":
+            title = ev.get("title") or ev.get("name") or "tool"
+            out.write((f"[tool] {title}\n").encode("utf-8", "replace"))
+            out.flush()
+        elif kind == "end":
+            usage = ev.get("usage")
+            if isinstance(usage, dict):
+                usage_out = run.setdefault("usage", {})
+                for k in ("input_tokens", "output_tokens", "total_tokens"):
+                    v = usage.get(k)
+                    if v is not None:
+                        try:
+                            usage_out[k] = int(v or 0)
+                        except Exception:
+                            pass
+                inp = int(usage_out.get("input_tokens") or 0)
+                outp = int(usage_out.get("output_tokens") or 0)
+                if not usage_out.get("total_tokens"):
+                    usage_out["total_tokens"] = inp + outp
+                run["last_step"] = (inp + outp) or run.get("last_step", 0)
+                run["usage_seen"] = True
+                run["spent"] = usage_out["total_tokens"]
+            sid = ev.get("sessionId") or ev.get("session_id")
+            if sid:
+                run["conversation"] = str(sid)
+
+
+pump_grok = _pump_grok
+
+
+def _pump_qwen(
+    proc: subprocess.Popen, out: Any, run: Dict[str, Any],
+    quota_handler: Optional[Callable[[str, str], None]] = None,
+) -> None:
+    """Read `qwen -p --output-format stream-json` events, track activity, text and usage.
+
+    Qwen's stream is Claude-Code-like (system/assistant/user/result). Assistant
+    messages carry content blocks, and the final result line carries the
+    session id, token usage, the final text and any error.
+    """
+    def write(text: str) -> None:
+        out.write((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
+        out.flush()
+
+    def _set_text(text: Any) -> None:
+        if text is not None and str(text).strip():
+            run["last_text"] = str(text)
+            run["response"] = str(text)
+
+    def _apply_usage(usage: Any) -> None:
+        if not isinstance(usage, dict):
+            return
+        usage_out = run.setdefault("usage", {})
+        for k, alt in (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
+                       ("thinking_tokens", "reasoning_output_tokens"), ("cache_read_tokens", "cached_input_tokens")):
+            v = usage.get(k)
+            if v is None and alt in usage:
+                v = usage.get(alt)
+            if v is not None:
+                try:
+                    usage_out[k] = int(v or 0)
+                except Exception:
+                    pass
+        inp = int(usage_out.get("input_tokens") or 0)
+        outp = int(usage_out.get("output_tokens") or 0)
+        think = int(usage_out.get("thinking_tokens") or 0)
+        cache = int(usage_out.get("cache_read_tokens") or 0)
+        spent = inp + outp + think + int(cache * _cache_weight())
+        if spent > run.get("spent", 0) or not run.get("usage_seen"):
+            run["usage_seen"] = True
+            run["spent"] = run.get("spent", 0) + spent if run.get("usage_events", 0) else spent
+            run["usage_events"] = run.get("usage_events", 0) + 1
+        run["last_step"] = (inp + outp) or run.get("last_step", 0)
+        if run.get("cap"):
+            spent_now = run.get("spent", 0)
+            if run.get("cap_logged") != spent_now:
+                run["cap_logged"] = spent_now
+                write(f"[cap] spent {spent_now} of {run['cap']}, soft {run.get('soft', 0)}")
+        with contextlib.suppress(Exception):
+            _s._check_cap(run)
+
+    def _record_error(err: Any) -> None:
+        if isinstance(err, dict):
+            err = err.get("message") or ""
+        if err and str(err).strip():
+            run["error"] = str(err)
+            run["last_error"] = str(err)
+            if quota_handler:
+                quota_handler(str(err), "error_event")
+
+    for raw in proc.stdout:  # type: ignore[union-attr]
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if not line:
+            continue
+        out.write((line + "\n").encode("utf-8", "replace"))
+        out.flush()
+        if quota_handler:
+            quota_handler(line, "stdout")
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        run["last_activity"] = time.time()
+        error_text = _s._quota_error_event_text(ev)
+        if error_text and quota_handler:
+            quota_handler(error_text, "error_event")
+        kind = ev.get("type")
+        sid = ev.get("session_id") or ev.get("sessionId")
+        if sid:
+            run["conversation"] = str(sid)
+        if kind == "assistant":
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+            _apply_usage(msg.get("usage"))
+            parts: List[str] = []
+            for block in msg.get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype in ("text", "output_text"):
+                    text = block.get("text")
+                    if text:
+                        parts.append(str(text))
+                elif btype in ("tool_use", "tool_call"):
+                    name = str(block.get("name") or block.get("tool") or "tool")
+                    write(f"[tool] {name}")
+            if parts:
+                _set_text("\n".join(parts))
+        elif kind == "result":
+            _apply_usage(ev.get("usage"))
+            if ev.get("is_error") or str(ev.get("subtype") or "").startswith("error"):
+                _record_error(ev.get("error") or ev.get("result"))
+            if ev.get("result") is not None:
+                _set_text(ev.get("result"))
+        elif kind == "error":
+            _record_error(ev.get("error") or ev.get("message"))
+        elif ev.get("usage"):
+            _apply_usage(ev.get("usage"))
+
+
+pump_qwen = _pump_qwen
+
+
+def _pump_kiro(
+    proc: subprocess.Popen, out: Any, run: Dict[str, Any],
+    quota_handler: Optional[Callable[[str, str], None]] = None,
+) -> None:
+    """Read `kiro-cli chat --no-interactive --output-format stream-json` lines.
+
+    Kiro emits ACP-shaped events wrapped as {"type": ..., "data": ...}:
+    runStarted, metadata (sessionId), sessionUpdate (agent_message_chunk,
+    tool_call, tool_call_update) and runFinished (status, finalText).
+    """
+    def write(text: str) -> None:
+        out.write((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
+        out.flush()
+
+    def _set_text(text: Any) -> None:
+        if text is not None and str(text).strip():
+            run["last_text"] = str(text)
+            run["response"] = str(text)
+
+    for raw in proc.stdout:  # type: ignore[union-attr]
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if not line:
+            continue
+        out.write((line + "\n").encode("utf-8", "replace"))
+        out.flush()
+        if quota_handler:
+            quota_handler(line, "stdout")
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        run["last_activity"] = time.time()
+        kind = ev.get("type")
+        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+        sid = data.get("sessionId") or data.get("session_id")
+        if sid:
+            run["conversation"] = str(sid)
+        if kind == "sessionUpdate":
+            up = data.get("update") if isinstance(data.get("update"), dict) else {}
+            s_up = up.get("sessionUpdate")
+            if s_up == "agent_message_chunk":
+                content = up.get("content") if isinstance(up.get("content"), dict) else {}
+                if content.get("type") in (None, "text"):
+                    _set_text(content.get("text"))
+            elif s_up in ("tool_call", "tool_call_update"):
+                title = up.get("title") or up.get("name") or up.get("kind") or "tool"
+                write(f"[tool] {title}")
+            elif s_up in ("agent_thought_chunk", "thought"):
+                content = up.get("content") if isinstance(up.get("content"), dict) else {}
+                thought = str(content.get("text") or "").strip()
+                if thought:
+                    run["last_thought"] = thought
+            continue
+        if kind in ("runFinished", "runError"):
+            status = str(data.get("status") or "")
+            final = data.get("finalText")
+            if final:
+                _set_text(final)
+            if kind == "runError" or status not in ("", "success"):
+                err = data.get("error") or data.get("message") or status
+                if isinstance(err, dict):
+                    err = err.get("message") or ""
+                if err and str(err).strip():
+                    run["error"] = str(err)
+                    run["last_error"] = str(err)
+            continue
+        if ev.get("usage"):
+            usage = ev.get("usage")
+            if isinstance(usage, dict):
+                usage_out = run.setdefault("usage", {})
+                for k in ("input_tokens", "output_tokens", "total_tokens"):
+                    if usage.get(k) is not None:
+                        try:
+                            usage_out[k] = int(usage.get(k) or 0)
+                        except Exception:
+                            pass
+
+
+pump_kiro = _pump_kiro
+
+
+def _pump_kimi(
+    proc: subprocess.Popen, out: Any, run: Dict[str, Any],
+    quota_handler: Optional[Callable[[str, str], None]] = None,
+) -> None:
+    """Read `kimi -p --output-format stream-json` lines, track text, tools, usage and errors.
+
+    Kimi streams wire-shaped JSON (the same events its sessions log to
+    agents/main/wire.jsonl): a meta line, context.append_message events whose
+    message carries role/content blocks and toolCalls, context.append_loop_event
+    step markers, turn.ended (reason + error), token_counting.turn_recorded and
+    prompt.completed. Plain message lines (role/content, no type) are accepted too.
+    """
+    def write(text: str) -> None:
+        out.write((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
+        out.flush()
+
+    def _set_text(text: Any) -> None:
+        if text is not None and str(text).strip():
+            run["last_text"] = str(text)
+            run["response"] = str(text)
+
+    def _record_error(err: Any) -> None:
+        if isinstance(err, dict):
+            err = err.get("message") or err.get("code") or ""
+        if err and str(err).strip():
+            run["error"] = str(err)
+            run["last_error"] = str(err)
+            if quota_handler:
+                quota_handler(str(err), "error_event")
+
+    def _apply_tokens(tokens: Any) -> None:
+        if isinstance(tokens, bool) or not isinstance(tokens, (int, float)):
+            return
+        t = int(tokens)
+        if t <= 0:
+            return
+        usage_out = run.setdefault("usage", {})
+        usage_out["total_tokens"] = int(usage_out.get("total_tokens") or 0) + t
+        run["spent"] = int(run.get("spent") or 0) + t
+        run["last_step"] = t
+        run["usage_seen"] = True
+
+    def _message(msg: Any) -> None:
+        if not isinstance(msg, dict):
+            return
+        role = str(msg.get("role") or "")
+        parts: List[str] = []
+        content = msg.get("content")
+        blocks = content if isinstance(content, list) else ([content] if content is not None else [])
+        for block in blocks:
+            if isinstance(block, str):
+                if block.strip():
+                    parts.append(block)
+                continue
+            if not isinstance(block, dict):
+                continue
+            btype = str(block.get("type") or "")
+            if btype in ("text", "output_text"):
+                txt = block.get("text")
+                if txt:
+                    parts.append(str(txt))
+            elif btype in ("tool_use", "toolCall", "tool_call"):
+                name = str(block.get("name") or block.get("toolName") or block.get("tool") or "tool")
+                write(f"[tool] {name}")
+            elif btype in ("thinking", "reasoning", "thought"):
+                thought = str(block.get("text") or block.get("thinking") or "").strip()
+                if thought:
+                    run["last_thought"] = thought
+        for call in (msg.get("toolCalls") if isinstance(msg.get("toolCalls"), list) else []):
+            if isinstance(call, dict):
+                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                name = str(call.get("name") or fn.get("name") or "tool")
+                write(f"[tool] {name}")
+        if role in ("", "assistant") and parts:
+            _set_text("\n".join(parts))
+
+    for raw in proc.stdout:  # type: ignore[union-attr]
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if not line:
+            continue
+        out.write((line + "\n").encode("utf-8", "replace"))
+        out.flush()
+        if quota_handler:
+            quota_handler(line, "stdout")
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        run["last_activity"] = time.time()
+        error_text = _s._quota_error_event_text(ev)
+        if error_text and quota_handler:
+            quota_handler(error_text, "error_event")
+        sid = ev.get("session_id") or ev.get("sessionId") or ev.get("conversation_id")
+        if not sid and isinstance(ev.get("session"), dict):
+            sid = ev["session"].get("id") or ev["session"].get("sessionId")
+        if not sid and isinstance(ev.get("message"), dict):
+            sid = ev["message"].get("sessionId")
+        if sid:
+            run["conversation"] = str(sid)
+        kind = str(ev.get("type") or "")
+        if kind == "context.append_message":
+            _message(ev.get("message"))
+        elif kind == "context.append_loop_event":
+            event = ev.get("event") if isinstance(ev.get("event"), dict) else {}
+            if event.get("finishReason") in ("error", "aborted"):
+                run["last_step_error"] = str(event.get("finishReason"))
+        elif kind == "turn.ended":
+            _record_error(ev.get("error"))
+            if str(ev.get("reason") or "") == "failed" and not run.get("error"):
+                _record_error("turn failed")
+        elif kind == "token_counting.turn_recorded":
+            _apply_tokens(ev.get("tokens"))
+        elif kind == "prompt.completed":
+            if str(ev.get("reason") or "") == "failed" and not run.get("error"):
+                _record_error("prompt failed")
+        elif kind in ("message", "assistant", "response") or (not kind and ev.get("role") in ("assistant", "user")):
+            _message(ev)
+        elif ev.get("usage"):
+            usage = ev.get("usage")
+            if isinstance(usage, dict):
+                usage_out = run.setdefault("usage", {})
+                for k in ("input_tokens", "output_tokens", "total_tokens"):
+                    if usage.get(k) is not None:
+                        try:
+                            usage_out[k] = int(usage.get(k) or 0)
+                        except Exception:
+                            pass
+
+
+pump_kimi = _pump_kimi
+
+
+def _pump_vibe(
+    proc: subprocess.Popen, out: Any, run: Dict[str, Any],
+    quota_handler: Optional[Callable[[str, str], None]] = None,
+) -> None:
+    """Read `vibe -p --output streaming` entries, track text, tools, usage and errors.
+
+    Vibe prints one public session entry per JSON line: message entries carry
+    role/content blocks, reasoning entries carry thoughts, effect entries carry
+    tool calls with their state, and checkpoint entries note compaction. The
+    session id is on every entry (sessionId); token usage arrives on usage (or
+    tokenUsage) objects and turn errors on effect state, error or turn lines.
+    """
+    def write(text: str) -> None:
+        out.write((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
+        out.flush()
+
+    def _set_text(text: Any) -> None:
+        if text is not None and str(text).strip():
+            run["last_text"] = str(text)
+            run["response"] = str(text)
+
+    def _record_error(err: Any) -> None:
+        if isinstance(err, dict):
+            err = err.get("message") or err.get("code") or ""
+        if err and str(err).strip():
+            run["error"] = str(err)
+            run["last_error"] = str(err)
+            if quota_handler:
+                quota_handler(str(err), "error_event")
+
+    def _apply_tokens(tokens: Any) -> None:
+        if isinstance(tokens, bool) or not isinstance(tokens, (int, float)):
+            return
+        t = int(tokens)
+        if t <= 0:
+            return
+        usage_out = run.setdefault("usage", {})
+        usage_out["total_tokens"] = int(usage_out.get("total_tokens") or 0) + t
+        run["spent"] = int(run.get("spent") or 0) + t
+        run["last_step"] = t
+        run["usage_seen"] = True
+
+    def _apply_usage(usage: Any) -> None:
+        if not isinstance(usage, dict):
+            return
+        usage_out = run.setdefault("usage", {})
+        for k, alt in (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
+                       ("cached_input_tokens", "cachedInputTokens"), ("total_tokens", "totalTokens")):
+            v = usage.get(k)
+            if v is None and alt in usage:
+                v = usage.get(alt)
+            if v is not None:
+                try:
+                    usage_out[k] = int(v or 0)
+                except Exception:
+                    pass
+        inp = int(usage_out.get("input_tokens") or 0)
+        outp = int(usage_out.get("output_tokens") or 0)
+        total = int(usage_out.get("total_tokens") or 0)
+        if total <= 0:
+            total = inp + outp
+        if total > 0:
+            usage_out["total_tokens"] = total
+            run["spent"] = int(run.get("spent") or 0) + total if run.get("usage_events") else total
+            run["usage_events"] = int(run.get("usage_events") or 0) + 1
+            run["last_step"] = (inp + outp) or total
+            run["usage_seen"] = True
+
+    def _content(blocks: Any) -> List[str]:
+        parts: List[str] = []
+        content = blocks if isinstance(blocks, list) else ([blocks] if blocks is not None else [])
+        for block in content:
+            if isinstance(block, str):
+                if block.strip():
+                    parts.append(block)
+                continue
+            if not isinstance(block, dict):
+                continue
+            btype = str(block.get("type") or "")
+            if btype in ("text", "output_text"):
+                txt = block.get("text")
+                if txt:
+                    parts.append(str(txt))
+            elif btype in ("tool_use", "toolCall", "tool_call"):
+                name = str(block.get("name") or block.get("toolName") or block.get("tool") or "tool")
+                write(f"[tool] {name}")
+            elif btype in ("thinking", "reasoning", "thought"):
+                thought = str(block.get("text") or block.get("thinking") or "").strip()
+                if thought:
+                    run["last_thought"] = thought
+        return parts
+
+    def _message(msg: Any) -> None:
+        if not isinstance(msg, dict):
+            return
+        role = str(msg.get("role") or "")
+        parts = _content(msg.get("content"))
+        if role in ("", "assistant") and parts:
+            _set_text("\n".join(parts))
+
+    def _effect(ev: Dict[str, Any]) -> None:
+        detail = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
+        state = ev.get("state") if isinstance(ev.get("state"), dict) else {}
+        name = str(detail.get("toolName") or ev.get("title") or "tool")
+        write(f"[tool] {name}")
+        status = str(state.get("status") or "")
+        if state.get("error"):
+            _record_error(state.get("error"))
+        elif status in ("failed", "cancelled"):
+            _record_error(state.get("reason") or status)
+
+    for raw in proc.stdout:  # type: ignore[union-attr]
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if not line:
+            continue
+        out.write((line + "\n").encode("utf-8", "replace"))
+        out.flush()
+        if quota_handler:
+            quota_handler(line, "stdout")
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        run["last_activity"] = time.time()
+        error_text = _s._quota_error_event_text(ev)
+        if error_text and quota_handler:
+            quota_handler(error_text, "error_event")
+        sid = ev.get("sessionId") or ev.get("session_id")
+        if not sid and isinstance(ev.get("session"), dict):
+            sid = ev["session"].get("id") or ev["session"].get("sessionId")
+        if sid:
+            run["conversation"] = str(sid)
+        kind = str(ev.get("type") or "")
+        if kind == "message" or (not kind and ev.get("role")):
+            _message(ev)
+        elif kind == "reasoning":
+            thought = str(ev.get("text") or "").strip()
+            if not thought and isinstance(ev.get("summary"), list):
+                thought = " ".join(str(s) for s in ev["summary"] if str(s).strip()).strip()
+            if thought:
+                run["last_thought"] = thought
+        elif kind == "effect":
+            _effect(ev)
+        elif kind == "checkpoint":
+            msg = ev.get("message")
+            if msg:
+                write(f"[checkpoint] {msg}")
+        elif kind == "result":
+            if ev.get("is_error") or str(ev.get("subtype") or "").startswith("error") or ev.get("error"):
+                _record_error(ev.get("error") or ev.get("result"))
+            if ev.get("result") is not None:
+                _set_text(ev.get("result"))
+        elif kind in ("error", "turn.ended", "turn/ended"):
+            if ev.get("error") or str(ev.get("reason") or "") in ("failed", "error"):
+                _record_error(ev.get("error") or ev.get("reason") or "turn failed")
+        elif ev.get("error") and not ev.get("content"):
+            _record_error(ev.get("error"))
+        if ev.get("usage"):
+            _apply_usage(ev.get("usage"))
+        if ev.get("tokenUsage"):
+            _apply_usage(ev.get("tokenUsage"))
+        if ev.get("tokens") is not None:
+            _apply_tokens(ev.get("tokens"))
+
+
+pump_vibe = _pump_vibe
 
 
 def _pump_apple(
@@ -1103,6 +1853,17 @@ def _pump_agy(
         out.write((text.rstrip("\n") + "\n").encode("utf-8", "replace"))
         out.flush()
 
+    from worker_supervision import nudges as _nudges
+
+    def guard_write(text: str) -> None:
+        """Guard lines meant for the model ("make your edit now") also go to the worker's
+        nudge queue: agy has no stdin, so its PreInvocation hook delivers them. Bracketed
+        lines ([progress guard], [call cap]) are log-only status."""
+        write(text)
+        if run.get("worker_id") and not str(text).lstrip().startswith("["):
+            with contextlib.suppress(Exception):
+                _nudges.push(run["worker_id"], text)
+
     live_writer = _live_writer_for_run(run, "antigravity")
 
     for raw in proc.stdout:  # type: ignore[union-attr]
@@ -1131,6 +1892,9 @@ def _pump_agy(
         kind = ev.get("event")
         if kind == "init":
             run["conversation"] = ev.get("conversation_id") or run.get("conversation")
+            if run.get("worker_id") and run.get("conversation"):
+                with contextlib.suppress(Exception):
+                    _nudges.bind_conversation(run["worker_id"], run["conversation"])
         elif kind == "step_update":
             st = ev.get("step_update") or {}
             used = st.get("usage") or {}
@@ -1178,7 +1942,7 @@ def _pump_agy(
                     run["last_tool_input"] = params
                     write(f"[tool] {tool_name}: {_s.one_line(str(detail_log), 200)}")
 
-                    _progress_guard_note_tool(run, write, tool_name, params)
+                    _progress_guard_note_tool(run, guard_write, tool_name, params)
 
                     w_meta = meta if meta is not None else run.get("meta")
                     if w_meta is None and run.get("worker_id"):

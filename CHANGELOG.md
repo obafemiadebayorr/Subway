@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.4.2 - 2026-12-14
+
+### Added
+- **Provider registry**: Every provider is now described in one install catalog. Install, uninstall and sign in from the HUD, with per-provider usage, budgets (per provider, account and window) and account switching all read from the registry instead of being hard-coded.
+- **More providers**: Grok Build (installed with xAI's official script), the Antigravity CLI (`agy`, free with a Google account) in place of the Gemini CLI whose free sign-in ended, DevEco Code (an OpenCode-family terminal agent), and FreeMilk (read-only: its chats and daily/Thirsty sip allowance show in Threads and Usage). Kimi, Qwen, Kiro and Vibe get discovered model lists and can be launched from the composer.
+- **Claude desktop app**: An install target registers Subway as a local MCP server in the Claude desktop app on macOS, Windows and Linux. The app is named as the Code chat that makes a call, and its Code chats are listed under the titles the app shows.
+- **HUD composer**: A git bar under the composer (checkout, changes, branch switch including worktrees, commit & push, project scripts), voice notes with a visualizer, per-thread drafts with a Mat-trans stash that carries attachments, and arrow-key recall of sent messages.
+- **Short pairing**: Link a station with a 6-character code over the relay, or discover nearby stations on the same LAN over UDP.
+- **Configurable depth**: Child thread depth and worker lineage depth are settings, not fixed constants.
+- **Compact tool catalog**: `subway(tool='list')` returns a ~20k compact catalog (name, summary, when to use, arg names) so chat apps can read it; ask for one tool's full schema by name.
+
+### Changed
+- **100x faster provider swap**: Handoffs launch asynchronously from the manifest only, with a context cache and speculative prewarm, and show a clean joined pill.
+- **Zero-polling file watching**: A kqueue/`fs.watch` watcher replaces the remaining polls in the manifest watcher and the editor extension; the old intervals stay only as a fallback.
+- **Uninstalled providers are read-only**: Their chats are labelled read-only with an opt-in "Delete local data" in Settings, desktop apps count as installed, and usage meters show only for providers that are both installed and used.
+- **pi lane**: Only paid (Theos) requests queue; free models run in parallel.
+- **Public mirror**: `publish_mirror --push` also copies the dev repo's GitHub release (title, notes, `.tgz`, `.vsix`) to the public repo.
+
+### Fixed
+- **Installed but unused providers**: Budget checks and routing see every installed provider again; only the HUD usage meters hide providers with no usage yet. A fresh install no longer reads as "isn't detected" or "no agent available".
+- **Usage meters**: A provider whose live limit window is partly used (Claude, Antigravity) counts as used, so its meter is no longer hidden.
+- **quota_status**: No longer fails with KeyError 'cache_read' when a provider reports only input/output tokens.
+- **Manifest state**: Writes made less than 0.5s apart are no longer dropped on the next update.
+- **Composer providers**: The model picker lists only providers installed on this machine; Claude, Antigravity, OpenCode and Local no longer appear from built-in defaults when they aren't installed.
+- **Load older on busy chats**: One click keeps paging until it finds real messages, and paged-in history is no longer evicted as soon as it arrives.
+- **Handoff history**: The first user prompt carries across a swap, tool calls and thinking stream while a segment continues, and cross-provider and pre-compaction turns are preserved.
+- **Worker reliability**: Every finished worker writes a report file, isolated workers see the main checkout's git-ignored folders (`data/`, `venv/` …), and OpenCode plan/explore workers start again.
+- **npm packaging**: Ship the package directories 1.4.1 left out, and block publishing when an imported module isn't packed.
+- **Subway's own mail**: Replying to a worker digest or schedule notice is an acknowledgement and no longer prefix-matches every `subway-*` chat.
+- **Smaller HUD fixes**: The composer git bar is styled, Home's Terminal card counts only open terminals, and saving your name no longer hangs.
+
 ## 1.4.1 - 2026-12-07
 
 ### Added

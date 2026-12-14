@@ -372,7 +372,7 @@ def t_whoami() -> str:
     d = _s.detect_self()
     if not d:
         return f"Unidentified client on this host (station {_s._self_id()})."
-    label = {"claude": "Claude Code", "antigravity": "Antigravity", "opencode": "OpenCode"}.get(d["source"], d["source"])
+    label = {"claude": "Claude Code", "claude-app": "Claude app", "antigravity": "Antigravity", "opencode": "OpenCode"}.get(d["source"], d["source"])
     tab = f" (tab: {d.get('tab_name')})" if d.get("tab_name") else ""
     scope = " Window-level id: pass your chat id as my_chat_id for check_notes." if d.get("synthetic") else ""
     wid = _s.live_worker_id()
@@ -411,8 +411,7 @@ def _ping_launcher(launcher: str, text: str, from_id: str = "") -> None:
                         "text": text,
                     }) + "\n")
 
-# Senders that are Subway itself, not a chat (schedules.py sends run results as "scheduler").
-SYSTEM_SENDERS = frozenset({"scheduler"})
+from core.system_senders import SYSTEM_SENDERS  # noqa: E402  (Subway itself, not a chat)
 
 
 def t_reply_note(msg_id: str, text: str, from_chat: str = "") -> str:

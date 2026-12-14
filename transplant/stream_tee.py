@@ -112,6 +112,16 @@ def _extract_real_session_id(rec: dict) -> Optional[str]:
             val = rec.get("session_id") or rec.get("conversation_id") or rec.get("sessionId")
             if isinstance(val, str) and val:
                 return val
+    # Newer CLIs (kiro metadata/runStarted, vibe message lines, qwen system) carry the real
+    # session id under these envelope types; none of the older providers emit them.
+    if t in ("metadata", "runStarted", "sessionUpdate", "runFinished", "message"):
+        data = rec.get("data") if isinstance(rec.get("data"), dict) else rec
+        val = data.get("sessionId") or data.get("session_id")
+        if isinstance(val, str) and val:
+            return val
+        val = rec.get("sessionId") or rec.get("session_id")
+        if isinstance(val, str) and val:
+            return val
     return None
 
 
@@ -229,6 +239,71 @@ def extract_text(provider: str, line: str) -> Optional[str]:
         if part.get("type") == "text":
             text = part.get("text")
             return text if isinstance(text, str) and text else None
+        return None
+
+    if kind == "cli_stream":
+        # One tolerant shape for the newer headless CLIs (kimi, qwen, kiro, vibe); each
+        # emits its own envelope, so match on the fields they share.
+        t = rec.get("type")
+        # vibe: {"type":"message","role":"assistant","content":[{"type":"text","text":...}]}
+        if t == "message":
+            if rec.get("role") != "assistant":
+                return None
+            parts = rec.get("content")
+            if isinstance(parts, str):
+                return parts or None
+            if isinstance(parts, list):
+                txt = "".join(p.get("text", "") for p in parts
+                              if isinstance(p, dict) and p.get("type") == "text")
+                return txt or None
+            return None
+        # kiro: {"type":"sessionUpdate","data":{"update":{"sessionUpdate":"agent_message_chunk",...}}}
+        if t == "sessionUpdate":
+            upd = (rec.get("data") or {}).get("update") or {}
+            if upd.get("sessionUpdate") != "agent_message_chunk":
+                return None
+            c = upd.get("content") or {}
+            txt = c.get("text") if isinstance(c, dict) else None
+            return txt if isinstance(txt, str) and txt else None
+        if t == "runFinished":
+            data = rec.get("data") or {}
+            status = str(data.get("status") or "success")
+            if status in ("success", "end_turn", "completed"):
+                return None
+            msg = _extract_error_msg(data) or status
+            return msg + "\n"
+        # qwen/kimi claude-like: {"type":"assistant","message":{"content":[{"type":"text","text":...}]}}
+        if t == "assistant":
+            msg = rec.get("message") or {}
+            parts = msg.get("content") or rec.get("content")
+            if isinstance(parts, str):
+                return parts or None
+            if isinstance(parts, list):
+                txt = "".join(p.get("text", "") for p in parts
+                              if isinstance(p, dict) and p.get("type") == "text")
+                return txt or None
+            return None
+        # kimi wire events are role/type keyed and lenient: assistant-role records carry content.
+        if rec.get("role") == "assistant" and t not in ("result",):
+            parts = rec.get("content")
+            if isinstance(parts, str):
+                return parts or None
+            if isinstance(parts, list):
+                txt = "".join(p.get("text", "") for p in parts
+                              if isinstance(p, dict) and p.get("type") == "text")
+                return txt or None
+        # qwen: {"type":"result","subtype":"error_during_execution",...,"error":{...}}
+        if t == "result":
+            if rec.get("is_error") or rec.get("subtype") == "error_during_execution":
+                msg = _extract_error_msg(rec.get("error") or rec)
+                if not msg:
+                    msg = str(rec.get("result") or "") or "error"
+                return msg + "\n"
+            return None
+        if t in ("error", "session.error", "turn.ended"):
+            msg = _extract_error_msg(rec.get("error") or rec.get("data") or rec)
+            if msg and (t != "turn.ended" or rec.get("reason") not in (None, "", "completed", "success", "end_turn")):
+                return msg + "\n"
         return None
 
     return None

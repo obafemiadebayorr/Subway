@@ -66,7 +66,7 @@ const CSS=`
 .hp-ov-head{padding:4px 10px 6px;font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
 @media (max-width:959px){.hp-wb{position:absolute;inset:0;width:100%;max-width:100%;min-width:0;border-left:0;z-index:10}}
 @media (min-width:960px){
-  body.hp-on.hp-wb-on .hp-chat{padding:20px 24px calc(var(--hp-ch,200px) + 44px)}
+  body.hp-on.hp-wb-on .hp-chat{padding:20px 24px calc(var(--hp-ch,200px) + var(--hp-sb,0px) + 44px)}
   body.hp-on.hp-wb-on .cmp{left:calc(60px + (100vw - 120px) * 0.26);width:min(760px,calc((100vw - 120px) * 0.52 - 32px))}}
 body.hp-on.hp-wb-max .cmp{display:none}
 body.hp-on.hp-page-on .cmp, body.hp-on.hp-page-on .hp-cmp-show { display: none !important; }
@@ -150,16 +150,14 @@ body.hp-on.hp-page-on .cmp, body.hp-on.hp-page-on .hp-cmp-show { display: none !
 .cmp-pic{width:16px;height:16px;flex-shrink:0;object-fit:contain;border-radius:4px}
 .cmp-apps{flex:0 1 auto;min-width:0;display:inline-flex;align-items:center;gap:6px;margin-left:2px}
 .cmp-apps[hidden],.cmp-head-ic[hidden],.cmp-head-txt[hidden]{display:none}
-.cmp-apps-ics{display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden}
-.cmp-apps-ics img{width:16px;height:16px;object-fit:contain;flex-shrink:0}
 .cmp-apps-go{display:inline-flex;align-items:center;gap:5px;flex-shrink:0;height:30px;border:0;background:transparent;font:inherit;font-size:12.5px;color:var(--muted);cursor:pointer;padding:0 8px;border-radius:8px}
 .cmp-apps-go:hover{color:var(--ink);background:color-mix(in srgb,var(--ink) 5%,transparent)}
 .cmp-apps-go .cmp-ic{display:grid}
 @media (max-width:760px){.cmp-apps-go .cmp-lbl{display:none}.cmp-apps-go{padding:0 6px}}
-.cmp-chatto{display:flex;align-items:center;gap:6px;margin:0 2px 5px;padding:4px 10px;border-radius:10px;background:color-mix(in srgb,var(--sky-chip) 88%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:var(--sky-ink);font-size:12px;min-width:0}
+.cmp-chatto{display:flex;align-items:center;gap:6px;margin:0 2px 5px;padding:4px 10px;border-radius:10px;background:color-mix(in srgb,var(--sky-chip) 94%,transparent);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);color:var(--sky-ink);font-size:12.5px;font-weight:500;min-width:0}
 .cmp-chatto[hidden]{display:none}
 .cmp-chatto b{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-.cmp-chatto-l,.cmp-chatto-src{opacity:.72;flex-shrink:0}
+.cmp-chatto-l,.cmp-chatto-src{opacity:.85;flex-shrink:0}
 .cmp-chatto .cmp-pop{margin-left:auto;flex-shrink:0}
 .cmp-chatto .cmp-head-btn{height:22px;padding:0 6px;font-size:11.5px;color:inherit;opacity:.85}
 .cmp-chatto .cmp-head-btn:hover{opacity:1;background:color-mix(in srgb,var(--sky-ink) 10%,transparent);color:inherit}
@@ -169,8 +167,9 @@ body.hp-on.hp-page-on .cmp, body.hp-on.hp-page-on .hp-cmp-show { display: none !
 .hp-msg{max-width:min(720px,88%);font-size:14px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink)}
 .hp-msg.user{align-self:flex-end;background:var(--sky-chip);color:var(--sky-ink);padding:10px 14px;border-radius:14px 14px 4px 14px}
 .hp-msg.assistant{align-self:flex-start;padding:2px 2px}
-.hp-msg{content-visibility:auto;contain-intrinsic-size:auto 96px;position:relative}.hp-msg:nth-last-child(-n+10){content-visibility:visible}.hp-mmenu{position:absolute;top:4px;right:4px;opacity:0;border:0;background:transparent;color:var(--muted);cursor:pointer;border-radius:8px;padding:2px 6px;font:inherit}.hp-msg:hover .hp-mmenu,.hp-mmenu:focus-visible{opacity:1}@media (hover:none){.hp-mmenu{opacity:.6}}.hp-chat-note{margin:auto;font-size:13px;color:var(--muted);text-align:center}.hp-skel{display:flex;flex-direction:column;gap:14px}.hp-skel i{display:block;height:44px;border-radius:12px;background:color-mix(in srgb,var(--ink) 7%,transparent);animation:hp-skel 1.1s ease-in-out infinite alternate}.hp-skel i:nth-child(odd){width:60%;align-self:flex-end;height:28px}@keyframes hp-skel{to{opacity:.45}}@media (prefers-reduced-motion:reduce){.hp-skel i{animation:none}}.hp-older{align-self:center;border:1px solid var(--line,color-mix(in srgb,var(--ink) 14%,transparent));background:transparent;border-radius:999px;padding:6px 14px;font:inherit;font-size:12px;color:var(--muted);cursor:pointer}.hp-older:disabled{opacity:.6;cursor:default}.hp-empty{margin:auto;display:flex;flex-direction:column;gap:12px;width:min(360px,100%);padding:24px 16px}.hp-empty-h{font-size:13px;font-weight:600;color:var(--ink);margin:0}.hp-empty-list{display:flex;flex-direction:column;gap:2px}.hp-empty-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 10px;border:0;border-radius:8px;background:none;text-align:left;font:inherit;font-size:13px;color:var(--ink);cursor:pointer}.hp-empty-row:hover,.hp-empty-row:focus-visible{background:var(--ground)}.hp-empty-t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.hp-empty-m{flex-shrink:0;font-size:11px;color:var(--muted)}.hp-empty-new{align-self:flex-start;padding:8px 14px;border:0;border-radius:8px;background:var(--ink);color:#fff;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
-@media (min-width:768px){.hp-chat{padding:28px max(24px,calc((100% - 820px)/2)) calc(var(--hp-ch,200px) + 44px)}.hp-chat .cv-jump-bottom{bottom:calc(var(--hp-ch,200px) + 28px)}}
+.hp-msg{content-visibility:auto;contain-intrinsic-size:auto 96px;position:relative}.hp-msg:nth-last-child(-n+10){content-visibility:visible}.hp-mmenu{position:absolute;top:4px;right:4px;opacity:0;border:0;background:transparent;color:var(--muted);cursor:pointer;border-radius:8px;padding:2px 6px;font:inherit}.hp-msg:hover .hp-mmenu,.hp-mmenu:focus-visible{opacity:1}@media (hover:none){.hp-mmenu{opacity:.6}}.hp-chat-note{margin:auto;font-size:13px;color:var(--muted);text-align:center}.hp-skel{display:flex;flex-direction:column;gap:14px}.hp-skel i{display:block;height:44px;border-radius:12px;background:color-mix(in srgb,var(--ink) 7%,transparent);animation:hp-skel 1.1s ease-in-out infinite alternate}.hp-skel i:nth-child(odd){width:60%;align-self:flex-end;height:28px}@keyframes hp-skel{to{opacity:.45}}@media (prefers-reduced-motion:reduce){.hp-skel i{animation:none}}.hp-older{align-self:center;border:1px solid var(--line,color-mix(in srgb,var(--ink) 18%,transparent));background:color-mix(in srgb,var(--surface,#141820) 84%,transparent);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-radius:999px;padding:6px 14px;font:inherit;font-size:12px;font-weight:500;color:var(--ink);cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.18)}.hp-older:hover{background:var(--surface,#1c2230)}.hp-older:disabled{opacity:.6;cursor:default}.hp-empty{margin:auto;display:flex;flex-direction:column;gap:12px;width:min(360px,100%);padding:24px 16px}.hp-empty-h{font-size:13px;font-weight:600;color:var(--ink);margin:0}.hp-empty-list{display:flex;flex-direction:column;gap:2px}.hp-empty-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 10px;border:0;border-radius:8px;background:none;text-align:left;font:inherit;font-size:13px;color:var(--ink);cursor:pointer}.hp-empty-row:hover,.hp-empty-row:focus-visible{background:var(--ground)}.hp-empty-t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.hp-empty-m{flex-shrink:0;font-size:11px;color:var(--muted)}.hp-empty-new{align-self:flex-start;padding:8px 14px;border:0;border-radius:8px;background:var(--ink);color:#fff;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+.cv-question-live .cv-q-opt{cursor:pointer;transition:background .12s,border-color .12s}.cv-question-live .cv-q-opt:hover{background:color-mix(in srgb,var(--accent,#3b82f6) 10%,transparent);border-color:color-mix(in srgb,var(--accent,#3b82f6) 40%,transparent)}.cv-question-live .cv-q-opt[aria-checked="true"]{background:color-mix(in srgb,var(--accent,#3b82f6) 16%,transparent);border-color:var(--accent,#3b82f6)}.cv-q-bar{display:flex;gap:8px;align-items:center;margin-top:8px}.cv-q-custom{flex:1;min-width:0;padding:6px 10px;border:1px solid var(--line,color-mix(in srgb,var(--ink) 14%,transparent));border-radius:8px;background:var(--surface,transparent);color:var(--ink);font:inherit;font-size:12px}.cv-q-send{padding:6px 12px;border:0;border-radius:8px;background:var(--accent,#3b82f6);color:#fff;font:inherit;font-size:12px;font-weight:600;cursor:pointer}.cv-q-send:disabled{opacity:.55;cursor:default}
+@media (min-width:768px){.hp-chat{padding:28px max(24px,calc((100% - 820px)/2)) calc(var(--hp-ch,200px) + var(--hp-sb,0px) + 44px)}.hp-chat .cv-jump-bottom{bottom:18px;margin-left:auto;margin-right:12px}}
 .hp-tab.page{padding-right:6px}
 .hp-tx,.hp-tmore{display:grid;place-items:center;margin-left:auto;width:22px;height:22px;border:0;border-radius:6px;background:transparent;color:inherit;cursor:pointer;flex-shrink:0;opacity:0}
 .hp-tab:hover .hp-tx,.hp-tab:focus-within .hp-tx,.hp-tab[aria-selected="true"] .hp-tx,
@@ -188,6 +187,8 @@ body.hp-on.hp-page-on .cmp, body.hp-on.hp-page-on .hp-cmp-show { display: none !
 .hp-prov em{font-style:normal;font-weight:500;font-size:11.5px;color:var(--muted)}
 .hp-prov[aria-pressed="true"]{background:var(--ink);border-color:var(--ink);color:var(--surface)}.hp-prov[aria-pressed="true"] *{color:inherit}
 .hp-prov[aria-pressed="true"] em{color:inherit;opacity:.75}
+.hp-prov.gone{border-style:dashed}.hp-prov.gone img,.hp-prov.gone span{opacity:.55;filter:grayscale(1)}
+.hp-gone{display:inline-flex;align-items:center;flex-shrink:0;height:28px;padding:0 10px;border:1px dashed var(--hair);border-radius:8px;font-size:12px;font-weight:500;color:var(--muted);white-space:nowrap}
 .hp-menu,.hp-hover{position:fixed;z-index:60;background:var(--surface);border:1px solid var(--hair);border-radius:12px;box-shadow:0 12px 40px -16px rgba(17,17,17,.35);padding:6px;min-width:220px;color:var(--ink)}
 .hp-menu[hidden],.hp-hover[hidden]{display:none}
 .hp-menu button,.hp-menu .hp-mi{display:flex;align-items:center;gap:8px;width:100%;border:0;background:transparent;font:inherit;font-size:13px;text-align:left;padding:8px 10px;border-radius:8px;color:inherit;cursor:pointer}
@@ -274,16 +275,19 @@ body.hp-on .cmp{width:calc(100vw - 24px);bottom:calc(24px + var(--h) + 16px)}
 @media (prefers-reduced-motion:reduce){.hp-tray,.hp-tray-body,.hp-tray-in,.hp-tray-more svg{transition:none}.hp-tray-in{translate:0 0}}
 @media (min-width:768px){
   .hp-panel{left:60px;right:60px;top:0;bottom:0}
-  .hp-tray{bottom:calc(16px + var(--hp-ch,200px) + 8px)}
+  .hp-tray{bottom:calc(16px + var(--hp-sb,0px) + var(--hp-ch,200px) + 8px)}
   .hp-rail{top:50%;left:10px;transform:translateY(-50%);flex-direction:column}
-  body.hp-on .cmp{width:var(--hp-cw,min(820px,calc(100vw - 144px)));bottom:16px}
+  body.hp-on{--hp-sb:44px}
+  body.hp-on:has(.hp-strip:empty){--hp-sb:0px}
+  body.hp-on .cmp{width:var(--hp-cw,min(820px,calc(100vw - 144px)));bottom:calc(16px + var(--hp-sb))}
   .hp-nav{display:flex;top:50%;right:10px;transform:translateY(-50%);flex-direction:column}
   body.hp-on .dock{display:none}
   .hp-tab{flex-basis:190px}
-  .hp-strip{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + var(--hp-ch,200px) + 8px);z-index:48;padding:0;max-width:calc(100vw - 144px)}}
-@media (min-width:1080px){
-  .hp-strip{left:16px;transform:none;bottom:18px;flex-wrap:wrap;max-width:max(176px,calc((100vw - var(--hp-cw,820px))/2 - 28px));overflow:visible}
-  body.hp-on.hp-wb-on:not(.hp-wb-max) .hp-strip{left:calc(60px + (100vw - 120px) * 0.52 + 12px);max-width:calc((100vw - 120px) * 0.48 - 180px)}}`;
+  /* Provider chips sit in one row under the composer; the composer rises by --hp-sb to make room. */
+  .hp-strip{position:fixed;left:50%;transform:translateX(-50%);bottom:12px;z-index:48;padding:0;height:36px;box-sizing:border-box;
+    width:var(--hp-cw,min(820px,calc(100vw - 144px)));justify-content:safe center;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden}
+  body.hp-on.hp-wb-on .hp-strip{left:calc(60px + (100vw - 120px) * 0.26);width:min(760px,calc((100vw - 120px) * 0.52 - 32px))}
+  body.hp-on.hp-wb-max .hp-strip{display:none}}`;
 document.head.append(Object.assign(document.createElement("style"),{id:"hp-css",textContent:CSS}));
 if(!document.querySelector('link[data-hp-cp]')){const l=document.createElement("link");l.rel="stylesheet";l.href="checkpoint.css";l.dataset.hpCp="1";document.head.appendChild(l);}
 /* Knowledge-work vs SWE layout toggle: load workmode.js + homepanel.css, mount segmented pill. */
@@ -407,7 +411,9 @@ function srcOf(id){const c=chats.find(x=>x.id===id);return(c&&c.source)||pprov;}
 function visibleChats(){let list=chats.filter(c=>c.source===pprov);list=list.filter(c=>!chatMeta(c).deleted);list=list.filter(c=>!isClosed(c)&&(showArchived?!!chatMeta(c).archived:!chatMeta(c).archived));list=list.filter(chatInScope);list.sort((a,b)=>{const ap=chatMeta(a).pinned?1:0,bp=chatMeta(b).pinned?1:0;if(bp!==ap)return bp-ap;return (b.open|0)-(a.open|0)||(Number(b.updated)||0)-(Number(a.updated)||0);});return list;}
 /* Provider pills stay put when a window's scope filters their chats to zero. */
 const seenProv=new Set(Object.keys(SRC));
-const srcs=()=>{const n={};for(const c of chats){if(c.kidstub||chatMeta(c).deleted||isClosed(c)||(!showArchived&&chatMeta(c).archived))continue;if(!chatInScope(c))continue;n[c.source]=(n[c.source]||0)+1;}for(const k of Object.keys(n))if(n[k])seenProv.add(k);if(!n[pprov])n[pprov]=0;const ids=[...new Set([...Object.keys(SRC),...seenProv,...Object.keys(n)])];return ids.map(k=>({id:k,label:SRC[k]||k[0].toUpperCase()+k.slice(1),n:n[k]||0}));};
+const srcs=()=>{const n={};for(const c of chats){if(c.kidstub||chatMeta(c).deleted||isClosed(c)||(!showArchived&&chatMeta(c).archived))continue;if(!chatInScope(c))continue;n[c.source]=(n[c.source]||0)+1;}for(const k of Object.keys(n))if(n[k])seenProv.add(k);if(!n[pprov])n[pprov]=0;const ids=[...new Set([...Object.keys(SRC),...seenProv,...Object.keys(n)])];return ids.map(k=>({id:k,label:SRC[k]||k[0].toUpperCase()+k.slice(1),n:n[k]||0,gone:provGone(k)}));};
+/* A provider whose program was uninstalled: its chats stay readable, the strip and tabs say so. */
+const provGone=k=>!!k&&chats.some(c=>c.source===k&&c.uninstalled);
 async function postAction(id,action,value){const r=await fetch("/api/thread_action",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id,action,value:value==null?"":value})});const d=await r.json().catch(()=>({}));if(!r.ok||d.ok===false)throw new Error(d.error||d.message||`HTTP ${r.status}`);return d;}
 function hideMenu(){menuEl.hidden=true;menuEl.innerHTML="";menuEl.onclick=null;} function hideHover(){clearTimeout(hoverTimer);clearInterval(hoverGuard);hoverTimer=0;hoverGuard=0;hoverEl.hidden=true;}
 function openInNewTab(c){openPage("threads/"+encodeURIComponent(c.id));}
@@ -1106,6 +1112,7 @@ function ensureJumpBottom(){
       jumpBottomBtn.classList.toggle("is-visible",fromBottom>200);
       if(Date.now()-(chatEl._hpUserAt||0)>800)return;
       chatEl._hpStick=fromBottom<80;
+      if(chatEl._hpStick)releaseOlderPages();
       /* remember where the user left each chat tab, as distance from the newest entry */
       if(sel.kind==="chat"&&picked&&!chatEl.hidden)chatScrollMemo.set(picked,{fromBottom,stick:chatEl._hpStick});
     },{passive:true});
@@ -1139,6 +1146,9 @@ function persistentWrap(rs,shell,id){if(!rs.wrap||!rs.wrap.dataset){rs.wrap=docu
 function clearEl(el){if(!el)return;if(typeof el.replaceChildren==="function"){el.replaceChildren();return;}while(el.firstChild)el.removeChild(el.firstChild);}
 /* append-detection: the rendered window may lose mid-list keys (LATEST folds, window slide)
    and gain tail keys -> patch in place; rebuild only when order or identity breaks. */
+/* Back at the newest entry: drop the loaded history pages so the chat shrinks to its normal window. */
+function releaseOlderPages(){const id=picked;if(!id||olderLoad.inFlight||!SC||typeof SC.releaseOlderManifest!=="function")return;
+  if(!SC.releaseOlderManifest(id))return;const rs=renderState.get(id);if(rs)rs.window=MANIFEST_WINDOW;renderChat();}
 function changeInfo(rs,winKeys){
   const prev=rs.keys||[];const n=prev.length;
   if(!n) return {append:null,remove:[],noop:false};
@@ -1620,7 +1630,7 @@ function orderPendingHost(host,shell,pendBeforeReplies){
 function renderChat(){const body=hp.querySelector(".hp-body");ensureThread(body);
   chatEl.hidden=sel.kind!=="chat"&&sel.kind!=="new";threadEl.hidden=chatEl.hidden;if(sel.kind!=="chat")return;
   renderTransit();
-  if(!picked){resetChatShell();const rec=visibleChats().slice(0,6);chatEl.innerHTML=`<div class="hp-empty"><p class="hp-empty-h">${rec.length?"Pick up where you left off":"No chats yet"}</p>${rec.length?`<div class="hp-empty-list">${rec.map(c=>`<button type="button" class="hp-empty-row" data-hp-pick="${esc(c.id)}"><span class="hp-empty-t">${esc(chatTitle(c))}</span><span class="hp-empty-m">${esc(c.source||"")}</span></button>`).join("")}</div>`:""}<button type="button" class="hp-empty-new" data-hp-emptynew>New chat</button></div>`;ensureJumpBottom();return;}
+  if(!picked){resetChatShell();const rec=visibleChats().slice(0,6);chatEl.innerHTML=`<div class="hp-empty"><p class="hp-empty-h">${rec.length?"Pick up where you left off":"No chats yet"}</p>${rec.length?`<div class="hp-empty-list">${rec.map(c=>`<button type="button" class="hp-empty-row" data-hp-pick="${esc(c.id)}"><span class="hp-empty-t">${esc(chatTitle(c))}</span><span class="hp-empty-m">${esc(c.source||"")}${c.uninstalled?" · uninstalled":""}</span></button>`).join("")}</div>`:""}<button type="button" class="hp-empty-new" data-hp-emptynew>New chat</button></div>`;ensureJumpBottom();return;}
   const id=picked;bindChat(id);const c=chatView(id),p=pend.get(id);
   if(!c){resetChatShell();chatEl.innerHTML=SKEL;ensureJumpBottom();renderState.delete(id);return;}
   if(olderLoad.forId===id && c.d){ olderLoad.inFlight=false; if(olderObs&&olderObs.setInFlight) olderObs.setInFlight(false); }
@@ -1705,18 +1715,40 @@ function renderChat(){const body=hp.querySelector(".hp-body");ensureThread(body)
   }
   /* live partials ride separate nodes; prune orphans, render on delta without a layout pass */
   syncLivePartials(id,wrap,mPartials);renderPartials(id,wrap,mPartials);
-  /* pending (optimistic) rendered in its own slot, never inside the manifest list */
+  /* pending (optimistic) rendered in its own slot; when post-send events already landed
+     in shell.manifest before the user turn reconciled, insert the pending user bubble
+     right BEFORE the first post-send node so it never appears below a reply or error. */
+  wrap.querySelectorAll(":scope > .hp-pend-inline").forEach(n=>n.remove());
   clearEl(shell.pend);shell.pend.innerHTML="";
   const reverted=(c&&c.d&&c.d.reverted)||(c&&c.reverted)||0;
   if(!mEvents.length&&!mPartials.length&&!p&&(!rs.keys.length))shell.note.innerHTML=`<p class="hp-chat-note">No messages in this chat yet.</p>`;
   else if(reverted>0){const u=cut&&!cut.sent?` · <button type="button" data-hp-undo style="background:none;border:0;padding:0;color:var(--accent);cursor:pointer;font:inherit">Undo</button>`:"";shell.note.innerHTML=`<p class="hp-chat-note" style="color:var(--muted)">${reverted} ${reverted===1?"message":"messages"} reverted${u}</p>`;}
   else if(shell.note.firstChild)clearEl(shell.note);
   const reconciled=p?realUserTurnArrived(p.text,t,mEvents):false;
+  const pBaseSeq=p?Number(p.baseMaxSeq||0):0;
+  let firstPostNode=null;
+  if(p&&!p.folded&&!reconciled&&rs&&rs.nodes){
+    for(const ev of mEvents){
+      if(!ev||Number(ev.seq||0)<=pBaseSeq)continue;
+      const k=`${ev.id||""}:${ev.seq||0}`;
+      let n=rs.nodes.get(k);
+      while(n&&n.parentNode&&n.parentNode!==wrap)n=n.parentNode;
+      if(n&&n.parentNode===wrap){firstPostNode=n;break;}
+    }
+  }
   const hasUserInManifest=mEvents.some(ev=>ev&&ev.role==="user");
-  const pendBeforeReplies=Boolean(p&&!p.folded&&!reconciled&&!hasUserInManifest&&(mEvents.length>0||mPartials.length>0));
+  const pendBeforeReplies=Boolean(p&&!p.folded&&!reconciled&&!firstPostNode&&!hasUserInManifest&&(mEvents.length>0||mPartials.length>0));
   orderPendingHost(chatEl,shell,pendBeforeReplies);
   if(p&&!p.folded&&!reconciled){
-    shell.pend.insertAdjacentHTML("beforeend",pendAttachHtml(p.attachments||p.previews||[])+`<div class="hp-msg user pending">${esc(p.text)}</div>`);
+    const bubbleHtml=pendAttachHtml(p.attachments||p.previews||[])+`<div class="hp-msg user pending">${esc(p.text)}</div>`;
+    if(firstPostNode){
+      const inlineHost=document.createElement("div");
+      inlineHost.className="hp-pend-inline";
+      inlineHost.innerHTML=bubbleHtml;
+      wrap.insertBefore(inlineHost,firstPostNode);
+    }else{
+      shell.pend.insertAdjacentHTML("beforeend",bubbleHtml);
+    }
   }else if(p&&reconciled&&!p.reconciled){
     /* real manifest user turn arrived (trimmed-text match): clear the optimistic pending turn cleanly */
     p.reconciled=true;p.attachments=[];p.previews=[];
@@ -1729,7 +1761,7 @@ function renderChat(){const body=hp.querySelector(".hp-body");ensureThread(body)
    const minSeq=ms.minSeq;const H=window.SubwayHomePanel||{};const attach=H.attachOlderObserver;
    if(olderObs&&olderObsFor!==id){olderObs.disconnect();olderObs=null;olderObsFor="";}
    if(hasOlder){
-     const onLoad=({before_seq})=>{if(olderLoad.inFlight||Date.now()-(olderLoad.lastAt||0)<400)return;olderLoad.inFlight=true;olderLoad.lastAt=Date.now();olderLoad.forId=id;ob.disabled=true;ob.textContent="Loading…";rs.window+=MANIFEST_WINDOW;SC.loadOlderManifest(id,40).then(r=>{if(r&&r.fetched>MANIFEST_WINDOW)rs.window+=r.fetched-MANIFEST_WINDOW;}).catch(()=>null).finally(()=>{olderLoad.inFlight=false;olderLoad.lastAt=Date.now();if(olderObs&&olderObs.setInFlight)olderObs.setInFlight(false);if(picked===id)renderChat();});};
+     const onLoad=({before_seq})=>{if(olderLoad.inFlight||Date.now()-(olderLoad.lastAt||0)<400){if(!olderLoad.inFlight&&olderObs&&olderObs.setInFlight)olderObs.setInFlight(false);return;}olderLoad.inFlight=true;olderLoad.lastAt=Date.now();olderLoad.forId=id;ob.disabled=true;ob.textContent="Loading…";rs.window+=MANIFEST_WINDOW;SC.loadOlderManifest(id,40).then(r=>{if(r&&r.fetched>MANIFEST_WINDOW)rs.window+=r.fetched-MANIFEST_WINDOW;}).catch(()=>null).finally(()=>{olderLoad.inFlight=false;olderLoad.lastAt=Date.now();if(olderObs&&olderObs.setInFlight)olderObs.setInFlight(false);if(picked===id)renderChat();});};
      if(!olderObs){
        olderObsFor=id;
        if(typeof attach==="function"){olderObs=attach(chatEl,ob,onLoad,{minSeq,hasOlder:true,bottomThreshold:200,rootMargin:"300px 0px 0px 0px"});}
@@ -1755,7 +1787,9 @@ function renderChat(){const body=hp.querySelector(".hp-body");ensureThread(body)
   requestAnimationFrame(()=>{place();requestAnimationFrame(place);});}
 /* Blob-backed texts (over the inline size cap): fetch once, cache by sha, repaint when ready. */
 const blobTexts=new Map();
-function blobText(thread,ref,id){const sha=ref&&ref.blob;if(!sha)return null;const got=blobTexts.get(sha);
+function blobText(thread,ref,id){const sha=ref&&ref.blob;if(!sha)return null;
+  if(ref&&typeof ref.preview==="string"&&/^\s*Conversation to summarize:\s*\n===\s*MESSAGE\s+\d+/i.test(ref.preview))return ref.preview;
+  const got=blobTexts.get(sha);
   if(typeof got==="string")return got;if(got)return null;
   blobTexts.set(sha,fetch(`/api/manifest/blob?thread=${encodeURIComponent(thread)}&sha=${encodeURIComponent(sha)}`,{cache:"force-cache"})
     .then(r=>r.ok?r.text():null).then(t=>{if(t==null){blobTexts.delete(sha);return;}blobTexts.set(sha,t);repaint(id);}).catch(()=>blobTexts.delete(sha)));
@@ -1769,23 +1803,36 @@ const PEND_GIVEUP_MS=240000,PEND_QUIET_MS=2500;
 function stepPend(id,s){const p=pend.get(id);if(!p||p.done||p.steps[0].status!=="done")return;
   const waitIdx=p.steps.length>3?Math.max(1,p.steps.length-2):1,replyIdx=p.steps.length>3?p.steps.length-1:2;
   const t=s.turns||[],L=s.live||{},want=p.text.trim();
+  const ms=SC.getManifestState?SC.getManifestState(id):null;
+  const mEvs=(ms&&Array.isArray(ms.events))?ms.events:[];
+  const mPartials=(ms&&Array.isArray(ms.partials))?ms.partials:[];
+  const baseSeq=Number(p.baseMaxSeq||0);
+  const mi=mEvs.findLastIndex?mEvs.findLastIndex(ev=>ev&&ev.role==="user"&&String((ev.block&&ev.block.text)||"").trim()===want):mEvs.map(ev=>ev&&ev.role==="user"&&String((ev.block&&ev.block.text)||"").trim()===want).lastIndexOf(true);
   const i=t.map(m=>m.role==="user"&&String(m.text||"").trim()===want).lastIndexOf(true);
-  const mine=i>=0||(L.user&&want.startsWith(String(L.user).trim().slice(0,60)));
+  const mine=i>=0||mi>=0||(L.user&&want.startsWith(String(L.user).trim().slice(0,60)));
   if(mine&&!p.seen){p.seen=true;p.steps[waitIdx].detail.push(`message is in the chat · ${secs(p)}s`);}
   (L.activity||[]).forEach(a=>{if(a&&!p.steps[waitIdx].detail.includes(a))p.steps[waitIdx].detail.push(a);});
-  const la=lastA(t),answered=(i>=0&&t.slice(i+1).some(m=>m.role==="assistant"))||(la&&la!==p.baseLast&&(s.total||0)>p.baseTotal);
-  const replying=answered||(L.running&&L.text&&String(L.text).trim());
+  const la=lastA(t);
+  const mStopped=baseSeq>0&&mEvs.find(ev=>ev&&Number(ev.seq||0)>baseSeq&&/stopped before replying/i.test(String((ev.block&&ev.block.text)||"")));
+  if(mStopped){
+    clearTimeout(p.timer);clearTimeout(p.quiet);
+    p.steps[waitIdx].status="error";p.steps[waitIdx].label="Agent stopped before replying";
+    p.done=true;repaint(id);return;
+  }
+  const mAnswered=(mi>=0&&mEvs.slice(mi+1).some(ev=>ev&&ev.role==="assistant"))||(baseSeq>0&&mEvs.some(ev=>ev&&ev.role==="assistant"&&Number(ev.seq||0)>baseSeq));
+  const answered=mAnswered||(i>=0&&t.slice(i+1).some(m=>m.role==="assistant"))||(la&&la!==p.baseLast&&(s.total||0)>p.baseTotal);
+  const replying=answered||(L.running&&L.text&&String(L.text).trim())||mPartials.length>0;
   if(replying&&p.steps[waitIdx].status!=="done"){p.steps[waitIdx].status="done";p.steps[waitIdx].label="Agent is replying";p.steps[replyIdx].status="running";}
   clearTimeout(p.quiet);
-  if(answered&&!L.running)p.quiet=setTimeout(()=>{if(p.done)return;clearTimeout(p.timer);p.steps[waitIdx].label="Agent replied";p.steps[replyIdx].status="done";p.done=true;repaint(id);
+  if(answered&&!L.running&&mPartials.length===0)p.quiet=setTimeout(()=>{if(p.done)return;clearTimeout(p.timer);p.steps[waitIdx].label="Agent replied";p.steps[replyIdx].status="done";p.done=true;repaint(id);
     setTimeout(()=>{p.folded=`Replied in ${(n=>n<60?n+"s":Math.floor(n/60)+"m"+(n%60?" "+n%60+"s":""))(secs(p))}`;repaint(id);},1200);},PEND_QUIET_MS);}
 /* A send to a chat that isn't the open tab keeps its own subscription until the reply lands. */
 function followPend(id){if(id===subId)return;const p=pend.get(id);if(!p||p.done||p.unsub)return;
   p.unsub=SC.subscribe(id,s=>{stepPend(id,s);repaint(id);if(p.done&&p.unsub){p.unsub();p.unsub=null;if(id!==subId)SC.close(id);}});fetchChat(id);}
 document.addEventListener("composer:sending",e=>{const {chat:id,text,label}=e.detail||{};if(!id)return;const prev=pend.get(id);if(prev){clearTimeout(prev.timer);clearTimeout(prev.quiet);if(prev.unsub)prev.unsub();}
-  const s=SC.get(id),t=s.turns||[];
+  const s=SC.get(id),t=s.turns||[],ms0=SC.getManifestState?SC.getManifestState(id):null;
   const previews=(e.detail&&e.detail.previews!=null)?e.detail.previews:[];
-  pend.set(id,{text:String(text||""),at:Date.now(),baseLast:lastA(t),baseTotal:s.total||0,attachments:pendAttachments(previews),reconciled:false,steps:[
+  pend.set(id,{text:String(text||""),at:Date.now(),baseLast:lastA(t),baseTotal:s.total||0,baseMaxSeq:(ms0&&ms0.maxSeq)||0,attachments:pendAttachments(previews),reconciled:false,steps:[
     {label:`Sending to ${label}`,status:"running",detail:[]},{label:"Waiting for the reply",status:"pending",detail:[]},{label:"Reply in the panel",status:"pending",detail:[]}]});repaint(id);});
 document.addEventListener("composer:sent",async e=>{const {chat:id,method,provider:nextProv,handoff_stats:hs}=e.detail||{};
   if(method==="new"&&id){starting={id,until:Date.now()+60000,timer:0,pending:String(id).startsWith("subway-")};picked=id;setLastPick(pprov,id);winN=20;chatOptOut=null;sel={kind:"chat"};chatsAt=0;
@@ -1816,8 +1863,23 @@ function syncTarget(){const c=C();if(!c?.setChat||sel.kind==="new")return;
   const open=!hp.hidden&&sel.kind==="chat"&&picked&&picked!==chatOptOut;
   const ch=open?(chats.find(x=>x.id===picked)||{id:picked,source:pprov,srcLabel:SRC[pprov]||pprov,label:"this chat"}):null;
   const curProv = (SC.get(picked)?.conversation?.current_provider) || (ch && ch.current) || "";
-  c.setChat(ch?{id:ch.id,source:ch.source,srcLabel:SRC[ch.source]||ch.source,label:(ch.aliases&&ch.aliases[0]&&"@"+String(ch.aliases[0]).replace(/^@/,""))||ch.tab_name||ch.title||ch.label||"this chat",...(curProv?{current:curProv,conv:true}:{})}:null);}
-document.addEventListener("composer:chat-cleared",()=>{chatOptOut=picked;});
+  c.setChat(ch?{id:ch.id,source:ch.source,srcLabel:SRC[ch.source]||ch.source,label:(ch.aliases&&ch.aliases[0]&&"@"+String(ch.aliases[0]).replace(/^@/,""))||ch.tab_name||ch.title||ch.label||"this chat",project_dir:ch.project||ch.project_dir||"",...(curProv?{current:curProv,conv:true}:{})}:null);}
+/* Speculative handoff pre-warm: picking another provider in the composer dropdown starts
+   preparing the swap while the user is still typing. The first render for a chat only
+   records a baseline, so switching chats never warms anything; a later provider change
+   fires once even though composer renders are frequent. */
+let prewarmFor="",prewarmProv="";
+function noteComposerProvider(prov,model,effort){
+  const id=picked;
+  if(!id||sel.kind!=="chat"||!prov)return;
+  if(id!==prewarmFor){prewarmFor=id;prewarmProv=prov;return;}
+  if(prov===prewarmProv)return;
+  prewarmProv=prov;
+  const ch=chats.find(x=>x.id===id)||{};
+  const cur=(SC.get(id)?.conversation?.current_provider)||ch.current||"";
+  if(cur&&prov!==cur)SC.prewarmSwap?.(id,prov,model||"",effort||"");
+}
+document.addEventListener("composer:render",e=>{const d=(e&&e.detail)||{};noteComposerProvider(d.prov,d.model,d.effort);});
 /* Principal swap: an explicit "Make principal" menu click makes a chat the principal of every live work thread.
    POST /api/composer/principal moves the thread's workers (reports follow), open permissions and leases,
    and briefs the new chat. */
@@ -1838,9 +1900,18 @@ function onChatState(id,s){const resolved=s&&s.resolvedId;if(picked===id&&typeof
 function bindChat(id){id=id||"";if(id===subId)return;if(unsub){unsub();unsub=null;}if(unsubManifest){unsubManifest();unsubManifest=null;}const old=subId;subId=id;
   if(old){if(SC.closeManifestStream)SC.closeManifestStream(old);cvState.delete(old);trimBlockCache(id);const p=pend.get(old);if(p&&!p.done)followPend(old);else SC.close(old);}
   if(id){unsub=SC.subscribe(id,s=>onChatState(id,s));fetchChat(id);
-    if(SC.connectManifestStream)SC.connectManifestStream(id);
+    const connectAfterWindow=()=>{
+      if(subId!==id||!SC.connectManifestStream)return;
+      const ms=SC.getManifestState?SC.getManifestState(id):null;
+      const targetId=(ms&&ms.resolvedId)||id;
+      SC.connectManifestStream(targetId);
+    };
+    if(SC.openManifestWindow){
+      Promise.resolve(SC.openManifestWindow(id)).catch(()=>null).finally(connectAfterWindow);
+    }else{connectAfterWindow();}
     if(SC.subscribeManifest)unsubManifest=SC.subscribeManifest(id,(payload)=>{
       const kind=payload&&payload.kind;
+      stepPend(id,SC.get(id));
       if(kind==="delta"){
         /* events arriving while hidden accumulate; render once on show */
         if(panelHidden()||!chatEl||chatEl.hidden){const rs=renderState.get(id);if(rs)rs.hiddenDirty=true;return;}
@@ -1850,6 +1921,10 @@ function bindChat(id){id=id||"";if(id===subId)return;if(unsub){unsub();unsub=nul
     });}}
 document.addEventListener("subway:permission-answer",e=>{const d=e.detail||{};const rid=d.request_id||d.id;if(!rid)return;
   fetch("/api/answer_permission",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({request_id:rid,decision:d.decision})}).catch(()=>{});});
+window.addEventListener("subway:question-answer",e=>{const text=String((e&&e.detail&&e.detail.text)||"").trim();if(!text||!picked)return;
+  const comp=C();
+  if(comp&&typeof comp.sendToChat==="function"){comp.sendToChat(text,()=>{});return;}
+  fetch("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:picked,source:srcOf(picked),message:text})}).catch(()=>{});});
 /* ---- Chat scroll restoration --------------------------------------------
    Remember each chat tab's exact scrollTop; switching to a built-in page and
    back (or to another chat tab and back) restores it without re-fetching. */
@@ -1909,7 +1984,7 @@ function renderTabs(){let list=withKids(visibleChats());
   if(sel.kind==="chat"&&picked&&!list.some(c=>c.id===picked)){const k=chats.find(c=>c.id===picked&&c.source===pprov);if(k&&chatInScope(k))list.unshift(k);else if(starting.id===picked&&Date.now()<starting.until){list.unshift({id:picked,source:pprov,title:starting.pending?"Starting…":"New chat",project:""});}}
   const ptabs=pages.map(p=>{const on=sel.kind==="page"&&sel.r===p.r;return`<div class="hp-tab page" role="tab" tabindex="0" data-hp-page="${esc(p.r)}" aria-selected="${String(on)}">${pageIcon(p.r)}<span>${esc(pageLabel(p.r))}</span><button type="button" class="hp-tx" data-hp-close="${esc(p.r)}" aria-label="Close ${esc(pageLabel(p.r))}">${XS}</button></div>`;}).join("");
   const scope=getScope(pprov);const cap=coverage[pprov];const scopeLabel=scope.mode==="project"?"This project":scope.mode==="folder"?(scope.folder||"Folder"):scope.mode==="open"?"Open windows":"All chats";
-  const head=`<button type="button" class="hp-scope" data-hp-scope title="Load scope: ${esc(scopeLabel)}">Load: ${esc(scopeLabel)}</button>`;
+  const head=`<button type="button" class="hp-scope" data-hp-scope title="Load scope: ${esc(scopeLabel)}">Load: ${esc(scopeLabel)}</button>`+(provGone(pprov)?`<span class="hp-gone" title="${esc(SRC[pprov]||pprov)} was uninstalled. Its chats stay readable; Settings › Providers can delete its local data.">Uninstalled · read only</span>`:"");
   if(!list.length){tabsEl.innerHTML=ptabs+head+(sel.kind==="new"?`<button type="button" class="hp-tab" role="tab" aria-selected="true" data-hp-newtab><span>New ${esc(SRC[pprov]||pprov)} chat</span></button>`:"")+`<span class="hp-tabs-empty">${chatsAt?`No ${esc(SRC[pprov]||pprov)} chats.`:"Loading chats…"}</span>`;tabsEl.querySelector('[aria-selected="true"]')?.scrollIntoView({block:"nearest",inline:"nearest"});return;}
   if(sel.kind!=="new"&&!list.some(c=>c.id===picked)){const lp=lastPick(pprov);picked=(lp&&list.some(c=>c.id===lp))?lp:list[0].id;winN=20;if(!hp.hidden)queueMicrotask(showBody);}
   tabsEl.innerHTML=ptabs+head+(sel.kind==="new"?`<button type="button" class="hp-tab" role="tab" aria-selected="true" data-hp-newtab><span>New ${esc(SRC[pprov]||pprov)} chat</span></button>`:"")+list.map(c=>{const m=chatMeta(c),n=chatTitle(c),on=sel.kind==="chat"&&c.id===picked,kid=!!kidParent(c.id);
@@ -1920,7 +1995,7 @@ function renderTabs(){let list=withKids(visibleChats());
 function renderStrip(){const list=srcs();if(list.length&&!list.some(p=>p.id===pprov))pprov=list[0].id;
   const ps=window.SubwayProviderStyle||{};
   stripEl.innerHTML=list.map(p=>{const st=ps[p.id];const ic=st&&st.src?`<img src="${esc(st.src)}" alt="" aria-hidden="true">`:`<span>${esc(p.label)}</span>`;
-    return`<button type="button" class="hp-prov" data-hp-prov="${esc(p.id)}" aria-pressed="${String(p.id===pprov)}" title="${esc(p.label)} · ${p.n} chats" aria-label="${esc(p.label)} (${p.n} chats)">${ic}<em>${p.n}</em></button>`;}).join("")+clipHtml();
+    const g=p.gone?" · uninstalled":"";return`<button type="button" class="hp-prov${p.gone?" gone":""}" data-hp-prov="${esc(p.id)}" aria-pressed="${String(p.id===pprov)}" title="${esc(p.label)} · ${p.n} chats${g}" aria-label="${esc(p.label)} (${p.n} chats${g})">${ic}<em>${p.n}</em></button>`;}).join("")+clipHtml();
   if(!trayEl.hidden)renderTray();}
 /* Child threads: the paper clip shows while the open chat has child threads; the tray is its agent map. */
 const trayEl=hp.querySelector("#hp-tray");

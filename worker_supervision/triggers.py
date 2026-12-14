@@ -452,7 +452,8 @@ def _run_triggers(worker_id: str, result: Dict[str, Any]) -> None:
                 child_prompt = _units.unit_prompt(str(unit_step["cwd"]), int(unit_step["index"]),
                                                   pinned_verify=unit_step.get("verify"),
                                                   pinned_brief=unit_step.get("brief"),
-                                                  chain_id=str(unit_step.get("chain_id") or ""))  # never the legacy file
+                                                  chain_id=str(unit_step.get("chain_id") or ""),
+                                                  context=unit_step.get("context"))  # never the legacy file
             except (ValueError, KeyError) as exc:
                 _mark_unit_spawn_failed(unit_step, f"no unit prompt: {exc}")
                 _note_step_failed(worker_id, meta, step, f"no unit prompt: {exc}")

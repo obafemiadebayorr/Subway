@@ -79,6 +79,8 @@ def record_to_events(
     current_model: str = "",
 ) -> list[ManifestEvent]:
     events: list[ManifestEvent] = []
+    if record.get("subwayTransplant"):
+        return events
     base = _base_id(record, line_index)
     part = 0
     rec_type = str(record.get("type") or "")
@@ -86,6 +88,8 @@ def record_to_events(
 
     if rec_type == "message":
         msg = record.get("message") if isinstance(record.get("message"), dict) else {}
+        if msg.get("subwayTransplant") or msg.get("subwaySourceProvider"):
+            return events
         msg_role = str(msg.get("role") or "")
 
         if msg_role == "user":

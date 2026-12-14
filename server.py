@@ -84,7 +84,7 @@ try:
 except ImportError:  # Windows: state stays atomic per write, but not serialized across processes.
     fcntl = None  # type: ignore[assignment]
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 if os.environ.get("_SUBWAY_SANDBOX_INITIALIZED") == "1":
     os.environ.pop("SUBWAY_HUD_NO_OPEN", None)
 HOME = os.path.expanduser("~")
@@ -229,7 +229,7 @@ from chat_readers import (claude_open_sessions, _read_tail, _read_head, _claude_
 
 from models.heuristics import _SECRET_PATTERN  # noqa: E402
 
-from chat_readers import (_redact_secrets, _last_tool_line, copilot_read_segments, pi_read_segments, cursor_list, cursor_read, cursor_read_segments, devin_list, devin_read, devin_read_segments)
+from chat_readers import (_redact_secrets, _last_tool_line, copilot_read_segments, pi_read_segments, cursor_list, cursor_read, cursor_read_segments, grok_list, grok_read, grok_read_segments, vibe_list, vibe_read, vibe_read_segments, codex_list, codex_read, codex_read_segments, devin_list, devin_read, devin_read_segments)
 
 
 from usage import _copilot_tokens_for_session
@@ -278,10 +278,12 @@ from system.binary_discovery import (
     find_agy_binary,
     find_claude_binary,
     find_copilot_binary,
+    find_codex_binary,
     find_cursor_binary,
     find_devin_binary,
     find_opencode_binary,
     find_pi_binary,
+    find_qwen_binary,
 )
 
 # ---- Feature B: Live Workspace Guard & Shared Tracks — extracted to guard.py (3/7) ----
@@ -575,7 +577,7 @@ from usage import (compact_at_tokens, _claude_settings_file, _sync_claude_autoco
 
 from usage.glue import _provider_5h_cache
 
-from usage import (_cached_provider_5h_tokens, _newest_claude_transcript_tokens, budget_rows, budget_ping_notice, _provider_budget_reset, enforce_budgets)
+from usage import (_cached_provider_5h_tokens, _newest_claude_transcript_tokens, budget_rows, budget_ping_notice, _provider_budget_reset, enforce_budgets, BUDGET_WINDOWS, DEFAULT_BUDGET_WINDOW, budget_window, split_scope, scope_provider, budget_limit, switch_at_pct, account_order, ordered_accounts, budget_scope_used)
 
 from security.permissions import (set_permission_mode, get_terminal_mode, set_terminal_mode, get_protected_commands, get_protected_exceptions, thread_permission_rows)
 
@@ -715,7 +717,7 @@ from worker_supervision import (stream_activity, _agy_rules, _claude_resume, _ag
 from usage import (_add_usage, _copilot_fresh_input, _normalise_copilot_worker_record, _check_cap, _resume_reuses_cache, _quota_error_event_text)
 
 
-from worker_supervision import (_pump_plain, _pump_pi, _pump_cursor, _pump_apple, _pump_claude, _pump_agy, _process_copilot_event)
+from worker_supervision import (_pump_plain, _pump_pi, _pump_cursor, _pump_codex, _pump_grok, _pump_qwen, _pump_kiro, _pump_kimi, _pump_vibe, _pump_apple, _pump_claude, _pump_agy, _process_copilot_event)
 
 
 from chat_readers import parse_copilot_jsonl
@@ -997,6 +999,7 @@ _ONBOARDING_USE_WHEN = {
     "list_chats": "Discover active lines/stations across agents and recent sessions.",
     "tag_chat": "Pin a chat to an @alias so others can address it by name.",
     "claim_file": "Lease a file BEFORE editing to avoid multi-agent collisions.",
+    "lock": "Lease a file (claim) or one function (claim_symbol) BEFORE editing, so agents don't collide.",
     "claim_symbol": "Lease one function so others can edit the rest of the file.",
     "set_principal": "Hand a thread's principal baton to another chat, with its leases and notes.",
     "read_symbol": "Read one function or class (and optionally its callers) instead of a whole file.",
@@ -1023,23 +1026,119 @@ _ONBOARDING_USE_WHEN = {
     "chat_branch": "Give this chat its own branch and worktree so other chats can't overwrite its edits.",
     "land_chat": "Land this chat's branch (3-way merge; overlaps go to the Landing view).",
     "resolve_conflict": "Queue an isolated resolver worker for one landing overlap.",
+    "spin": "Run a multi-node delegation graph when one worker is not enough; prefer spin_worker for single tasks.",
+    "subway": "Call any Subway tool by name, including reloaded ones; start with tool='list' to browse the catalog.",
+    "chat.agent": "Hold a threaded dialogue with another agent, or collect consensus votes on a shared track.",
+    "worker_archive": "Archive one finished worker when clearing the HUD; prefer archive_history for all at once.",
+    "worker_unarchive": "Restore one archived worker when you need its record or log queryable again.",
+    "archive_settings": "Set retention for archived workers, or run cleanup now; active workers are never touched.",
+    "list_skills": "Discover skills this station can lend before borrowing one; filter by query or line.",
+    "borrow_skill": "Borrow a skill's instructions to follow it here, without installing anything locally.",
+    "railyard": "Browse the provider feature registry when you need a thin index of skills, agents, or MCP.",
+    "use_feature": "Learn how to invoke a registry feature natively, or get its portable fallback text.",
+    "wake_status": "Check whether this Mac can wake for network access before queueing overnight work.",
+    "wake_queue": "Queue work to run when this Mac wakes, or list, drain, and remove what is waiting.",
+    "wake_settings": "Set which wake-up events notify you: all, outcomes only, failures only, or off.",
+    "whoami": "Confirm your active station ID and line before addressing other stations.",
+    "list_lanes": "List a project's release lanes as a table before choosing one to ship.",
+    "lane": "Manage release lanes: create, freeze, or set the default before shipping.",
+    "ship_lane": "Run the read-only ship preflight (tests, version, changelog) before releasing a lane.",
+    "fetch_file": "Copy a file from a linked station to here when you need it locally; prefer remote_view first.",
+    "send_file": "Copy a local file to a linked station that allows sends; overwrites need overwrite=true.",
+    "remote_write": "Write a file on your own linked station, optionally guarded by a base_sha lock.",
+    "remote_exec": "Run a shell command on your own linked station when local access is not enough.",
+    "station_term": "Run a command via a linked station's terminal API and wait for its full output.",
+    "remote_test": "Run a test command on your own linked station without touching local state.",
+    "tool_search": "Find a Subway tool by keywords or exact name; prefer run_script call('subway', tool='list').",
+    "run_terminal": "Run a command in a user-opted-in editor terminal; refuses terminals without opt-in.",
+    "hub_call": "Call another agent's MCP tool through Subway; workers need it granted via spin_worker.",
+    "run_script": "Batch several Subway or hub calls in one script instead of one round trip per call.",
+    "spin_thread": "Open a named, long-lived thread with a brief; prefer spin_worker for one-off tasks.",
+    "thread_digest": "Get a thread's pending events and last digest, or flush one now; empty means all threads.",
+    "thread_send": "Give an existing thread new work; it wakes on its own conversation, no new chain.",
+    "close_thread": "Close a thread for good, cancelling wakes and optionally cascading to its children.",
+    "reopen_thread": "Reopen a closed thread for fresh work with memory, without rerunning old work.",
+    "worker_step": "Report a finished plan step and fetch the next one; workers only, during a run.",
+    "my_state": "Check your live workers, threads, and open tasks after compaction or when results pile up.",
+    "locate": "Find where task code lives by keywords before feeding results to a worker; model-free.",
+    "apply_edits": "Apply exact known edits without a model, reverting on verify failure; brief must hold code.",
+    "distill_worker": "Turn a finished worker run into a reusable SKILL.md draft, model-free.",
+    "spin_batch": "Process many repetitive files with a local model in resumable chunks; needs user approval.",
+    "spin_swarm": "Queue parallel workers for one task; in god mode, size the swarm before assigning subtasks.",
+    "run_concurrent": "Run independent subtasks at once in isolated workers; refuses overlapping files or dependencies.",
+    "stop_worker": "Stop a running worker's process when it stalls or goes off-brief.",
+    "spin_iteration": "Pit 2-4 agents on the same task through critique rounds until one clears the goal.",
+    "stop_iteration": "Stop a running iteration and record its final report without launching an overseer.",
+    "permission_requests": "List worker permission requests waiting on your user before proceeding.",
+    "answer_permission": "Relay your user's permission answer to a waiting worker; ask them first, never decide.",
+    "watch_workers": "Wait briefly for a worker permission request or a finish instead of polling.",
+    "set_quota": "Record quota limits by hand for a client that cannot report them; live readings win.",
+    "approve_worker": "Launch a pending worker with the approval code your user read in the HUD; never guess it.",
+    "reject_worker": "Reject a pending worker, or stop it if it is already running.",
+    "await_worker": "Block until a worker finishes and get its final report in one call instead of polling.",
+    "worker_status": "Check a worker's status, exit code, or log tail, including archived workers.",
+    "app_action": "Run a gated action on a local app (Calendar, Reminders, AppleScript) in the background.",
+    "hud_status": "Snapshot active lines, leases, swarms, and tracks in one departure-board view.",
+    "start_hud": "Start the Live HUD dashboard; ask your user first, it never starts automatically.",
+    "restart_hud": "Restart a stale HUD cleanly, reloading live modules on its port.",
+    "run_server": "Run or restart the HUD server cleanly, reloading the latest modules.",
+    "copilot_inline": "Request a small single-file inline fill from Copilot; implementer workers only.",
+    "routing_weights": "Inspect learned routing weights and counts to understand model choices.",
+    "post_mail": "Queue a scheduled or event-driven task in the persistent HUD mailbox.",
+    "list_mail": "List mailbox items with state, waiting reason, and next check time.",
+    "mail_ack": "Confirm you received and handled a mailbox message that named your mail_id.",
+    "cancel_mail": "Cancel a queued or waiting mailbox item so it never runs.",
+    "edit_mail": "Edit a queued mailbox item's prompt, provider, or condition before it fires.",
+    "task": "Manage the shared task board: add, update, list, archive, or share board tasks.",
+    "schedule": "Manage station cron schedules: add, list, remove, or toggle recurring prompts.",
+    "hub": "List MCP servers Subway can lend, or one server's tools and schemas.",
+    "terminal": "List shared terminals, or read and search their command history like chats.",
+    "remote_view": "Read or list files on your own linked station; prefer this over copying whole files.",
 }
+
+
+def _catalog_summary(desc: str, limit: int = 140) -> str:
+    """First sentence of a tool description, cut to one short line."""
+    line = " ".join(str(desc or "").split())
+    for stop in (". ", "; "):
+        i = line.find(stop)
+        if 0 < i < limit:
+            return line[: i + 1]
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+
+
+def _subway_catalog(_s: Any, args: Dict[str, Any]) -> str:
+    """subway(tool='list'): a compact catalog (name, summary, use_when, args; * = required).
+    args={'name': 'x'} or {'names': [...]} returns those tools' full input schemas; {'full': true} returns all."""
+    _hidden = getattr(_s, "HIDDEN_TOOLS", ())
+    want = args.get("names") or ([args["name"]] if args.get("name") else [])
+    full = bool(args.get("full"))
+    tools = []
+    for name, (_fn, spec) in _s.TOOLS.items():
+        if name in _hidden or (want and name not in want):
+            continue
+        item: Dict[str, Any] = {"name": name}
+        if want or full:
+            item["description"] = spec.get("description", "")
+            item["inputSchema"] = spec.get("inputSchema", {})
+        else:
+            item["summary"] = _catalog_summary(spec.get("description", ""))
+            schema = spec.get("inputSchema") or {}
+            req = set(schema.get("required") or [])
+            item["args"] = [k + ("*" if k in req else "") for k in (schema.get("properties") or {})]
+        if name in _ONBOARDING_USE_WHEN:
+            item["use_when"] = _ONBOARDING_USE_WHEN[name]
+        tools.append(item)
+    if want or full:
+        return json.dumps(tools, indent=2)
+    return json.dumps(tools, separators=(",", ":"), ensure_ascii=False)
 
 
 def t_subway(tool: str, args: Optional[Dict[str, Any]] = None) -> str:
     """Stable dispatcher to call any Subway tool by name."""
     _s = _lr_server()
     if tool == "list":
-        _hidden = getattr(_s, "HIDDEN_TOOLS", ())
-        tools = []
-        for name, (_fn, spec) in _s.TOOLS.items():
-            if name in _hidden:
-                continue
-            item = {"name": name, "inputSchema": spec.get("inputSchema", {})}
-            if name in _ONBOARDING_USE_WHEN:
-                item["use_when"] = _ONBOARDING_USE_WHEN[name]
-            tools.append(item)
-        return json.dumps(tools, indent=2)
+        return _subway_catalog(_s, args or {})
     entry = _s.TOOLS.get(tool)
     if entry is None:
         msg = f"Error: unknown tool {tool}"
@@ -1176,7 +1275,7 @@ TOOLS = {
         "budget": {"type": "object", "description": "max_tokens, max_seconds, max_tool_calls per node; max_rounds for a ring; policy all_completed|allow_partial."},
         "prompt": {"type": "string"}, "role": {"type": "string"}, "track": {"type": "string"}, "action": {"type": "string"}}}}),
     "subway": (t_subway, {
-        "description": "Stable dispatcher to call any Subway tool (including newly reloaded tools) by name. tool='list' returns names, schemas, and use-when hints.",
+        "description": "Stable dispatcher to call any Subway tool (including newly reloaded tools) by name. tool='list' returns a compact catalog (name, summary, use_when, args); args={'name': X} gives one tool's full schema.",
         "inputSchema": {"type": "object", "required": ["tool"], "properties": {
             "tool": {"type": "string", "description": "Tool name, or 'list' to see current tools."},
             "args": {"type": "object", "description": "Arguments object for the tool."}
@@ -1335,12 +1434,13 @@ TOOLS = {
         "inputSchema": {"type": "object", "properties": {
             "query": {"type": "string", "description": "Filter by name or description."},
             "line": {"type": "string", "description": "Only this provider line, e.g. claude, agy, opencode; or @station for a linked station's skills."},
+            "offset": {"type": "integer", "description": "Skip this many matches (60 per page)."},
         }},
     }),
     "borrow_skill": (t_borrow_skill, {
         "description": "Return a skill's instructions and its local script paths, so this chat can follow it without installing it.",
         "inputSchema": {"type": "object", "required": ["name"], "properties": {
-            "name": {"type": "string", "description": "Skill name, or name@station to borrow from a linked station (instructions only)."},
+            "name": {"type": "string", "description": "Skill name; long skills come folded: name#* for the whole skill, name#<Section> for one section; name@station borrows from a linked station (instructions only)."},
             "line": {"type": "string", "description": "Pick this provider's copy when several have the name."},
         }},
     }),
@@ -1654,10 +1754,12 @@ TOOLS = {
                        "Costs and limits are checked against the agent that will actually run.",
         "inputSchema": {"type": "object", "required": ["role", "prompt"], "properties": {
             "role": {"type": "string", "description": "Brief 2-5 word job title for the worker (e.g. 'Unit Tester')."},
+            "title": {"type": "string", "description": "Display title for the worker; also used as role when role is empty."},
             "prompt": {"type": "string", "description": "Clear actionable instruction for the subagent."},
             "code": {"type": "array", "items": {"type": "string"}, "description": "Deterministic code packet items to include with prompt."},
             "pattern": {"type": "string", "default": "", "description": "Optional named workflow pattern (e.g. quick_fix, feature_build, critical_change, parallel_audit, review_only, boost)."},
             "allowed_files": {"type": "array", "items": {"type": "string"}, "description": "Optional least-files allowlist enforced live by guard.py on edits."},
+            "files": {"type": "array", "items": {"type": "string"}, "description": "Files to focus the worker on; merged into allowed_files."},
             "attachments": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths returned by /api/composer/upload."},
             "provider": {"type": "string", "default": "auto",
                          "description": "'auto' picks the agent from what the task needs. 'local' uses Ollama through OpenCode."},
@@ -1796,9 +1898,7 @@ TOOLS = {
         "description": "List board tasks as a table, optionally for one thread, or pass id for a single task with its detail.",
         "inputSchema": {"type": "object", "required": [], "properties": {"thread": {"type": "string"}, "include_archived": {"type": "boolean", "default": False}, "id": {"type": "string", "description": "Optional task id to show a single task with its detail."}}},
     }),
-    "my_state": (lambda **kw: __import__("core.state_card", fromlist=["*"]).build(
-        str(kw.get("chat_id") or "").strip() or str((__import__("server").detect_self() or {}).get("id") or "")
-    ), {
+    "my_state": (lambda **kw: _my_state(str(kw.get("chat_id") or "").strip()), {
         "description": "This chat's live workers, spawned threads and open tasks in <=20 lines. Call after compaction or when results pile up.",
         "inputSchema": {"type": "object", "required": [], "properties": {"chat_id": {"type": "string", "description": "Chat/session id; defaults to the caller's own chat."}}},
     }),
@@ -2026,10 +2126,12 @@ TOOLS = {
         }},
     }),
     "collect_reports": (t_collect_reports, {
-        "description": "Collect completion reports and log tails from workers on a track.",
+        "description": "Collect completion reports from your newest workers on a track (bounded; worker_ids for specific ones).",
         "inputSchema": {"type": "object", "properties": {
             "track": {"type": "string", "default": "main", "description": "Track name or 'all'."},
             "wait": {"type": "boolean", "default": False, "description": "Wait up to 15s for running workers to finish."},
+            "worker_ids": {"type": "array", "items": {"type": "string"}, "description": "Only these workers (any number)."},
+            "limit": {"type": "integer", "default": 10, "description": "Newest N of your workers (max 50)."},
         }},
     }),
     "estimate_complexity": (t_estimate_complexity, {
@@ -2376,7 +2478,7 @@ _SUBWAY_ONBOARDING_INSTRUCTIONS = (
     "Never run independent tasks one after another; run tasks in sequence (units or then=) when a later step needs an earlier one's context or result. "
     "Code Mode is the default: make Subway calls through run_script from the first one, call('tool', **args) per tool, and return only what you need. Call a tool directly only when it must stand alone (run_script itself, approvals). "
     "Read narrowly: read_outline(file) then read_symbol(file, symbol); grep for line ranges; never read a file over 400 lines whole. "
-    "Call subway with tool='list' for the full catalog."
+    "Call subway with tool='list' for the compact catalog; args={'name': X} for one tool's schema."
     " Principals: lead with the answer, at most 8 lines unless asked, no recaps; think as long as needed."
 )
 
@@ -2454,8 +2556,59 @@ def _alias_for(station: str) -> str:
     return station
 
 
+try:
+    _START_CWD = os.getcwd()
+except OSError:
+    _START_CWD = os.path.expanduser("~")
+
+
+def _enter_caller_folder() -> None:
+    """Run an app-hosted tool call in the calling chat's folder.
+
+    The Claude desktop app starts one Subway process, cwd "/", for all its chats. Tools that
+    default to the current folder (list_lanes, locks, symbols, spin ...) then saw "/" ("Not a git
+    repository: /"). The caller's Code chat records its folder, so each call moves there; a call
+    from an app chat with no folder moves back to where the process started. Calls run one at a
+    time on the read loop; only slow tools run beside it, and they read the folder at start.
+    """
+    me = detect_self() or {}
+    if not me.get("via_app"):
+        return
+    want = str(me.get("cwd") or "")
+    if not want or not os.path.isdir(want):
+        want = _START_CWD
+    try:
+        if os.path.realpath(os.getcwd()) != os.path.realpath(want):
+            os.chdir(want)
+    except OSError:
+        pass
+
+
+def _my_state(chat_id: str = "") -> str:
+    """my_state never answers with nothing: an empty card says who was asked about.
+
+    A chat in the Claude desktop app may also own workers recorded under the app as a whole
+    ("claude-app", before calls were named by chat), so those are included for app callers.
+    """
+    import core.state_card as state_card
+    me = detect_self() or {}
+    cid = chat_id or str(me.get("id") or "")
+    if not cid:
+        return "No caller identity: pass chat_id to see a chat's workers, threads and tasks."
+    card = state_card.build(cid) or ""
+    if not chat_id and me.get("via_app") and cid != "claude-app":
+        extra = state_card.build("claude-app") or ""
+        if extra:
+            card = (card + "\n" if card else "") + "Started from the Claude app (before per-chat names):\n" + extra
+    return card or f"Nothing live for {me.get('tab_name') or cid}: no running workers, spawned threads or open tasks."
+
+
 def handle(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if isinstance(req, dict) and req.get("method") == "tools/call":
+        try:
+            _enter_caller_folder()
+        except Exception:
+            pass
         try:
             _live_wid = live_worker_id()
             is_worker = bool(_live_wid or (os.environ.get("SUBWAY_WORKER") == "1" and not os.environ.get("SUBWAY_WORKER_ID")))

@@ -101,6 +101,7 @@ SCHEMA: List[Dict[str, Any]] = [
     _e("hub_max_remote", "int", None, "workers", "Hub max remote", nullable=True, min=1, max=64),
     _e("acp_pump_enabled", "bool", True, "workers", "Persistent ACP pump", managed=True),
     _e("acp_pump_idle_seconds", "int", 300, "workers", "ACP pump idle timeout (seconds)", managed=True, min=30, max=3600),
+    _e("provider_health_interval", "int", 300, "workers", "Provider status cache interval (seconds)", managed=True, min=0, max=86400),
     # tokens
     _e("nudge_builder_calls", "int", 5, "tokens", "Builder nudge", managed=True, min=2, max=50),
     _e("nudge_other_calls", "int", 7, "tokens", "Other workers nudge", managed=True, min=2, max=50,
@@ -179,6 +180,10 @@ SCHEMA: List[Dict[str, Any]] = [
     _e("workers.iteration.stall_rounds", "int", 2, "delegation", "Stop after rounds without gain (0 = never)", managed=True, min=0, max=10),
     _e("workers.iteration.round_seconds", "int", 600, "delegation", "Seconds per round (0 = no cap)", managed=True, min=0, max=7200),
     _e("workers.iteration.round_tokens", "int", 350000, "delegation", "Tokens per round (0 = no cap)", managed=True, min=0, max=5000000),
+    _e("thread_max_depth", "int", 3, "delegation", "Child thread depth", managed=True, min=1, max=10,
+       help="How many levels of spawned child threads are allowed: 1 = children of the main chat only, 2 = children and grandchildren, and so on. Sibling count is unlimited."),
+    _e("worker_max_depth", "int", 3, "delegation", "Worker lineage depth", managed=True, min=1, max=3,
+       help="How many levels of sub-workers a worker may spawn: 1 = a worker's own sub-workers only, 2 = sub-workers and their sub-workers, 3 = three levels. Chats are level 0."),
     # mail
     _e("mail.mode", "enum", "fast", "mail", "Delivery mode for direct notes", managed=True, choices=["normal", "fast"]),
     _e("mail.wake_offline", "enum", "ask", "mail", "Offline behaviour", managed=True, choices=["off", "ask", "on"]),

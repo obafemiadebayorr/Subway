@@ -19,6 +19,7 @@ from typing import Any, Iterable, Mapping
 
 from manifest.blobs import put_blob
 from manifest.envelope import ManifestEvent, VALID_ROLES, make_envelope
+from manifest.readers import is_transplanted
 
 PROVIDER_ID: str = Path(__file__).stem
 READER_VERSION = 1
@@ -288,6 +289,8 @@ def row_to_events(
     """Convert a single OpenCode SQLite row into validated ``ManifestEvent``s."""
     parsed_data = _parse_json_maybe(row.get("data"))
     data_dict: Mapping[str, Any] = parsed_data if isinstance(parsed_data, Mapping) else {}
+    if is_transplanted(row) or is_transplanted(data_dict):
+        return []
 
     eff_session_id = str(session_id or row.get("session_id") or data_dict.get("sessionID") or "")
     row_id = str(row.get("message_id") or row.get("id") or row.get("rowid") or "")

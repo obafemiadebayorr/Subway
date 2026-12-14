@@ -173,6 +173,238 @@ def _opencode_data_dirs() -> List[str]:
         dirs.append(os.path.join(appdata, "opencode"))
     return dirs
 
+_CODEX_BLOCK_START = "# >>> subway (managed) >>>"
+_CODEX_BLOCK_END = "# <<< subway (managed) <<<"
+
+
+def _codex_home() -> str:
+    return os.path.expanduser(os.environ.get("CODEX_HOME") or os.path.join(_user_home(), ".codex"))
+
+
+def _codex_config_path() -> str:
+    return os.path.join(_codex_home(), "config.toml")
+
+
+def _grok_home() -> str:
+    return os.path.expanduser(os.environ.get("GROK_HOME") or os.path.join(_user_home(), ".grok"))
+
+
+def _grok_config_path() -> str:
+    return os.path.join(_grok_home(), "config.toml")
+
+
+def _vibe_home() -> str:
+    return os.path.expanduser(os.environ.get("VIBE_HOME") or os.path.join(_user_home(), ".vibe"))
+
+
+def _vibe_config_path() -> str:
+    return os.path.join(_vibe_home(), "config.toml")
+
+
+def _kimi_home() -> str:
+    return os.path.expanduser(os.environ.get("KIMI_HOME") or os.path.join(_user_home(), ".kimi-code"))
+
+
+def _kimi_config_path() -> str:
+    return os.path.join(_kimi_home(), "mcp.json")
+
+
+def _kiro_home() -> str:
+    return os.path.expanduser(os.environ.get("KIRO_HOME") or os.path.join(_user_home(), ".kiro"))
+
+
+def _kiro_config_path() -> str:
+    return os.path.join(_kiro_home(), "settings", "mcp.json")
+
+
+def _qwen_home() -> str:
+    return os.path.expanduser(os.environ.get("QWEN_HOME") or os.path.join(_user_home(), ".qwen"))
+
+
+def _qwen_config_path() -> str:
+    return os.path.join(_qwen_home(), "settings.json")
+
+
+def _is_codex_subway_header(stripped: str) -> bool:
+    if not (stripped.startswith("[") and stripped.endswith("]")):
+        return False
+    inner = stripped.strip("[]")
+    # Drop the trailing comment and whitespace/quotes so [mcp_servers."subway"] matches too.
+    inner = inner.split("#", 1)[0]
+    inner = inner.replace('"', "").replace("'", "").replace(" ", "").replace("\t", "")
+    return inner == "mcp_servers.subway" or inner.startswith("mcp_servers.subway.")
+
+
+def _strip_codex_subway_blocks(text: str) -> Tuple[str, bool]:
+    """Remove our marked [mcp_servers.subway] block (or an unmarked legacy one)."""
+    out: List[str] = []
+    found = False
+    skipping = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if skipping == "marked":
+            if _CODEX_BLOCK_END in line:
+                skipping = ""
+            continue
+        if skipping == "section":
+            if stripped.startswith("[") and not _is_codex_subway_header(stripped):
+                skipping = ""  # fall through: this header starts a kept section
+            else:
+                continue
+        if _CODEX_BLOCK_START in line:
+            found = True
+            skipping = "marked"
+            continue
+        if _is_codex_subway_header(stripped):
+            found = True
+            skipping = "section"
+            continue
+        out.append(line)
+    return "\n".join(out), found
+
+
+def _atomic_write_text(path: str, text: str) -> None:
+    dirname = os.path.dirname(os.path.abspath(path))
+    if dirname:
+        os.makedirs(dirname, exist_ok=True)
+    mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else 0o600
+    fd, tmp_path = tempfile.mkstemp(dir=dirname, prefix=".subway_tmp_")
+    try:
+        with open(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _codex_subway_block(cmd: List[str]) -> str:
+    args = ", ".join(json.dumps(a, ensure_ascii=False) for a in cmd[1:])
+    return "\n".join([
+        _CODEX_BLOCK_START,
+        "[mcp_servers.subway]",
+        f"command = {json.dumps(cmd[0], ensure_ascii=False)}",
+        f"args = [{args}]",
+        _CODEX_BLOCK_END,
+    ])
+
+
+_VIBE_BLOCK_START = "# >>> subway (managed) >>>"
+_VIBE_BLOCK_END = "# <<< subway (managed) <<<"
+
+
+def _strip_vibe_subway_blocks(text: str) -> Tuple[str, bool]:
+    """Remove our marked block and any unmarked [[mcp_servers]] table named subway."""
+    lines = text.splitlines()
+    out: List[str] = []
+    found = False
+    in_marked = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if _VIBE_BLOCK_START in line:
+            found = True
+            in_marked = True
+            i += 1
+            continue
+        if in_marked:
+            if _VIBE_BLOCK_END in line:
+                in_marked = False
+            i += 1
+            continue
+        if stripped.replace(" ", "") == "[[mcp_servers]]":
+            j = i + 1
+            while (
+                j < len(lines)
+                and not lines[j].strip().startswith("[")
+                and _VIBE_BLOCK_START not in lines[j]
+            ):
+                j += 1
+            table = lines[i:j]
+            name = ""
+            for row in table[1:]:
+                compact = row.strip().replace(" ", "")
+                if compact.startswith("name="):
+                    name = compact.split("=", 1)[1].strip('"\'')
+            if name in ("subway", "subway-context"):
+                found = True
+                i = j
+                continue
+            out.extend(table)
+            i = j
+            continue
+        out.append(line)
+        i += 1
+    return "\n".join(out), found
+
+
+def _vibe_subway_block(cmd: List[str]) -> str:
+    args = ", ".join(json.dumps(a, ensure_ascii=False) for a in cmd[1:])
+    return "\n".join([
+        _VIBE_BLOCK_START,
+        "[[mcp_servers]]",
+        'name = "subway"',
+        'transport = "stdio"',
+        f"command = {json.dumps(cmd[0], ensure_ascii=False)}",
+        f"args = [{args}]",
+        _VIBE_BLOCK_END,
+    ])
+
+
+def _remove_vibe_subway() -> bool:
+    config_path = _vibe_config_path()
+    if not os.path.exists(config_path):
+        return False
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError as e:
+        print(f"  Error updating {config_path}: {e}")
+        return False
+    body, found = _strip_vibe_subway_blocks(text)
+    if not found:
+        return False
+    body = body.rstrip()
+    try:
+        _atomic_write_text(config_path, body + "\n" if body else "")
+    except Exception as e:
+        print(f"  Error updating {config_path}: {e}")
+        return False
+    return True
+
+
+def _remove_codex_subway() -> bool:
+    return _remove_toml_subway(_codex_config_path(), "Codex")
+
+
+def _remove_toml_subway(config_path: str, label: str) -> bool:
+    """Shared removal for TOML config homes (Codex, Grok Build)."""
+    if not os.path.exists(config_path):
+        return False
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError as e:
+        print(f"  Error updating {config_path}: {e}")
+        return False
+    body, found = _strip_codex_subway_blocks(text)
+    if not found:
+        return False
+    body = body.rstrip()
+    try:
+        _atomic_write_text(config_path, body + "\n" if body else "")
+    except Exception as e:
+        print(f"  Error updating {config_path}: {e}")
+        return False
+    return True
+
+
 def detect_environments() -> Dict[str, Dict[str, Any]]:
     """Probes system to see which supported coding agent environments exist."""
     c_config = os.path.expanduser("~/.claude.json")
@@ -280,8 +512,82 @@ def detect_environments() -> Dict[str, Dict[str, Any]]:
     elif os.path.exists(cursor_dir):
         cursor_detected = True
         cursor_evidence = f"~/.cursor directory exists ({cursor_dir})"
+    elif shutil.which("grok"):
+        cursor_detected = True
+        cursor_evidence = "Grok Build (grok on PATH)"
     else:
         cursor_evidence = "neither cursor CLI nor /Applications/Cursor.app nor ~/.cursor found"
+
+    codex_home = _codex_home()
+    codex_config = _codex_config_path()
+    codex_which = shutil.which("codex")
+    codex_sessions = os.path.join(codex_home, "sessions")
+    codex_detected = False
+    codex_evidence = ""
+    if codex_which:
+        codex_detected = True
+        codex_evidence = f"codex on PATH ({codex_which})"
+    elif os.path.exists(codex_sessions):
+        codex_detected = True
+        codex_evidence = f"sessions folder exists ({codex_sessions})"
+    else:
+        codex_evidence = f"neither codex binary on PATH nor {codex_sessions} found"
+
+    vibe_home = _vibe_home()
+    vibe_config = _vibe_config_path()
+    vibe_which = shutil.which("vibe")
+    vibe_detected = False
+    vibe_evidence = ""
+    if vibe_which:
+        vibe_detected = True
+        vibe_evidence = f"vibe on PATH ({vibe_which})"
+    elif os.path.exists(vibe_home):
+        vibe_detected = True
+        vibe_evidence = f"home directory exists ({vibe_home})"
+    else:
+        vibe_evidence = f"neither vibe binary on PATH nor {vibe_home} found"
+
+    kimi_home = _kimi_home()
+    kimi_config = _kimi_config_path()
+    kimi_which = shutil.which("kimi")
+    kimi_detected = False
+    kimi_evidence = ""
+    if kimi_which:
+        kimi_detected = True
+        kimi_evidence = f"kimi on PATH ({kimi_which})"
+    elif os.path.exists(kimi_home):
+        kimi_detected = True
+        kimi_evidence = f"home directory exists ({kimi_home})"
+    else:
+        kimi_evidence = f"neither kimi binary on PATH nor {kimi_home} found"
+
+    kiro_home = _kiro_home()
+    kiro_config = _kiro_config_path()
+    kiro_which = shutil.which("kiro-cli")
+    kiro_detected = False
+    kiro_evidence = ""
+    if kiro_which:
+        kiro_detected = True
+        kiro_evidence = f"kiro-cli on PATH ({kiro_which})"
+    elif os.path.exists(kiro_home):
+        kiro_detected = True
+        kiro_evidence = f"home directory exists ({kiro_home})"
+    else:
+        kiro_evidence = f"neither kiro-cli binary on PATH nor {kiro_home} found"
+
+    qwen_home = _qwen_home()
+    qwen_config = _qwen_config_path()
+    qwen_which = shutil.which("qwen")
+    qwen_detected = False
+    qwen_evidence = ""
+    if qwen_which:
+        qwen_detected = True
+        qwen_evidence = f"qwen on PATH ({qwen_which})"
+    elif os.path.exists(qwen_home):
+        qwen_detected = True
+        qwen_evidence = f"home directory exists ({qwen_home})"
+    else:
+        qwen_evidence = f"neither qwen binary on PATH nor {qwen_home} found"
 
     devin_config = os.path.expanduser("~/.codeium/windsurf/mcp_config.json")
     devin_app = "/Applications/Devin.app"
@@ -323,12 +629,27 @@ def detect_environments() -> Dict[str, Dict[str, Any]]:
     else:
         copilot_evidence = "neither ~/.copilot directory nor copilot on PATH found"
 
+    cd_config = _claude_desktop_config_path()
+    cd_app = _claude_desktop_app()
+    if cd_app:
+        cd_detected, cd_evidence = True, f"application exists ({cd_app})"
+    elif os.path.isdir(os.path.dirname(cd_config)):
+        cd_detected, cd_evidence = True, f"Claude app data exists ({os.path.dirname(cd_config)})"
+    else:
+        cd_detected, cd_evidence = False, "no Claude desktop app or app data found"
+
     envs = {
         "claude": {
             "name": "Claude Code",
             "detected": claude_detected,
             "evidence": claude_evidence,
             "config": c_config,
+        },
+        "claude-desktop": {
+            "name": "Claude app (desktop chat)",
+            "detected": cd_detected,
+            "evidence": cd_evidence,
+            "config": cd_config,
         },
         "antigravity": {
             "name": "Antigravity (Gemini)",
@@ -353,6 +674,36 @@ def detect_environments() -> Dict[str, Dict[str, Any]]:
             "detected": cursor_detected,
             "evidence": cursor_evidence,
             "config": cursor_config,
+        },
+        "codex": {
+            "name": "Codex",
+            "detected": codex_detected,
+            "evidence": codex_evidence,
+            "config": codex_config,
+        },
+        "vibe": {
+            "name": "Mistral Vibe",
+            "detected": vibe_detected,
+            "evidence": vibe_evidence,
+            "config": vibe_config,
+        },
+        "kimi": {
+            "name": "Kimi Code",
+            "detected": kimi_detected,
+            "evidence": kimi_evidence,
+            "config": kimi_config,
+        },
+        "kiro": {
+            "name": "Kiro CLI",
+            "detected": kiro_detected,
+            "evidence": kiro_evidence,
+            "config": kiro_config,
+        },
+        "qwen": {
+            "name": "Qwen Code",
+            "detected": qwen_detected,
+            "evidence": qwen_evidence,
+            "config": qwen_config,
         },
         "devin": {
             "name": "Devin",
@@ -532,6 +883,13 @@ def install_manifest_hooks(repo_dir: Optional[str] = None) -> Dict[str, bool]:
         h = {"type": "command", "command": cmd, "timeout": 10}  # tool events are grouped; the rest are flat lists
         hooks_data["subway-manifest"] = {ev: ([{"matcher": ".*", "hooks": [h]}] if ev in MANIFEST_AGY_TOOL_EVENTS else [h])
                                          for ev in MANIFEST_AGY_EVENTS}
+        # Mid-run supervisor messages for Subway's agy workers (no stdin in --print): the
+        # PreInvocation hook injects the queued progress-guard lines before each model call.
+        nudge = os.path.abspath(os.path.join(repo_dir, "adapters", "antigravity_nudge.py"))
+        if os.path.exists(nudge):
+            py = sys.executable or ("python" if os.name == "nt" else "python3")
+            ncmd = subprocess.list2cmdline([py, nudge]) if os.name == "nt" else f"{shlex.quote(py)} {shlex.quote(nudge)}"
+            hooks_data["subway-nudge"] = {"PreInvocation": [{"type": "command", "command": ncmd, "timeout": 5}]}
         try:
             _atomic_write_json(hooks_path, hooks_data)
             done["antigravity"] = True
@@ -814,6 +1172,56 @@ def install_claude(server_py: str, py_bin: str) -> Tuple[bool, str]:
     )
 
     return True, f"Connected in {config_path} & commands synced"
+
+
+def _claude_desktop_config_path() -> str:
+    """Claude desktop app's MCP config: macOS Application Support, Windows %APPDATA%, Linux ~/.config."""
+    if sys.platform == "darwin":
+        return os.path.join(_user_home(), "Library", "Application Support", "Claude", "claude_desktop_config.json")
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.join(_user_home(), "AppData", "Roaming")
+        return os.path.join(base, "Claude", "claude_desktop_config.json")
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(_user_home(), ".config")
+    return os.path.join(base, "Claude", "claude_desktop_config.json")
+
+
+def _claude_desktop_app() -> str:
+    """Path of an installed Claude desktop app, or ""."""
+    cands = []
+    if sys.platform == "darwin":
+        cands += ["/Applications/Claude.app", os.path.join(_user_home(), "Applications", "Claude.app")]
+    elif os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA") or ""
+        if local:
+            cands += [os.path.join(local, "AnthropicClaude", "claude.exe"), os.path.join(local, "Programs", "Claude", "Claude.exe")]
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    return ""
+
+
+def install_claude_desktop(server_py: str, py_bin: str) -> Tuple[bool, str]:
+    """Register Subway as a local MCP server in the Claude desktop app (its chat, not Claude Code)."""
+    config_path = _claude_desktop_config_path()
+    try:
+        data = _load_json(config_path)
+    except ValueError as err:
+        reason = str(err)
+        print(f"  Error reading {config_path}: {reason}")
+        return False, reason
+    base_cmd = list(server_command(server_py, py_bin))
+    # A GUI app does not get the login shell's PATH, so the command must be an absolute path.
+    if not os.path.isabs(base_cmd[0]):
+        base_cmd[0] = shutil.which(base_cmd[0]) or base_cmd[0]
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+        data["mcpServers"] = servers
+    servers.pop("subway-context", None)
+    servers["subway"] = {"command": base_cmd[0], "args": base_cmd[1:]}
+    os.makedirs(os.path.dirname(config_path), exist_ok=True)
+    _atomic_write_json(config_path, data)
+    return True, f"Registered in {config_path}; quit and reopen the Claude app to load it"
 
 
 def install_antigravity(server_py: str, py_bin: str) -> Tuple[bool, str]:
@@ -1174,7 +1582,223 @@ def install_cursor(server_py: str, py_bin: str) -> Tuple[bool, str]:
         )
         _safe_write_marked_file(subway_skill, content)
 
+    # Cursor install also connects Grok Build when it is present.
+    grok_msg = ""
+    try:
+        grok_bin = shutil.which("grok")
+    except (AttributeError, OSError):
+        # which() can fail when the host OS and the reported platform disagree.
+        grok_bin = None
+    if grok_bin or os.path.exists(os.path.expanduser("~/.grok/config.toml")) or os.environ.get("GROK_HOME"):
+        try:
+            g_ok, g_msg = install_grok(server_py, py_bin)
+            grok_msg = f"; Grok Build: {g_msg}" if g_ok else f"; Grok Build not connected: {g_msg}"
+        except Exception as e:
+            grok_msg = f"; Grok Build not connected: {e}"
+    return True, f"Connected in {config_path}{grok_msg}"
+
+
+def install_codex(server_py: str, py_bin: str) -> Tuple[bool, str]:
+    """Write a marked [mcp_servers.subway] table into $CODEX_HOME/config.toml.
+
+    The rest of the TOML is preserved verbatim; re-running replaces the marked
+    block (or a legacy unmarked subway table) instead of duplicating it. The
+    pre-install file is backed up once to config.toml.subway-bak.
+    """
+    config_path = _codex_config_path()
+    try:
+        os.makedirs(os.path.dirname(config_path), exist_ok=True)
+        text = ""
+        if os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8") as f:
+                text = f.read()
+    except OSError as err:
+        reason = str(err)
+        print(f"  Error reading {config_path}: {reason}")
+        return False, reason
+
+    cmd = server_command(server_py, py_bin)
+    body, _found = _strip_codex_subway_blocks(text)
+    body = body.rstrip()
+    block = _codex_subway_block(cmd)
+    new_text = f"{body}\n\n{block}\n" if body else f"{block}\n"
+
+    try:
+        bak_path = config_path + ".subway-bak"
+        if os.path.exists(config_path) and not os.path.exists(bak_path):
+            shutil.copy2(config_path, bak_path)
+        _atomic_write_text(config_path, new_text)
+    except OSError as err:
+        reason = str(err)
+        print(f"  Error writing {config_path}: {reason}")
+        return False, reason
     return True, f"Connected in {config_path}"
+
+
+def install_grok(server_py: str, py_bin: str) -> Tuple[bool, str]:
+    """Write a marked [mcp_servers.subway] table into $GROK_HOME/config.toml.
+
+    Modelled on install_codex: the rest of the TOML is preserved verbatim;
+    re-running replaces the marked block (or a legacy unmarked subway table)
+    instead of duplicating it. The pre-install file is backed up once to
+    config.toml.subway-bak.
+    """
+    config_path = _grok_config_path()
+    try:
+        os.makedirs(os.path.dirname(config_path), exist_ok=True)
+        text = ""
+        if os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8") as f:
+                text = f.read()
+    except OSError as err:
+        reason = str(err)
+        print(f"  Error reading {config_path}: {reason}")
+        return False, reason
+
+    cmd = server_command(server_py, py_bin)
+    body, _found = _strip_codex_subway_blocks(text)
+    body = body.rstrip()
+    block = _codex_subway_block(cmd)
+    new_text = f"{body}\n\n{block}\n" if body else f"{block}\n"
+
+    try:
+        bak_path = config_path + ".subway-bak"
+        if os.path.exists(config_path) and not os.path.exists(bak_path):
+            shutil.copy2(config_path, bak_path)
+        _atomic_write_text(config_path, new_text)
+    except OSError as err:
+        reason = str(err)
+        print(f"  Error writing {config_path}: {reason}")
+        return False, reason
+    return True, f"Connected in {config_path}"
+
+
+def install_vibe(server_py: str, py_bin: str) -> Tuple[bool, str]:
+    """Write a marked [[mcp_servers]] table into $VIBE_HOME/config.toml.
+
+    Modelled on install_grok: other entries are preserved verbatim; re-running
+    replaces the marked block (or an unmarked subway table) instead of
+    duplicating it. The pre-install file is backed up once to
+    config.toml.subway-bak.
+    """
+    config_path = _vibe_config_path()
+    try:
+        os.makedirs(os.path.dirname(config_path), exist_ok=True)
+        text = ""
+        if os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8") as f:
+                text = f.read()
+    except OSError as err:
+        reason = str(err)
+        print(f"  Error reading {config_path}: {reason}")
+        return False, reason
+
+    cmd = server_command(server_py, py_bin)
+    body, _found = _strip_vibe_subway_blocks(text)
+    body = body.rstrip()
+    block = _vibe_subway_block(cmd)
+    new_text = f"{body}\n\n{block}\n" if body else f"{block}\n"
+
+    try:
+        bak_path = config_path + ".subway-bak"
+        if os.path.exists(config_path) and not os.path.exists(bak_path):
+            shutil.copy2(config_path, bak_path)
+        _atomic_write_text(config_path, new_text)
+    except OSError as err:
+        reason = str(err)
+        print(f"  Error writing {config_path}: {reason}")
+        return False, reason
+    return True, f"Connected in {config_path}"
+
+
+def _write_json_backup_once(path: str, data: Dict[str, Any]) -> None:
+    dirname = os.path.dirname(os.path.abspath(path))
+    if dirname:
+        os.makedirs(dirname, exist_ok=True)
+    if os.path.exists(path):
+        bak_path = path + ".subway-bak"
+        if not os.path.exists(bak_path):
+            shutil.copy2(path, bak_path)
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    else:
+        mode = 0o600
+    fd, tmp_path = tempfile.mkstemp(dir=dirname, prefix=".subway_tmp_")
+    try:
+        with open(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _install_json_mcp(config_path: str, server_py: str, py_bin: str) -> Tuple[bool, str]:
+    """Write mcpServers.subway into a JSON config, keeping other servers/keys.
+
+    Modelled on install_vibe: other entries are preserved; re-running replaces
+    the subway entry instead of duplicating it. The pre-install file is backed
+    up once to <config>.subway-bak.
+    """
+    try:
+        data = _load_json(config_path)
+    except ValueError as err:
+        reason = str(err)
+        print(f"  Error reading {config_path}: {reason}")
+        return False, reason
+    cmd = server_command(server_py, py_bin)
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+        data["mcpServers"] = servers
+    servers.pop("subway-context", None)
+    servers["subway"] = {"command": cmd[0], "args": cmd[1:]}
+    try:
+        _write_json_backup_once(config_path, data)
+    except OSError as err:
+        reason = str(err)
+        print(f"  Error writing {config_path}: {reason}")
+        return False, reason
+    return True, f"Connected in {config_path}"
+
+
+def _remove_json_mcp(config_path: str) -> bool:
+    """Remove mcpServers.subway from a JSON config; other servers/keys stay."""
+    if not os.path.exists(config_path):
+        return False
+    try:
+        data = _load_json(config_path)
+    except ValueError:
+        return False
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict) or "subway" not in servers:
+        return False
+    del servers["subway"]
+    try:
+        _write_json_backup_once(config_path, data)
+    except OSError:
+        return False
+    return True
+
+
+def install_kimi(server_py: str, py_bin: str) -> Tuple[bool, str]:
+    """Write mcpServers.subway into $KIMI_HOME/mcp.json (default ~/.kimi-code/mcp.json)."""
+    return _install_json_mcp(_kimi_config_path(), server_py, py_bin)
+
+
+def install_kiro(server_py: str, py_bin: str) -> Tuple[bool, str]:
+    """Write mcpServers.subway into $KIRO_HOME/settings/mcp.json (default ~/.kiro/settings/mcp.json)."""
+    return _install_json_mcp(_kiro_config_path(), server_py, py_bin)
+
+
+def install_qwen(server_py: str, py_bin: str) -> Tuple[bool, str]:
+    """Write mcpServers.subway into $QWEN_HOME/settings.json (default ~/.qwen/settings.json)."""
+    return _install_json_mcp(_qwen_config_path(), server_py, py_bin)
 
 
 def install_devin(server_py: str, py_bin: str) -> Tuple[bool, str]:
@@ -1260,11 +1884,18 @@ def install_all() -> int:
     detected_keys = [k for k, v in envs.items() if v["detected"]]
     installers = {
         "claude": install_claude,
+        "claude-desktop": install_claude_desktop,
         "antigravity": install_antigravity,
         "opencode": install_opencode,
         "pi": install_pi,
         "copilot-cli": install_copilot_cli,
         "cursor": install_cursor,
+        "grok": install_grok,
+        "codex": install_codex,
+        "vibe": install_vibe,
+        "kimi": install_kimi,
+        "kiro": install_kiro,
+        "qwen": install_qwen,
         "devin": install_devin,
     }
     all_ok = True
@@ -1409,6 +2040,19 @@ def remove_target(target: str) -> bool:
                     except Exception:
                         pass
 
+    if target in ("claude-desktop", "claude-app", "all"):
+        cd_path = _claude_desktop_config_path()
+        if os.path.exists(cd_path):
+            try:
+                d = _load_json(cd_path)
+                if isinstance(d.get("mcpServers"), dict) and any(k in d["mcpServers"] for k in ("subway", "subway-context")):
+                    for k in ("subway", "subway-context"): d["mcpServers"].pop(k, None)
+                    _atomic_write_json(cd_path, d)
+                    print(f"  ✓ Claude app: Disconnected from {cd_path}")
+                    removed = True
+            except Exception as e:
+                print(f"  Error updating {cd_path}: {e}")
+
     if target in ("antigravity", "gemini", "agy", "all"):
         a_path = os.path.expanduser("~/.gemini/config/mcp_config.json")
         if os.path.exists(a_path):
@@ -1511,6 +2155,36 @@ def remove_target(target: str) -> bool:
                     removed = True
             except Exception as e:
                 print(f"  Error updating {cp_path}: {e}")
+
+    if target in ("codex", "all"):
+        if _remove_toml_subway(_codex_config_path(), "Codex"):
+            print(f"  ✓ Codex: Disconnected from {_codex_config_path()}")
+            removed = True
+
+    if target in ("grok", "all"):
+        if _remove_toml_subway(_grok_config_path(), "Grok Build"):
+            print(f"  ✓ Grok Build: Disconnected from {_grok_config_path()}")
+            removed = True
+
+    if target in ("vibe", "all"):
+        if _remove_vibe_subway():
+            print(f"  ✓ Mistral Vibe: Disconnected from {_vibe_config_path()}")
+            removed = True
+
+    if target in ("kimi", "all"):
+        if _remove_json_mcp(_kimi_config_path()):
+            print(f"  ✓ Kimi Code: Disconnected from {_kimi_config_path()}")
+            removed = True
+
+    if target in ("kiro", "all"):
+        if _remove_json_mcp(_kiro_config_path()):
+            print(f"  ✓ Kiro CLI: Disconnected from {_kiro_config_path()}")
+            removed = True
+
+    if target in ("qwen", "all"):
+        if _remove_json_mcp(_qwen_config_path()):
+            print(f"  ✓ Qwen Code: Disconnected from {_qwen_config_path()}")
+            removed = True
 
     return removed
 
@@ -1644,6 +2318,7 @@ def check_status() -> None:
     print("🚇 Subway Connection Status:\n")
     targets = [
         ("Claude Code", os.path.expanduser("~/.claude.json"), "claude"),
+        ("Claude app", _claude_desktop_config_path(), "claude-desktop"),
         ("Antigravity", os.path.expanduser("~/.gemini/config/mcp_config.json"), "antigravity"),
         ("OpenCode", os.path.join(_opencode_config_dir(), "opencode.json"), "opencode"),
         ("pi (DeepAI Code)", os.path.expanduser("~/.pi/agent/mcp.json"), "pi"),
@@ -1659,7 +2334,7 @@ def check_status() -> None:
             print(f"  Failure: Unreadable config ({err})\n")
             continue
 
-        if key in ("claude", "antigravity", "pi"):
+        if key in ("claude", "claude-desktop", "antigravity", "pi"):
             servers = data.get("mcpServers", {}) if isinstance(data, dict) else {}
             entry = servers.get("subway") or servers.get("subway-context")
         else:
@@ -1928,6 +2603,14 @@ def build_vsix_if_stale(pkg_dir):
     if os.path.isdir(os.path.join(pkg_dir, ".git")) and os.path.exists(vsix) and os.path.exists(src) \
             and os.path.getmtime(src) > os.path.getmtime(vsix):
         _bump_patch(pkg_json)
+    bundler = os.path.join(pkg_dir, "scripts", "bundle_extension_server.py")
+    if os.path.exists(bundler):
+        try:
+            bundled = subprocess.run([sys.executable, bundler], cwd=pkg_dir, capture_output=True, timeout=300)
+            if bundled.returncode != 0:
+                print("  ! could not bundle the Subway server into the editor extension; continuing without it.")
+        except (OSError, subprocess.SubprocessError):
+            print("  ! could not bundle the Subway server into the editor extension; continuing without it.")
     try:
         subprocess.run([npx, "-y", "@vscode/vsce@3", "package", "--allow-missing-repository", "--skip-license",
                         "-o", "subway.vsix"], cwd=vdir, capture_output=True, timeout=300, shell=(os.name == "nt"))
@@ -2013,6 +2696,24 @@ def main() -> None:
         check_status()
         return
 
+    # Offer to add a provider
+    if "--add-provider" in args:
+        from providers import setup as provider_setup
+
+        pos = args.index("--add-provider")
+        add_key = None
+        if pos + 1 < len(args) and not args[pos + 1].startswith("-"):
+            add_key = args[pos + 1]
+        auto_yes = any(flag in args for flag in ("--yes", "-y", "-f", "--force"))
+        provider_setup.offer_providers(
+            detect_environments(),
+            sys.stdin.isatty(),
+            auto_yes,
+            add_key,
+            detect=detect_environments,
+        )
+        return
+
     # Disconnect / Removal
     if "--remove" in args or "--uninstall" in args:
         target = "all"
@@ -2035,9 +2736,17 @@ def main() -> None:
     detected_keys = [k for k, v in envs.items() if v["detected"]]
 
     if not detected_keys:
-        print("\n⚠️  No supported agent environments (Claude, Antigravity, OpenCode, pi) were detected.")
-        print("Please install at least one supported tool before connecting Subway.")
-        return
+        from providers import setup as provider_setup
+
+        auto_yes = any(flag in args for flag in ("--yes", "-y", "-f", "--force"))
+        if not provider_setup.offer_providers(
+            envs, sys.stdin.isatty(), auto_yes, None, detect=detect_environments
+        ):
+            return
+        envs = detect_environments()
+        detected_keys = [k for k, v in envs.items() if v["detected"]]
+        if not detected_keys:
+            return
 
     print("\nDisclaimer & Privacy:")
     print("  Subway runs locally and serves MCP over stdio.")
@@ -2078,11 +2787,18 @@ def main() -> None:
     print(f"\nProceeding to connect Subway to {len(selected_keys)} environment(s):")
     installers = {
         "claude": install_claude,
+        "claude-desktop": install_claude_desktop,
         "antigravity": install_antigravity,
         "opencode": install_opencode,
         "pi": install_pi,
         "copilot-cli": install_copilot_cli,
         "cursor": install_cursor,
+        "grok": install_grok,
+        "codex": install_codex,
+        "vibe": install_vibe,
+        "kimi": install_kimi,
+        "kiro": install_kiro,
+        "qwen": install_qwen,
         "devin": install_devin,
     }
 

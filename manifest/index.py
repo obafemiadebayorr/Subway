@@ -211,7 +211,46 @@ def _read_range(thread: str, offs: list[int], lo: int, hi: int, base_dir: str | 
     return out
 
 
-def page_events(
+def _is_hidden_meta(ev: ManifestEvent) -> bool:
+    block = ev.block
+    return (
+        isinstance(block, dict)
+        and block.get("type") == "meta"
+        and block.get("visibility") == "hidden"
+    )
+
+
+def _page_before_skip_meta(
+    thread: str,
+    seqs: list[int],
+    offs: list[int],
+    hi: int,
+    lim: int,
+    base_dir: str | None,
+) -> tuple[list[ManifestEvent], int | None]:
+    """Walk older events from position *hi* down, dropping hidden meta.
+
+    Returns (kept events ascending, lowest scanned seq) where the lowest
+    scanned seq is the seq of the last event examined, so a caller can
+    continue paging below events that were skipped.
+    """
+    start = max(0, hi - 20 * lim)
+    window = _read_range(thread, offs, start, hi, base_dir)
+    kept: list[ManifestEvent] = []
+    lowest_scanned: int | None = None
+    for ev in reversed(window):
+        if isinstance(ev.seq, int):
+            lowest_scanned = ev.seq
+        if _is_hidden_meta(ev):
+            continue
+        kept.append(ev)
+        if len(kept) >= lim:
+            break
+    kept.reverse()
+    return kept, lowest_scanned
+
+
+def page_events_scanned(
     thread: str,
     *,
     before: int | None = None,
@@ -219,11 +258,12 @@ def page_events(
     around: int | None = None,
     limit: int = 50,
     base_dir: str | None = None,
-) -> list[ManifestEvent]:
-    """Page manifest events by seq (bisect over cached index + seek reads).
+    skip_meta: bool = False,
+) -> tuple[list[ManifestEvent], int | None]:
+    """Like page_events, plus the lowest seq actually scanned.
 
-    Exactly one of before/after/around may be set. If none are set, returns
-    the latest *limit* events. Results are in ascending seq order.
+    The second value is only populated for ``before`` pages; it lets the
+    caller continue below hidden meta events when ``skip_meta`` is set.
     """
     if sum([before is not None, after is not None, around is not None]) > 1:
         raise ValueError("exactly one of before, after, around may be set")
@@ -231,13 +271,18 @@ def page_events(
     seqs, offs = _get_arrays(thread, base_dir=base_dir)
     n = len(seqs)
     if n == 0:
-        return []
+        return [], None
+    lowest_scanned: int | None = None
     if after is not None:
         lo = bisect.bisect_right(seqs, after)
         hi = min(n, lo + lim)
     elif before is not None:
         hi = bisect.bisect_left(seqs, before)
+        if skip_meta:
+            return _page_before_skip_meta(thread, seqs, offs, hi, lim, base_dir)
         lo = max(0, hi - lim)
+        if lo < hi:
+            lowest_scanned = seqs[lo]
     elif around is not None:
         i = bisect.bisect_left(seqs, around)
         if i < n and seqs[i] == around:
@@ -254,7 +299,36 @@ def page_events(
     else:
         hi = n
         lo = max(0, n - lim)
-    return _read_range(thread, offs, lo, hi, base_dir)
+    return _read_range(thread, offs, lo, hi, base_dir), lowest_scanned
+
+
+def page_events(
+    thread: str,
+    *,
+    before: int | None = None,
+    after: int | None = None,
+    around: int | None = None,
+    limit: int = 50,
+    base_dir: str | None = None,
+    skip_meta: bool = False,
+) -> list[ManifestEvent]:
+    """Page manifest events by seq (bisect over cached index + seek reads).
+
+    Exactly one of before/after/around may be set. If none are set, returns
+    the latest *limit* events. Results are in ascending seq order. With
+    ``skip_meta`` and ``before``, hidden meta events are skipped and paging
+    continues below them via :func:`page_events_scanned`.
+    """
+    events, _ = page_events_scanned(
+        thread,
+        before=before,
+        after=after,
+        around=around,
+        limit=limit,
+        base_dir=base_dir,
+        skip_meta=skip_meta,
+    )
+    return events
 
 
 def _load_index(thread: str, base_dir: str | None = None) -> list[tuple[int, int]]:

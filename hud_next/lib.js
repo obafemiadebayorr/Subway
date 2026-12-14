@@ -223,7 +223,7 @@ export function providerColour(id) {
     if (val && val.trim()) return `var(--series-${cleanId})`;
   }
   if (["claude", "antigravity", "opencode", "copilot", "pi", "deepai"].includes(cleanId)) {
-    return `var(--series-${cleanId})`;
+    return `var(--series-${cleanId}, var(--accent))`;
   }
   let hash = 0;
   for (let i = 0; i < cleanId.length; i++) {

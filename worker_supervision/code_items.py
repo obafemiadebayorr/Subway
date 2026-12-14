@@ -38,6 +38,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 import terminals
 from terminals import native as native_terminals
 import threads
+from system.binary_discovery import node_bin
 try:
     import fcntl
 except ImportError:  # Windows: state stays atomic per write, but not serialized across processes.
@@ -88,7 +89,7 @@ _JS_SYMBOL_SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath
 
 def _js_ast_span(abs_path: str, target: str) -> Optional[Tuple[int, int, str]]:
     """Exact (start, end, kind) of a JS symbol via acorn (bin/js-symbol.mjs), or None if not found or unparsable."""
-    node = shutil.which("node")
+    node = node_bin()
     if not node or not os.path.isfile(_JS_SYMBOL_SCRIPT):
         return None
     try:
@@ -601,7 +602,7 @@ def outline(abs_path: str) -> str:
             pass
 
     if abs_path.endswith((".js", ".mjs", ".cjs")):
-        node = shutil.which("node")
+        node = node_bin()
         if node and os.path.isfile(_JS_SYMBOL_SCRIPT):
             try:
                 out = subprocess.run([node, _JS_SYMBOL_SCRIPT, abs_path, "--outline"], capture_output=True, text=True, timeout=5)

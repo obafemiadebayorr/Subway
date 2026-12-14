@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from manifest.envelope import ManifestEvent, make_envelope
+from manifest.readers import is_transplanted
 
 PROVIDER_ID = Path(__file__).stem
 READER_VERSION = 2
@@ -435,6 +436,8 @@ def record_to_events(
 ) -> list[ManifestEvent]:
     """Convert a single decoded Siri record (mapping with text/role/timestamp/session_id) to events."""
     events: list[ManifestEvent] = []
+    if is_transplanted(record):
+        return events
     base = str(record.get("id") or session_id or f"line-{line_index}")
     part = 0
     role = str(record.get("role") or "assistant")

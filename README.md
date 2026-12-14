@@ -1,6 +1,6 @@
 # Subway
 
-**One place to run all your AI coding agents.** Subway connects Claude Code, Codex, Cursor, Devin, Antigravity, OpenCode, GitHub Copilot and Pi on your own machine. A conversation can move from one agent to another and keep its history. Agents can read each other's work and hand tasks to workers. You follow everything in one live dashboard, the HUD.
+**One place to run all your AI coding agents.** Subway connects Claude Code, Codex, Cursor, Devin, Antigravity, OpenCode, GitHub Copilot, Grok and Pi on your own machine. A conversation can move from one agent to another and keep its history. Agents can read each other's work and hand tasks to workers. You follow everything in one live dashboard, the HUD.
 
 ![The Subway HUD home: your agents, workers, approvals and linked stations on one map](assets/hud-home.jpg)
 
@@ -153,7 +153,12 @@ Then open the HUD:
 subway hud --open      # http://127.0.0.1:7890
 ```
 
-**In your editor**: install **The Subway** (`singularity-robotics.usesubway`) from your editor's extension store, or let `subway install` add it. It opens the HUD in an editor tab in VS Code, Cursor, Windsurf, Devin and Antigravity, and can wake the editor's own agent when a worker finishes.
+**In your editor**: install **The Subway** (`singularity-robotics.usesubway`). It opens the HUD in an editor tab in VS Code, Cursor, Windsurf, Devin and Antigravity, and can wake the editor's own agent when a worker finishes. Pick one way:
+
+- **VS Code Marketplace**: [The Subway](https://marketplace.visualstudio.com/items?itemName=singularity-robotics.usesubway), or search "The Subway" in the Extensions view.
+- **Open VSX** (Cursor, Windsurf, Antigravity, VSCodium and other editors that use it): [The Subway](https://open-vsx.org/extension/singularity-robotics/usesubway).
+- **From the .vsix**: download `subway-<version>.vsix` from the [latest release](https://github.com/obafemiadebayorr/Subway/releases/latest), then run `code --install-extension subway-<version>.vsix` (or `cursor`, `windsurf`, `antigravity`), or use **Extensions: Install from VSIX...** in the command palette.
+- **From the installer**: `subway install` adds it to the editors it finds.
 
 After updating Subway, reconnect it in your chat (`/mcp`).
 
@@ -167,9 +172,9 @@ After updating Subway, reconnect it in your chat (`/mcp`).
 
 ---
 
-## What's new in 1.4.1
+## What's new in 1.4.2
 
-Thread primers in every agent's own app, failure decisions for workers, Devin workers, a quota watchdog, the Automations view, and fixes for missing thread history and threads opening at an old spot. See the [changelog](CHANGELOG.md).
+A catalog-driven provider registry (install, uninstall and sign in from the HUD), new providers (Grok Build, the Antigravity CLI, DevEco Code and read-only FreeMilk), a Claude desktop app install target, a git bar and voice notes in the composer, short pairing codes, and a 100x faster provider swap. See the [changelog](CHANGELOG.md).
 
 ---
 

@@ -108,10 +108,13 @@ def main() -> None:
         _diag(session_id, payload, tool_name, turn_source)
 
         repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if repo_dir not in sys.path:
+            sys.path.insert(0, repo_dir)
+        from system.binary_discovery import node_bin
         cli_path = os.path.join(repo_dir, "bin", "subway.js")
 
         cmd = [
-            "node",
+            node_bin() or "node",
             cli_path,
             "models.governor",
             "check",

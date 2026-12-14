@@ -34,6 +34,8 @@ function keepHudAlive() {
 }
 const hudReloaders = new Set();  // one per open HUD tab/sidebar: the Reload button re-sets each
 let extensionUri = null;
+let globalStorageDir = null;
+let lastStartMissingPython = false;
 
 function isTerminalSharingActive() {
   const vsSetting = vscode.workspace.getConfiguration('subway').get('terminalSharing.enabled', false);
@@ -720,15 +722,221 @@ async function probeInlineCompletion(opts = {}) {
   }
 }
 
+function hasCommand(cmd, args = ['--version']) {
+  try {
+    const r = cp.spawnSync(cmd, args, {
+      stdio: 'ignore',
+      shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd)
+    });
+    return Boolean(r && r.status === 0);
+  } catch (_) {
+    return false;
+  }
+}
+
 function pythonCommand() {
   const candidates = process.platform === 'win32' ? ['py', 'python', 'python3'] : ['python3', 'python'];
   for (const cmd of candidates) {
     try {
-      const r = cp.spawnSync(cmd, ['--version'], { stdio: 'ignore', shell: process.platform === 'win32' && cmd === 'py' });
-      if (r && r.status === 0) return cmd;
+      const r = cp.spawnSync(cmd, ['--version'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        shell: process.platform === 'win32' && cmd === 'py'
+      });
+      if (r && r.status === 0) {
+        const out = `${r.stdout || ''}${r.stderr || ''}`.trim();
+        if (!out || /Python\s+3(?:\.|\b)/i.test(out)) return cmd;
+      }
     } catch (_) {}
   }
   return null;
+}
+
+function resolveCommandOnPath(name, platform = process.platform, pathEnv = process.env.PATH) {
+  const sep = platform === 'win32' && String(pathEnv || '').includes(';') ? ';' : path.delimiter;
+  const dirs = String(pathEnv || '').split(sep).filter(Boolean);
+  const names = platform === 'win32'
+    ? [`${name}.exe`, `${name}.cmd`, `${name}.bat`, name]
+    : [name];
+  for (const rawDir of dirs) {
+    const dir = rawDir.replace(/^"+|"+$/g, '');
+    if (!dir) continue;
+    for (const base of names) {
+      const full = path.join(dir, base);
+      try {
+        if (!fs.statSync(full).isFile()) continue;
+        if (platform !== 'win32') fs.accessSync(full, fs.constants.X_OK);
+        return path.resolve(full);
+      } catch (_) {}
+    }
+  }
+  return null;
+}
+
+function getNodeShimDir(contextOrDir) {
+  if (typeof contextOrDir === 'string' && contextOrDir) return contextOrDir;
+  if (contextOrDir && typeof contextOrDir === 'object') {
+    if (contextOrDir.globalStorageUri && contextOrDir.globalStorageUri.fsPath) {
+      return contextOrDir.globalStorageUri.fsPath;
+    }
+    if (contextOrDir.globalStoragePath) return contextOrDir.globalStoragePath;
+  }
+  if (globalStorageDir) return globalStorageDir;
+  return path.join(subwayHomeFile(), 'vscode-shim');
+}
+
+function writeNodeShim(contextOrDir) {
+  const dir = getNodeShimDir(contextOrDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const execPath = process.execPath;
+  if (process.platform === 'win32') {
+    const shimPath = path.join(dir, 'subway-node.cmd');
+    const safeExec = String(execPath).replace(/"/g, '');
+    const content = [
+      '@echo off',
+      'setlocal',
+      'set "ELECTRON_RUN_AS_NODE=1"',
+      `"${safeExec}" %*`,
+      'exit /b %ERRORLEVEL%',
+      ''
+    ].join('\r\n');
+    fs.writeFileSync(shimPath, content, 'utf8');
+    return shimPath;
+  }
+  const shimPath = path.join(dir, 'subway-node');
+  const safeExec = String(execPath).replace(/'/g, "'\\''");
+  const content = [
+    '#!/bin/sh',
+    `ELECTRON='${safeExec}'`,
+    'export ELECTRON_RUN_AS_NODE=1',
+    'exec "$ELECTRON" "$@"',
+    ''
+  ].join('\n');
+  fs.writeFileSync(shimPath, content, { encoding: 'utf8', mode: 0o755 });
+  try { fs.chmodSync(shimPath, 0o755); } catch (_) {}
+  return shimPath;
+}
+
+function resolveSubwayNode(contextOrDir) {
+  try {
+    const r = cp.spawnSync('node', ['--version'], { stdio: 'ignore' });
+    if (r && r.status === 0) {
+      return resolveCommandOnPath('node') || 'node';
+    }
+  } catch (_) {}
+  return writeNodeShim(contextOrDir);
+}
+
+function fetchJson(url, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    try {
+      const https = require('https');
+      const req = https.get(url, { timeout: timeoutMs, headers: { 'User-Agent': 'subway-extension' } }, (res) => {
+        if (res.statusCode !== 200) { res.resume(); return finish(null); }
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { data += c; if (data.length > 1000000) { try { req.destroy(); } catch (_) {} } });
+        res.on('end', () => { try { finish(JSON.parse(data)); } catch (_) { finish(null); } });
+      });
+      req.on('error', () => finish(null));
+      req.on('timeout', () => { try { req.destroy(); } catch (_) {} finish(null); });
+    } catch (_) { finish(null); }
+  });
+}
+
+// Latest STABLE CPython 3.x minor ("3.13"), resolved dynamically. Falls back offline.
+async function latestStablePython() {
+  const FALLBACK = '3.13';
+  const data = await fetchJson('https://endoflife.date/api/python.json', 2500);
+  if (!Array.isArray(data)) return FALLBACK;
+  let best = null;
+  const today = new Date();
+  for (const e of data) {
+    const m = String((e && e.cycle) || '').match(/^3\.(\d+)$/);
+    if (!m) continue;
+    const minor = parseInt(m[1], 10);
+    if (!Number.isFinite(minor)) continue;
+    const rd = e && e.releaseDate ? new Date(e.releaseDate) : null;
+    if (rd && !isNaN(rd.getTime()) && rd > today) continue; // skip not-yet-released (pre-release) cycles
+    if (best === null || minor > best) best = minor;
+  }
+  return best === null ? FALLBACK : `3.${best}`;
+}
+
+function notifyRerunServer(message) {
+  const p = vscode.window.showInformationMessage(message, 'Subway: Run / Restart Server');
+  if (p && typeof p.then === 'function') {
+    p.then((pick) => {
+      if (pick === 'Subway: Run / Restart Server') {
+        vscode.commands.executeCommand('subway.runServer');
+      }
+    });
+  }
+}
+
+async function showPythonInstallInstructions(platform = process.platform) {
+  let url = 'https://www.python.org/downloads/';
+  let message = "Install Python 3 with your package manager (for example 'sudo apt-get install -y python3') or from python.org/downloads, then re-run 'Subway: Run / Restart Server'.";
+  if (platform === 'darwin') {
+    url = 'https://www.python.org/downloads/macos/';
+    message = "Install Python 3 with 'brew install python3' or from python.org/downloads/macos, then re-run 'Subway: Run / Restart Server'.";
+  } else if (platform === 'win32') {
+    url = 'https://www.python.org/downloads/windows/';
+    const pyVer = await latestStablePython();
+    message = `Install Python 3 with 'winget install -e --id Python.Python.${pyVer}' or from python.org/downloads/windows (check 'Add python.exe to PATH'), then re-run 'Subway: Run / Restart Server'.`;
+  }
+  try {
+    await vscode.env.openExternal(vscode.Uri.parse(url));
+  } catch (_) {}
+  notifyRerunServer(message);
+}
+
+function launchPythonInstallTerminal(installCmd) {
+  const terminal = vscode.window.createTerminal({ name: 'Subway Python Install' });
+  terminal.show(false);
+  terminal.sendText(installCmd, true);
+  notifyRerunServer("Installing Python 3 in the terminal. Once it finishes, re-run 'Subway: Run / Restart Server'.");
+}
+
+async function offerPythonInstall(platform = process.platform) {
+  const choice = await vscode.window.showErrorMessage(
+    'Subway needs Python 3 to run its server, and Python 3 was not found on PATH.',
+    { modal: true },
+    'Install Python for me',
+    'Show instructions',
+    'Not now'
+  );
+  if (choice === 'Show instructions') {
+    await showPythonInstallInstructions(platform);
+    return false;
+  }
+  if (choice !== 'Install Python for me') {
+    return false;
+  }
+  if (platform === 'darwin') {
+    if (hasCommand('brew', ['--version'])) {
+      launchPythonInstallTerminal('brew install python3');
+    } else {
+      try {
+        await vscode.env.openExternal(vscode.Uri.parse('https://www.python.org/downloads/macos/'));
+      } catch (_) {}
+      notifyRerunServer("Homebrew was not found. Install Python 3 from python.org/downloads/macos, then re-run 'Subway: Run / Restart Server'.");
+    }
+    return false;
+  }
+  if (platform === 'win32') {
+    const pyVer = await latestStablePython();
+    launchPythonInstallTerminal(`winget install -e --id Python.Python.${pyVer}`);
+    return false;
+  }
+  if (platform === 'linux' && hasCommand('apt-get', ['--version'])) {
+    launchPythonInstallTerminal('sudo apt-get install -y python3');
+    return false;
+  }
+  await showPythonInstallInstructions(platform);
+  return false;
 }
 
 function buildServerCandidates() {
@@ -739,8 +947,12 @@ function buildServerCandidates() {
 function serverCandidates(port) {
   const hudArgs = ['hud', String(port), '--no-open'];
   const candidates = [];
+  const bundledServerPy = path.join(__dirname, 'server', 'server.py');
   const serverPy = path.join(__dirname, '..', 'server.py');
   const py = pythonCommand();
+  if (py && fs.existsSync(bundledServerPy)) {
+    candidates.push({ cmd: py, args: [bundledServerPy, ...hudArgs], shell: process.platform === 'win32' && py === 'py' });
+  }
   if (fs.existsSync(serverPy)) {
     if (py) {
       candidates.push({ cmd: py, args: [serverPy, ...hudArgs], shell: process.platform === 'win32' && py === 'py' });
@@ -785,9 +997,16 @@ function spawnDetached(candidate, env) {
 
 async function startOrRestartServer(port) {
   const env = Object.assign({}, process.env, { SUBWAY_HUD_NO_OPEN: '1' });
+  delete env.ELECTRON_RUN_AS_NODE;
+  try {
+    const subwayNode = resolveSubwayNode();
+    if (subwayNode) env.SUBWAY_NODE = subwayNode;
+  } catch (_) {}
   const { candidates, py } = serverCandidates(port);
+  lastStartMissingPython = !py;
   if (!py) {
-    vscode.window.showErrorMessage('Subway could not find Python. Install Python 3 and make sure `python3`, `python`, or `py` is on PATH, then try again.');
+    await offerPythonInstall();
+    return false;
   }
   for (const candidate of candidates) {
     try {
@@ -1114,6 +1333,14 @@ async function startHostWakeListeners(context) {
 
 function activate(context) {
   extensionUri = context.extensionUri;
+  if (context && context.globalStorageUri && context.globalStorageUri.fsPath) {
+    globalStorageDir = context.globalStorageUri.fsPath;
+  } else if (context && context.globalStoragePath) {
+    globalStorageDir = context.globalStoragePath;
+  }
+  if (globalStorageDir) {
+    try { writeNodeShim(globalStorageDir); } catch (_) {}
+  }
   ensureEditorUriKey();
   const runServerCommand = vscode.commands.registerCommand('subway.runServer', async () => {
     const port = getHudPort();
@@ -1126,7 +1353,8 @@ function activate(context) {
       }
     }
     if (!reloaded) {
-      await startOrRestartServer(port);
+      const started = await startOrRestartServer(port);
+      if (!started && lastStartMissingPython) return;
     }
     let ok = await checkHealth(port);
     if (!ok) {
@@ -1485,5 +1713,11 @@ module.exports = {
   probeInlineCompletion,
   handleProbeUri,
   claimProbeRequest,
-  writeWindowHeartbeat
+  writeWindowHeartbeat,
+  pythonCommand,
+  serverCandidates,
+  startOrRestartServer,
+  offerPythonInstall,
+  resolveSubwayNode,
+  writeNodeShim
 };

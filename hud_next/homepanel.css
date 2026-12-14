@@ -97,11 +97,12 @@ html[data-workmode="swe"] { /* everything as shipped; nothing hidden */ }
 /* subtle chevron pinned top-right of .cmp-frame; only visible while body.hp-on; never inside hidden .cmp-head */
 .hp-cmp-collapse { display: none; }
 body.hp-on .cmp .cmp-frame { position: relative; }
-body.hp-on .cmp .hp-cmp-collapse { display: grid; place-items: center; flex-shrink: 0; width: 28px; height: 28px; margin: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; transition: background 150ms, color 150ms; position: absolute; top: 8px; right: 10px; z-index: 6; }
+body.hp-on .cmp .hp-cmp-collapse { display: grid; place-items: center; flex-shrink: 0; width: 28px; height: 28px; margin: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; transition: background 150ms, color 150ms; position: absolute; top: 6px; right: 8px; z-index: 6; }
 body.hp-on .cmp .hp-cmp-collapse:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); color: var(--ink); }
 body.hp-on .cmp .hp-cmp-collapse:focus-visible { outline: 2px solid var(--ochre); outline-offset: 1px; }
 /* reserve top-right space so the pinned chevron never overlaps header text or the Send button */
 body.hp-on .cmp .cmp-head { padding-right: 40px; }
+body.hp-on .cmp .cmp-chatto { margin-right: 38px; }
 body.hp-on .cmp .cmp-card > textarea { padding-right: 34px; }
 
 /* sleek floating bottom-center glass pill to restore a collapsed composer (matches .hp-tbar-show) */

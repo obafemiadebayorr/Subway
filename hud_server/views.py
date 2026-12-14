@@ -436,6 +436,33 @@ def _kimi_view(client: Dict[str, Any], refresh: bool) -> Dict[str, Any]:
             "note": "Doesn't expose usage locally, and Subway can't dispatch workers to it yet."
         }
 
+def _freemilk_view(client: Dict[str, Any], refresh: bool) -> Dict[str, Any]:
+    """FreeMilk's daily allowance and per-group limits, from the answer the app last cached."""
+    from usage import freemilk as _fm
+    try:
+        from chat_readers.freemilk import freemilk_list
+        chats = len(freemilk_list())
+    except Exception:
+        chats = 0
+    rec = None
+    try:
+        rec = _fm.read_balance()
+    except Exception:
+        rec = None
+    if not rec:
+        return {"plan": "", "state": "detected", "source": "", "fetched_at": None, "latency_ms": None,
+                "pools": [], "tokens": None, "error": None, "chats": chats,
+                "note": "Open FreeMilk once signed in; its allowance shows after the app loads it."}
+    bal = rec["balance"]
+    plan = "Premium" if float(bal.get("subscription_balance") or 0) > 0 else "Free, ad-funded"
+    return {
+        "plan": plan, "state": "live", "source": "FreeMilk app's last balance check (api.milq.ai)",
+        "fetched_at": rec.get("fetched_at"), "latency_ms": None, "pools": _fm.pools(bal),
+        "tokens": None, "error": None, "chats": chats,
+        "note": "Updated whenever the FreeMilk app refreshes its bottle; refills at midnight UTC.",
+    }
+
+
 def _opencode_view(client: Dict[str, Any], refresh: bool) -> Dict[str, Any]:
     rec = _s._source("opencode", 5.0 if refresh else None)
     data = rec.get("data") or {}
@@ -570,86 +597,230 @@ def _pi_view(client: Dict[str, Any], refresh: bool) -> Dict[str, Any]:
             "loading": is_loading, "stale": is_stale, "age": age}
 
 
-def discover_connected_providers(refresh: bool = True) -> List[Dict[str, Any]]:
-    """Every LLM client found on this machine, with what's verified about it."""
+def _manual_pool(override: Dict[str, Any]) -> Dict[str, Any]:
+    return {"key": "manual", "name": "Set by hand", "windows": [
+        {"key": "5h", "label": "5-hour session", "left_pct": override.get("session_5h_left_pct"),
+         "resets_at": None, "disabled": False, "note": ""},
+        {"key": "weekly", "label": "Weekly", "left_pct": override.get("weekly_left_pct"),
+         "resets_at": None, "disabled": False, "note": ""}]}
+
+
+def _view_windows(view: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """The five-hour and weekly window from a provider view, keyed five_hour/seven_day."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for pool in view.get("pools") or []:
+        for window in pool.get("windows") or []:
+            key = str(window.get("key") or "").lower()
+            if key in ("5h", "five_hour", "session", "rolling") and "five_hour" not in out:
+                out["five_hour"] = dict(window)
+            elif key in ("week", "weekly", "7d", "seven_day") and "seven_day" not in out:
+                out["seven_day"] = dict(window)
+    return out
+
+
+def _worker_token_total(provider: str, seconds: float) -> int:
+    cutoff = time.time() - seconds
+    total = 0
+    try:
+        for worker in _s._all_workers():
+            if str(worker.get("provider") or "").lower().strip() != provider:
+                continue
+            created = 0.0
+            if worker.get("created_at"):
+                with contextlib.suppress(Exception):
+                    created = _dt.datetime.fromisoformat(worker["created_at"]).timestamp()
+            if created and created < cutoff:
+                continue
+            usage = worker.get("usage") or {}
+            total += int(usage.get("input") or 0) + int(usage.get("output") or 0)
+    except Exception:
+        pass
+    return total
+
+
+def _generic_token_windows(provider: str) -> Dict[str, Dict[str, int]]:
+    """Token totals for a provider without a bespoke quota reader: 5 hours and a week."""
+    try:
+        five_hour = int(_s._provider_5h_tokens(provider) or 0)
+    except Exception:
+        five_hour = 0
+    return {
+        "5h": {"input": five_hour, "output": 0, "cache_read": 0},
+        "7d": {"input": _worker_token_total(provider, 7 * 86400), "output": 0, "cache_read": 0},
+    }
+
+
+def _generic_view(provider: str, client: Dict[str, Any], refresh: bool) -> Dict[str, Any]:
+    """A token-totals card for an installed provider with no bespoke quota reader."""
+    tokens = _generic_token_windows(provider)
+    windows = []
+    total = 0
+    for key, label, tok_key in (("5h", "5-hour session", "5h"), ("week", "Weekly", "7d")):
+        bucket = tokens.get(tok_key) or {}
+        count = int(bucket.get("input") or 0) + int(bucket.get("output") or 0)
+        total += count
+        windows.append({"key": key, "label": label, "left_pct": None, "used_pct": None,
+                        "resets_at": None, "disabled": False, "note": f"{count:,} tokens",
+                        "tokens": count})
+    if provider == "cursor":
+        note = ("Runs through cursor-agent." if getattr(_s, "find_cursor_binary", lambda: None)()
+                else "Doesn't expose usage locally, and Subway can't dispatch workers to it yet.")
+    else:
+        note = "Token totals from this provider's local sessions; it publishes no remaining allowance."
+    return {
+        "plan": "", "state": "live" if total else "detected",
+        "source": "Local chat sessions", "fetched_at": time.time() if total else None,
+        "latency_ms": None, "pools": [{"key": provider, "name": "Token totals", "windows": windows}],
+        "tokens": tokens, "error": None, "note": note,
+    }
+
+
+def _account_window(window: Optional[Dict[str, Any]], tokens: Optional[Dict[str, int]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    if isinstance(window, dict):
+        for key in ("used_pct", "left_pct", "resets_at"):
+            if window.get(key) is not None:
+                out[key] = window[key]
+    if tokens:
+        out["tokens"] = {key: int(tokens.get(key) or 0) for key in ("input", "output", "cache_read")}
+    return out
+
+
+def _account_rows(entry: Dict[str, Any], view: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Per-account rows: [{id, name, five_hour, seven_day, signed_in}]."""
+    accounts = entry.get("accounts") or []
+    if not accounts:
+        return []
+    provider = str(entry.get("id") or "")
+    reader = str((entry.get("usage") or {}).get("reader") or "")
+    if len(accounts) == 1:
+        windows = _view_windows(view)
+        return [{
+            "id": accounts[0].get("id") or "default",
+            "name": accounts[0].get("name") or "Default",
+            "five_hour": windows.get("five_hour"),
+            "seven_day": windows.get("seven_day"),
+            "signed_in": bool(entry.get("signed_in")),
+        }]
+    rows: List[Dict[str, Any]] = []
+    for account in accounts:
+        home_dir = account.get("home_dir") or ""
+        row: Dict[str, Any] = {
+            "id": account.get("id") or "default",
+            "name": account.get("name") or "Default",
+            "five_hour": None, "seven_day": None,
+            "signed_in": bool(entry.get("signed_in")),
+        }
+        if provider == "claude" or reader == "claude":
+            try:
+                cached = _s._fetch_claude_cached(home_dir or None)
+            except Exception:
+                cached = {}
+            try:
+                tokens = _s._fetch_claude_tokens(home_dir or None)
+            except Exception:
+                tokens = {}
+            row["five_hour"] = _account_window(cached.get("five_hour"), tokens.get("5h"))
+            row["seven_day"] = _account_window(cached.get("seven_day"), tokens.get("7d"))
+            if cached:
+                row["signed_in"] = bool(cached.get("signed_in"))
+        else:
+            windows = _view_windows(view)
+            row["five_hour"] = windows.get("five_hour")
+            row["seven_day"] = windows.get("seven_day")
+        rows.append(row)
+    return rows
+
+
+def discover_connected_providers(refresh: bool = True, used_only: bool = False) -> List[Dict[str, Any]]:
+    """Every LLM client found on this machine, with what's verified about it.
+
+    used_only keeps only providers with usage to show (the HUD usage meters). Budget
+    checks and routing need every installed provider, used yet or not.
+    """
+    from providers import registry as _registry
+
     clients = _s.detect_clients()
-    names = {"claude": "Claude Code", "antigravity": "Antigravity", "opencode": "OpenCode", "local": "Local models",
-             "kimi": "Kimi", "copilot": "GitHub Copilot", "pi": "DeepAI Code", "cursor": "Cursor", "devin": "Devin"}
+    entries = _registry.providers()
     views: Dict[str, Callable[[Dict[str, Any], bool], Dict[str, Any]]] = {
         "claude": _s._claude_view, "antigravity": _s._agy_view, "opencode": _s._opencode_view, "local": _s._local_view,
-        "kimi": _s._kimi_view, "copilot": _s._copilot_view, "pi": _s._pi_view}
+        "kimi": _s._kimi_view, "copilot": _s._copilot_view, "pi": _s._pi_view,
+        "freemilk": _freemilk_view}
     manual = _s._load_json("quotas.json").get("manual") or {}
 
-    custom_providers = _s.load_custom_providers()
-    custom_ids = {p["id"] for p in custom_providers}
-    for cp in custom_providers:
-        names[cp["id"]] = cp.get("name") or cp["id"]
+    def _installed(entry: Dict[str, Any]) -> bool:
+        client = clients.get(entry["id"])
+        if client is not None:
+            return bool(client.get("installed"))
+        return bool(entry.get("installed"))
 
-    keys = ["claude", "antigravity", "opencode", "local", "kimi", "copilot", "pi", "cursor", "devin"]
-    for cid in custom_ids:
-        if cid not in keys:
-            keys.append(cid)
-    for pid in list(names):
-        if pid not in keys:
-            keys.append(pid)
-
-    def _build_provider_view(key: str) -> Optional[Dict[str, Any]]:
-        client = clients.get(key)
-        if not client or not client["installed"]:
+    def _build_provider_view(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        key = str(entry.get("id") or "")
+        if not key or not _installed(entry):
             return None
-        view: Dict[str, Any]
-        if key in custom_ids:
-            view = {
-                "plan": "", "state": "detected", "source": "", "fetched_at": None, "latency_ms": None,
-                "pools": [], "tokens": None, "error": None,
-                "note": "Usage and the permission relay aren't available."
-            }
-        elif key in views or key == "copilot":
-            view = dict((_s._copilot_view if key == "copilot" else views[key])(client, refresh))
-            override = manual.get(key)
-            if override and not view.get("pools"):
-                view["pools"] = [{"key": "manual", "name": "Set by hand", "windows": [
-                    {"key": "5h", "label": "5-hour session", "left_pct": override.get("session_5h_left_pct"),
-                     "resets_at": None, "disabled": False, "note": ""},
-                    {"key": "weekly", "label": "Weekly", "left_pct": override.get("weekly_left_pct"),
-                     "resets_at": None, "disabled": False, "note": ""}]}]
-                view["source"] = f"set_quota at {_s.fmt_ts(override.get('set_at'))}"
-                view["manual"] = True
+        client = clients.get(key) or {"installed": True, "evidence": [], "signed_in": entry.get("signed_in"),
+                                      "dispatchable": False, "registered": False, "sessions": 0}
+        reader = (entry.get("usage") or {}).get("reader")
+        view_fn = views.get(reader) if reader else None
+        if view_fn is not None:
+            view = dict(view_fn(client, refresh))
         else:
-            note = "Doesn't expose usage locally, and Subway can't dispatch workers to it yet."
-            if key == "cursor" and getattr(_s, "find_cursor_binary", lambda: None)():
-                note = "Runs through cursor-agent."
-            view = {
-                "plan": "", "state": "detected", "source": "", "fetched_at": None, "latency_ms": None,
-                "pools": [], "tokens": None, "error": None,
-                "note": note}
-            override = manual.get(key)
-            if override and not view.get("pools"):
-                view["pools"] = [{"key": "manual", "name": "Set by hand", "windows": [
-                    {"key": "5h", "label": "5-hour session", "left_pct": override.get("session_5h_left_pct"),
-                     "resets_at": None, "disabled": False, "note": ""},
-                    {"key": "weekly", "label": "Weekly", "left_pct": override.get("weekly_left_pct"),
-                     "resets_at": None, "disabled": False, "note": ""}]}]
-                view["source"] = f"set_quota at {_s.fmt_ts(override.get('set_at'))}"
-                view["manual"] = True
-        view.update({"id": key, "category": key, "name": names.get(key, key), "client": client})
+            view = _generic_view(reader or key, client, refresh)
+        override = manual.get(key) or (manual.get(reader) if reader else None)
+        if override and not view.get("pools"):
+            view["pools"] = [_manual_pool(override)]
+            view["source"] = f"set_quota at {_s.fmt_ts(override.get('set_at'))}"
+            view["manual"] = True
+        view.update({
+            "id": key, "category": key, "name": entry.get("name") or key,
+            "hue": entry.get("hue"), "client": client,
+            "accounts": _account_rows(entry, view),
+        })
         return view
 
-    installed_keys = [k for k in keys if clients.get(k) and clients[k]["installed"]]
+    installed_entries = [entry for entry in entries if _installed(entry)]
     providers: List[Dict[str, Any]] = []
-    if refresh and len(installed_keys) > 1:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(installed_keys), 6)) as pool:
-            futures = {pool.submit(_build_provider_view, k): k for k in installed_keys}
+
+    def _used(view: Dict[str, Any]) -> bool:
+        """A meter only for a provider that is installed AND has been used: tokens, sessions or a live limit."""
+        if view.get("manual"):
+            return True  # a hand-set quota is a limit the user asked to see
+        t = view.get("tokens") or {}
+        for win in ("5h", "7d"):
+            w = t.get(win) if isinstance(t, dict) else None
+            if isinstance(w, dict) and any(int(w.get(k) or 0) > 0 for k in ("input", "output", "total")):
+                return True
+        if int((view.get("client") or {}).get("sessions") or 0) > 0 or int(view.get("chats") or 0) > 0:
+            return True
+        for acct in view.get("accounts") or []:
+            for win in ("five_hour", "seven_day"):
+                w = acct.get(win) if isinstance(acct, dict) else None
+                if isinstance(w, dict) and (float(w.get("used_pct") or 0) > 0
+                                            or any(int(v or 0) > 0 for v in (w.get("tokens") or {}).values())):
+                    return True
+        if view.get("loading"):
+            return True  # a live limit is being fetched; hiding it now would flicker the meter
+        for pool in view.get("pools") or []:
+            for w in (pool.get("windows") or [pool]) if isinstance(pool, dict) else []:
+                if not isinstance(w, dict):
+                    continue
+                left = w.get("left_pct")  # pool windows carry left_pct, not used_pct
+                if float(w.get("used_pct") or 0) > 0 or (isinstance(left, (int, float)) and left < 100):
+                    return True
+        return False
+    if refresh and len(installed_entries) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(installed_entries), 6)) as pool:
+            futures = {pool.submit(_build_provider_view, entry): entry for entry in installed_entries}
             res_map: Dict[str, Optional[Dict[str, Any]]] = {}
             for fut in concurrent.futures.as_completed(futures):
-                k = futures[fut]
+                entry = futures[fut]
                 try:
-                    res_map[k] = fut.result()
+                    res_map[entry["id"]] = fut.result()
                 except Exception:
-                    res_map[k] = None
-            raw_collected = [res_map.get(k) for k in installed_keys]
-            providers = [p for p in raw_collected if p is not None]
+                    res_map[entry["id"]] = None
+            raw_collected = [res_map.get(entry["id"]) for entry in installed_entries]
+            providers = [p for p in raw_collected if p is not None and (not used_only or _used(p))]
     else:
-        raw_providers = [_build_provider_view(k) for k in installed_keys]
-        providers = [p for p in raw_providers if p is not None]
+        raw_providers = [_build_provider_view(entry) for entry in installed_entries]
+        providers = [p for p in raw_providers if p is not None and (not used_only or _used(p))]
     return providers

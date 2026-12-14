@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from manifest.envelope import ManifestEvent, make_envelope
+from manifest.readers import is_transplanted
 
 PROVIDER_ID = Path(__file__).stem
 READER_VERSION = 5
@@ -68,6 +69,8 @@ def _make(thread, provider, block, *, role, era, session_id, id_str, step_index,
 
 
 def step_to_events(step: Mapping[str, Any], *, thread: str, provider: str = PROVIDER_ID, era: int = 0, session_id: str = "", step_index: int = 0) -> list[ManifestEvent]:
+    if is_transplanted(step):
+        return []
     step = dict(step) if not isinstance(step, dict) else step
     sid = step.get("id") or f"step-{step_index}"
     base_id = f"{sid}"

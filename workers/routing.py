@@ -664,10 +664,8 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
         return cmd
 
     cmd = [bin_path, "--print", text, "--output-format", "stream-json", "--print-timeout", "0"]
-    if model and model != "inherit":
-        cmd.extend(["--model", model])
-    if effort and not re.search(r"-(low|medium|high)$", model or ""):  # Those model names already set the effort.
-        cmd.extend(["--effort", effort])
+    from providers.lines import agy_model_effort_args
+    cmd.extend(agy_model_effort_args(model or "", effort or ""))
     if thread_id:
         cmd.extend(["--conversation", thread_id])
     if skip_permissions:

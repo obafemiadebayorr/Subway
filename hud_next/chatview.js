@@ -7,10 +7,12 @@
 
   const BADGE_TYPES = new Set(["worker", "thread_spawn", "delegation", "mail", "wake", "report", "routing",
     "iteration", "thread_lifecycle", "land", "permission", "question", "plan", "tasks", "task"]);
-  /* Full-width conversation events: a compaction boundary, a continuation summary and a spawned
-     child thread keep their own row instead of folding into the collapsible steps trace. */
+  /* Full-width conversation events: a compaction boundary, a continuation summary, a spawned
+     child thread, and a principal/handoff turn keep their own row instead of folding into the
+     collapsible steps trace. A cross-provider handoff then reads as one joined pill, not a
+     "2 steps principal, handoff" accordion. */
   const EVENT_TYPES = new Set(["compact", "summary", "child_thread", "thread_digest",
-    "decision", "patch", "citations", "media_preview", "timeline_marker"]);
+    "decision", "patch", "citations", "media_preview", "timeline_marker", "principal", "handoff"]);
   const SPAWN_TOOLS = /^(spin_worker|spin_thread|spin_batch|spin_swarm|spin|run_concurrent|send_note|thread_send|post_mail|instruct_worker|reply_note)$/;
 
   function mk(doc, tag, cls, text) {
@@ -174,15 +176,19 @@
   // Injected system turns (task notifications, Stop-hook relays, system reminders) are not the
   // user's words: show them as one small muted notice row instead of a user bubble.
   const SYS_TURN = /^\s*(<task-notification>|<system-reminder>|&lt;task-notification&gt;|\[SYSTEM NOTIFICATION|Stop hook blocking error)/;
-  // Claude's compaction summary arrives as a user-typed record; it is the system's, not the user's.
-  const COMPACT_SUMMARY = /^\s*This session is being continued from a previous conversation/;
+  // Claude's compaction summary and Devin's internal "Conversation to summarize:" prompt arrive as user records.
+  const COMPACT_SUMMARY = /^\s*(This session is being continued from a previous conversation|Conversation to summarize:\s*\n===\s*MESSAGE\s+\d+)/;
   function compactNotice(doc, raw) {
-    const body = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")
+    const isDevinDump = /^\s*Conversation to summarize:/i.test(raw);
+    let body = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")
       .replace(/^\s*This session is being continued[^\n]*\n?/, "").replace(/\n{3,}/g, "\n\n").trim();
+    if (body.length > 16000) body = body.slice(0, 16000) + "\n\n… (truncated — internal compaction transcript)";
     const d = mk(doc, "details", "cv-notice cv-notice-compact");
     const s = mk(doc, "summary", "cv-notice-sum");
     s.appendChild(mk(doc, "span", "cv-notice-kind", "summary"));
-    s.appendChild(mk(doc, "span", "cv-notice-text", "Compaction summary · continued from the earlier conversation"));
+    s.appendChild(mk(doc, "span", "cv-notice-text", isDevinDump
+      ? "Internal compaction prompt · collapsed transcript"
+      : "Compaction summary · continued from the earlier conversation"));
     d.appendChild(s);
     if (body) d.appendChild(mk(doc, "div", "cv-notice-body", body));
     return d;
@@ -884,15 +890,17 @@
     if (name === "askuserquestion") {
       const qs = Array.isArray(a.questions) ? a.questions : [];
       if (!qs.length) return null;
-      const c = mk(doc, "div", "cv-card cv-question");
+      const live = !out;
+      const c = mk(doc, "div", "cv-card cv-question" + (live ? " cv-question-live" : ""));
       const chosen = answerValues(out);
       c.setAttribute("data-slot", "question");
       c.appendChild(mk(doc, "div", "cv-card-h", qs.length > 1 ? qs.length + " questions" : "Question"));
+      const groups = [];
       for (const q of qs) {
         if (!q || typeof q !== "object") continue;
         const box = mk(doc, "div", "cv-q");
         box.setAttribute("data-slot", "question-group");
-        const mode = (q.selectionMode === "multiple" || q.multiSelect) ? "multiple" : "single";
+        const mode = (q.selectionMode === "multiple" || q.multiSelect || q.is_multi_select) ? "multiple" : "single";
         if (q.header) box.appendChild(mk(doc, "span", "cv-q-tag", String(q.header)));
         const prompt = mk(doc, "p", "cv-q-text", String(q.question || ""));
         prompt.setAttribute("data-slot", "question-prompt");
@@ -901,22 +909,91 @@
         const ul = mk(doc, "ul", "cv-q-opts");
         ul.setAttribute("role", mode === "single" ? "radiogroup" : "group");
         ul.setAttribute("data-slot", "question-options");
+        const optNodes = [];
         for (const o of (Array.isArray(q.options) ? q.options : [])) {
           if (o == null) continue;
           const label = (o && o.label) || String(o);
           const li = mk(doc, "li", "cv-q-opt");
           li.setAttribute("role", mode === "single" ? "radio" : "checkbox");
-          li.setAttribute("aria-checked", chosen.indexOf(label) >= 0 ||
-            chosen.indexOf(String(o.value)) >= 0 ? "true" : "false");
+          const isChosen = chosen.indexOf(label) >= 0 || chosen.indexOf(String(o.value)) >= 0;
+          li.setAttribute("aria-checked", isChosen ? "true" : "false");
           li.setAttribute("data-slot", "question-option");
+          li.setAttribute("data-q-val", label);
+          if (live) {
+            li.setAttribute("tabindex", "0");
+            const toggle = () => {
+              if (c.getAttribute("data-answered") === "1") return;
+              if (mode === "single") {
+                for (const other of optNodes) other.setAttribute("aria-checked", other === li ? "true" : "false");
+              } else {
+                const cur = li.getAttribute("aria-checked") === "true";
+                li.setAttribute("aria-checked", cur ? "false" : "true");
+              }
+            };
+            if (typeof li.addEventListener === "function") {
+              li.addEventListener("click", (e) => { if (e && e.stopPropagation) e.stopPropagation(); toggle(); });
+              li.addEventListener("keydown", (e) => {
+                if (e && (e.key === "Enter" || e.key === " ")) { if (e.preventDefault) e.preventDefault(); toggle(); }
+              });
+            }
+          }
           li.appendChild(mk(doc, "b", "", label));
           if (o && o.description) li.appendChild(mk(doc, "span", "", String(o.description)));
+          optNodes.push(li);
           ul.appendChild(li);
         }
+        groups.push({ question: String(q.question || ""), mode, optNodes });
         box.appendChild(ul);
         c.appendChild(box);
       }
-      c.appendChild(mk(doc, "div", "cv-card-foot", out ? "Answered: " + out.slice(0, 240) : "Waiting for an answer"));
+      if (live) {
+        const bar = mk(doc, "div", "cv-q-bar");
+        const inp = mk(doc, "input", "cv-q-custom");
+        inp.type = "text";
+        inp.placeholder = "Or type a reply…";
+        inp.setAttribute("aria-label", "Custom answer");
+        const btn = mk(doc, "button", "cv-q-send", "Send answer");
+        btn.type = "button";
+        const foot = mk(doc, "div", "cv-card-foot", "Waiting for an answer");
+        const submit = () => {
+          if (c.getAttribute("data-answered") === "1") return;
+          const parts = [];
+          const answers = {};
+          for (const g of groups) {
+            const picked = g.optNodes.filter((n) => n.getAttribute("aria-checked") === "true").map((n) => n.getAttribute("data-q-val"));
+            if (picked.length) {
+              answers[g.question] = g.mode === "multiple" ? picked : picked[0];
+              parts.push(groups.length > 1 ? (g.question + ": " + picked.join(", ")) : picked.join(", "));
+            }
+          }
+          const custom = String(inp.value || "").trim();
+          if (custom) parts.push(custom);
+          const text = parts.join("\n").trim();
+          if (!text) return;
+          c.setAttribute("data-answered", "1");
+          btn.disabled = true;
+          btn.textContent = "Sent";
+          inp.disabled = true;
+          foot.textContent = "Answered: " + text.slice(0, 240);
+          if (typeof globalThis.dispatchEvent === "function" && typeof CustomEvent === "function") {
+            globalThis.dispatchEvent(new CustomEvent("subway:question-answer", { detail: { text, answers } }));
+          } else if (typeof doc.dispatchEvent === "function" && typeof CustomEvent === "function") {
+            doc.dispatchEvent(new CustomEvent("subway:question-answer", { detail: { text, answers } }));
+          }
+        };
+        if (typeof btn.addEventListener === "function") {
+          btn.addEventListener("click", (e) => { if (e && e.stopPropagation) e.stopPropagation(); submit(); });
+        }
+        if (typeof inp.addEventListener === "function") {
+          inp.addEventListener("keydown", (e) => { if (e && e.key === "Enter") { if (e.preventDefault) e.preventDefault(); submit(); } });
+        }
+        bar.appendChild(inp);
+        bar.appendChild(btn);
+        c.appendChild(bar);
+        c.appendChild(foot);
+      } else {
+        c.appendChild(mk(doc, "div", "cv-card-foot", "Answered: " + out.slice(0, 240)));
+      }
       return c;
     }
     if (name === "exitplanmode") {

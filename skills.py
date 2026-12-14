@@ -506,25 +506,68 @@ def _all_entries(project_dir: str = "") -> List[Dict[str, Any]]:
         return []
 
 
-def t_list_skills(query: str = "", line: str = "") -> str:
+_DEV_SKILL_DIRS = ("/.github/skills/", "/.claude/skills/", "/.agents/skills/", "/.cursor/skills/")
+
+
+def bound_root(e) -> str:
+    """The repo a skill belongs to, when it lives in a project's own skills folder ("" if global).
+
+    Skills in <repo>/.github/skills, .claude/skills ... are written for that repo and often call its
+    own modules (generate-snapshot needs the Python extension's analysis/ package).
+    """
+    d = str(e.get("dir") or e.get("path") or "").replace("\\", "/")
+    home = os.path.expanduser("~").replace("\\", "/").rstrip("/")
+    for m in _DEV_SKILL_DIRS:
+        if m in d + "/":
+            root = (d + "/").split(m, 1)[0].rstrip("/")
+            if not root or root == home:
+                return ""
+            if "/extensions/" in root + "/" or any(os.path.exists(os.path.join(root, f)) for f in
+                                                   (".git", "package.json", "pyproject.toml", "Cargo.toml", "go.mod")):
+                return root
+    return ""
+
+
+def _is_extension_dev_skill(e) -> bool:
+    """A skill an IDE extension shipped from its own source repo: useless outside that repo."""
+    return "/extensions/" in bound_root(e) + "/"
+
+
+def t_list_skills(query: str = "", line: str = "", offset: int = 0) -> str:
     """Skills this station can lend, across every provider line."""
     if str(line or "").startswith("@"):
         return list_remote(str(line)[1:], query)
     q = str(query or "").strip().lower()
     ln = str(line or "").strip().lower()
+    try:
+        offset = max(0, int(offset or 0))
+    except (TypeError, ValueError):
+        offset = 0
     rows = _all_entries() if ln else index_skills()
     out = []
+    hidden = 0
     for e in rows:
         if ln and str(e.get("line") or "").lower() != ln:
             continue
+        name = str(e.get("name") or "")
         desc = " ".join(str(e.get("description") or "").split())
-        if q and q not in str(e.get("name") or "").lower() and q not in desc.lower():
+        if q and q not in name.lower() and q not in desc.lower():
             continue
-        out.append(f"- **{e.get('name')}** ({e.get('line')}, {e.get('version') or '?'}): {desc[:120]}")
+        # Subway's own transit connectors (agy-dziner ...) and extensions' internal dev skills are not
+        # skills to borrow; they crowded out real ones. A query naming one still finds it.
+        if (_is_subway(e) or _is_extension_dev_skill(e)) and not (q and q in name.lower()):
+            hidden += 1
+            continue
+        root = bound_root(e)
+        tag = f" [repo-bound: {os.path.basename(root)}]" if root else ""
+        out.append(f"- **{name}** ({e.get('line')}, {e.get('version') or '?'}){tag}: {desc[:120]}")
     if not out:
         return "No skills match." + (f" (line={line})" if ln else "")
-    more = f"\n…and {len(out) - 60} more; narrow with query=." if len(out) > 60 else ""
-    return f"{len(out)} skills:\n" + "\n".join(out[:60]) + more
+    page = out[offset:offset + 60]
+    rest = len(out) - offset - len(page)
+    more = f"\n…and {rest} more: narrow with query=, or offset={offset + 60}." if rest > 0 else ""
+    note = f"\n({hidden} Subway connectors and extension-internal skills hidden.)" if hidden else ""
+    return f"{len(out)} skills" + (f" (from {offset + 1})" if offset else "") + ":\n" + "\n".join(page) + more + note
 
 
 def record_use(name: str, how: str, line: str = "", chat: str = "") -> None:
@@ -727,6 +770,12 @@ def t_borrow_skill(name: str, line: str = "") -> str:
         _emit_borrow_manifest("skill", nm, ok=False)
         return out
     out = borrow_block(e)
+    root = bound_root(e)
+    if root:
+        here = os.path.realpath(os.getcwd()).replace("\\", "/")
+        if not (here == root or here.startswith(root.rstrip("/") + "/")):
+            out = (f"[Repo-bound: this skill was written for {root} and may call files there "
+                   f"(scripts, modules). Check it fits this project before following it.]\n\n") + out
     if section == "*":
         record_use(nm, "borrow", line=line)
         _emit_borrow_manifest("skill", nm, ok=not out.startswith("Error:"))

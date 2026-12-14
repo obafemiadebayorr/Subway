@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from manifest.envelope import ManifestEvent, make_envelope
+from manifest.readers import is_transplanted
 
 PROVIDER_ID = Path(__file__).stem
 READER_VERSION = 2  # 2: routine session records and the system prompt are hidden meta
@@ -52,6 +53,8 @@ def event_to_events(
     line_index: int = 0,
 ) -> list[ManifestEvent]:
     events: list[ManifestEvent] = []
+    if is_transplanted(record):
+        return events
     rec = dict(record)
     rec_type = str(rec.get("type") or "")
     data = rec.get("data")

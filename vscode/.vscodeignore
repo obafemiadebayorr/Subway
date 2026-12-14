@@ -3,6 +3,7 @@
 .gitignore
 *.vsix
 node_modules/**
+!server/**
 **/*.map
 **/*.ts
 .vscode/**

@@ -52,16 +52,37 @@ def _emit_report_manifest(entity_id, kind, worker_ids, summary, files_changed=No
         pass
 
 
-def t_collect_reports(track: str = "main", wait: bool = False) -> str:
+def t_collect_reports(track: str = "main", wait: bool = False, worker_ids: Optional[List[str]] = None,
+                      limit: int = 10) -> str:
     """Collect final reports, files modified, and decisions from workers on a track."""
-    result = _s.poll_guard_check("collect_reports", track, _t_collect_reports_impl(track, wait))
+    result = _s.poll_guard_check("collect_reports", track, _t_collect_reports_impl(track, wait, worker_ids, limit))
     _emit_report_manifest(track, "collect_reports", [], result, thread_id=track)
     return result
 
 
-def _t_collect_reports_impl(track: str = "main", wait: bool = False) -> str:
+_REPORT_CHARS = 1500     # per worker
+_REPORTS_TOTAL = 20000   # whole reply
+
+
+def _t_collect_reports_impl(track: str = "main", wait: bool = False, worker_ids: Optional[List[str]] = None,
+                            limit: int = 10) -> str:
+    """Bounded: the caller's own newest workers (or the ids asked for), each with its report or a short
+    log tail. It used to list every worker ever on the track with a log tail each: 17 MB on a busy station."""
+    ids = [str(i) for i in (worker_ids or []) if str(i or "").strip()]
+    try:
+        limit = max(1, min(50, int(limit or 10)))
+    except (TypeError, ValueError):
+        limit = 10
+
     def on_track() -> List[Dict[str, Any]]:
-        return [m for m in _s._all_workers() if track == "all" or m.get("track") == track]
+        rows = [m for m in _s._all_workers() if track == "all" or m.get("track") == track]
+        if ids:
+            return [m for m in rows if m.get("id") in ids]
+        me = ""
+        with contextlib.suppress(Exception):
+            me = str(_s._self_id() or "")
+        mine = [m for m in rows if me and m.get("launched_by") == me]
+        return mine or rows
 
     if wait:
         deadline = time.time() + 15
@@ -75,17 +96,38 @@ def _t_collect_reports_impl(track: str = "main", wait: bool = False) -> str:
 
     records = on_track()
     if not records:
-        return f"No workers found for track '{track}'."
-    out = [f"# Worker Reports for Track: '{track}'", ""]
-    for m in records:
+        return f"No workers found for track '{track}'." if not ids else f"No workers found for {', '.join(ids)}."
+    records.sort(key=lambda m: str(m.get("completed_at") or m.get("started_at") or m.get("created_at") or ""), reverse=True)
+    total = len(records)
+    records = records if ids else records[:limit]
+    out = [f"# Worker Reports for Track: '{track}'",
+           f"Showing {len(records)} of {total}, newest first." + ("" if ids or total <= limit else
+           " Pass worker_ids=[...] or a larger limit for others."), ""]
+    size = sum(len(x) for x in out)
+    for shown, m in enumerate(records):
         code = "" if m.get("exit_code") is None else f", exit {m.get('exit_code')}"
-        out.append(f"## [{m.get('status', '').upper()}] `{m['id']}` — {m.get('role')} ({m.get('provider', '').upper()})")
-        out.append(f"- **Status**: {m.get('status')} (PID {m.get('pid')}{code})")
-        out.append(f"- **Completed**: {m.get('completed_at') or 'in progress'}")
-        tail = _s._log_tail(m.get("log_file"), 15)
-        if tail:
-            out.append(f"\n```text\n{tail}\n```\n")
-        out.append("---")
+        block = [f"## [{str(m.get('status', '')).upper()}] `{m.get('id')}` — {m.get('role')} ({str(m.get('provider', '')).upper()})",
+                 f"- **Status**: {m.get('status')} (PID {m.get('pid')}{code})",
+                 f"- **Completed**: {m.get('completed_at') or 'in progress'}"]
+        report = str(m.get("report") or "").strip()
+        reason = str(m.get("reason") or "").strip()
+        if report:
+            block.append("\n" + (report if len(report) <= _REPORT_CHARS else report[:_REPORT_CHARS] + " …[cut]"))
+        else:
+            tail = str(_s._log_tail(m.get("log_file"), 15) or "")
+            if len(tail) > _REPORT_CHARS:
+                tail = "…" + tail[-_REPORT_CHARS:]
+            if tail:
+                block.append(f"\n```text\n{tail}\n```\n")
+        if reason and reason != report:
+            block.append(f"- **Ended**: {_s.one_line(reason, 300)}")
+        block.append("---")
+        text = "\n".join(block)
+        if size + len(text) > _REPORTS_TOTAL:
+            out.append(f"…{len(records) - shown} more not shown (reply size cap). Ask for worker_ids.")
+            break
+        out.append(text)
+        size += len(text)
     return "\n".join(out)
 
 
@@ -234,8 +276,9 @@ def t_quota_status(source: str = "all", session_id: Optional[str] = None, sender
         toks = p.get("tokens")
         if toks:
             for name in ("5h", "7d"):
-                t = toks[name]
-                lines.append(f"* Tokens, last {name}: {t['input']:,} in / {t['output']:,} out / {t['cache_read']:,} cache read")
+                t = toks.get(name) or {}  # a provider may report only some windows or fields
+                lines.append(f"* Tokens, last {name}: {int(t.get('input') or 0):,} in / "
+                             f"{int(t.get('output') or 0):,} out / {int(t.get('cache_read') or 0):,} cache read")
         if p.get("note"):
             lines.append(f"* {p['note']}")
         if p.get("error"):
@@ -479,14 +522,19 @@ def handle(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                         if c_ping:
                             text = f"{text}\n\n{c_ping}"
                 budgets = cfg.get("budgets") or {}
-                for p_prov, p_lim in budgets.items():
-                    p_lim = int(p_lim or 0)
-                    if p_lim > 0:
-                        p_used = _s._provider_5h_tokens(p_prov)
-                        p_reset = _s._provider_budget_reset(p_prov)
-                        p_ping = _s.budget_ping_notice(p_prov, p_used, p_lim, window="5h", reset_at=p_reset, desktop=True)
-                        if p_ping:
-                            text = f"{text}\n\n{p_ping}"
+                for p_scope, p_raw in budgets.items():
+                    p_wins = p_raw if isinstance(p_raw, dict) else {"5h": p_raw}
+                    for p_win, p_lim in p_wins.items():
+                        if str(p_win).lower() not in ("5h", "five_hour", "week", "weekly", "7d", "seven_day"):
+                            continue
+                        p_win = _s.budget_window(str(p_win))
+                        p_lim = int(p_lim or 0)
+                        if p_lim > 0:
+                            p_used = _s.budget_scope_used(p_scope, p_win)
+                            p_reset = _s._provider_budget_reset(_s.scope_provider(p_scope))
+                            p_ping = _s.budget_ping_notice(p_scope, p_used, p_lim, window=p_win, reset_at=p_reset, desktop=True)
+                            if p_ping:
+                                text = f"{text}\n\n{p_ping}"
                 lln = _s.low_limit_notice()
                 if lln:
                     text = f"{text}\n\n{lln}"
@@ -1146,10 +1194,11 @@ WantedBy=default.target
                 print("No budgets set.")
                 return 0
             for b in states:
-                print(f"[{b['scope']}] {b['used']:,} / {b['limit']:,} tokens ({b['pct']}%) — {b['status']}")
+                win = f" [{b['window']}]" if b.get("window") else ""
+                print(f"[{b['scope']}]{win} {b['used']:,} / {b['limit']:,} tokens ({b['pct']}%) - {b['status']}")
             return 0
         if len(rest) == 1:
-            print("Usage: subway budget [scope tokens] [--chat <id>]")
+            print("Usage: subway budget [scope tokens] [--chat <id>] [--window 5h|week] [--switch-at <pct>] [--account-order a,b]")
             return 2
         scope, tok_str = rest[0], rest[1]
         try:
@@ -1158,12 +1207,25 @@ WantedBy=default.target
             print(f"Error: tokens must be an integer, got '{tok_str}'")
             return 1
         chat_sid = None
+        window = "5h"
+        switch = None
+        order = None
         extra = rest[2:]
-        if "--chat" in extra:
-            idx = extra.index("--chat")
-            if idx + 1 < len(extra):
-                chat_sid = extra[idx + 1]
-        msg = _s.set_budget(scope, tokens, session_id=chat_sid)
+        for flag, value in zip(extra, extra[1:]):
+            if flag == "--chat":
+                chat_sid = value
+            elif flag == "--window":
+                window = _s.budget_window(value)
+            elif flag == "--switch-at":
+                try:
+                    switch = int(value)
+                except ValueError:
+                    print(f"Error: --switch-at must be an integer, got '{value}'")
+                    return 1
+            elif flag == "--account-order":
+                order = [a for a in value.split(",") if a.strip()]
+        msg = _s.set_budget(scope, tokens, session_id=chat_sid, window=window,
+                            switch_at_pct=switch, account_order=order)
         print(msg)
         return 0
     if arg == "notify":
@@ -1412,6 +1474,12 @@ def main() -> None:
     with contextlib.suppress(Exception):
         _s._autostart_hud()
     threading.Thread(target=_s._worker_ping_loop, daemon=True).start()
+
+    def _heal_threads() -> None:
+        with contextlib.suppress(Exception):
+            from threads import spawn as _spawn_thread
+            _spawn_thread.heal_stuck_runs()
+    threading.Thread(target=_heal_threads, daemon=True).start()  # once at start: no polling
     _s.log(f"v{_s.VERSION} ready")
     # Tool calls run off the read loop. A call that waits for a worker would otherwise hold
     # stdin, and the permission answer that worker is waiting for arrives on that same

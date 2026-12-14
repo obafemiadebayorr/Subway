@@ -492,7 +492,7 @@ TOOL_SPEC = {
         "commands, read(path, start, end), edit(path, old, new). The last expression is the result. Every inner call "
         "passes the same guard under its own name (leases, edit cap, read limits, budgets); a refused call raises Refused. "
         "No direct file, process or network access: use the helpers. "
-        "call('subway', tool='list') returns the full catalog with arguments."),
+        "call('subway', tool='list') returns the compact catalog; args={'name': X} gives one tool's full schema."),
     "inputSchema": {"type": "object", "required": ["code"], "properties": {
         "code": {"type": "string", "description": "Python source. Example: s=[call('worker_status', worker_id=w) for w in ids]; [x[:80] for x in s]"},
         "timeout": {"type": "integer", "description": f"Seconds before the script is stopped (default {DEFAULT_TIMEOUT}, max {MAX_TIMEOUT})."},

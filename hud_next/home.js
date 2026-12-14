@@ -28,7 +28,7 @@ async function live(){const get=u=>fetch(u,{cache:"no-store"}).then(r=>r.ok?r.js
     Object.assign(T.team,{needs:false,sub:others?`${pl(others,"linked station")} on track ${co.track||"main"}.`:"No linked stations online."});upd();});
   get("/api/collab/session").then(cs=>{const se=cs&&cs.session;H.session=se&&se.name?String(se.name):"";upd();});
   get("/api/terminals").then(te=>{
-    const tn=len(te.terminals);
+    const tn=((te&&te.terminals)||[]).filter(t=>!t.closed).length;
     Object.assign(T.terminal,{needs:false,sub:tn?`${pl(tn,"terminal")} open.`:"Nothing running."});upd();});
 }
 const esc=s=>s.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"})[c]);
@@ -45,9 +45,65 @@ function greeting(){const hr=new Date().getHours();return hr<5?"Good night":hr<1
 function hero(){const el=document.createElement("section");el.className="hero";
   el.innerHTML=`<h1 class="hero-h"><span class="hero-hi">${greeting()}${NAME?`, ${esc(NAME)}`:""}.</span><br>What should the <em>fleet do?</em></h1>
   <p class="hero-sub">Checking…</p>`;return el;}
-function mount(){document.querySelector(".tiles")?.remove();
+/* Provider setup card: only when nothing is installed yet. One fetch in mount(), no polling. */
+const TIER_NAME={free:"Free",subscription:"Subscription",local:"Local"},TIER_CLASS={free:"free",subscription:"sub",local:"local"};
+function provRow(p){const key=esc(String(p.key||"")),name=esc(String(p.name||p.key||"")),shown=esc(String(p.shown||""));
+  const tier=TIER_NAME[p.tier]||String(p.tier||""),tierCls=TIER_CLASS[p.tier]||"other";
+  const account=p.needs_account?"Account needed":"No account needed",needs=Array.isArray(p.needs)?p.needs:[];
+  const act=p.docs_only?`<a class="prov-dl" href="${esc(String(p.docs_only))}" target="_blank" rel="noopener">Download</a>`
+    :needs.length?`<p class="prov-hint">${esc(String(p.hint||""))}</p>`
+    :`<button type="button" class="prov-install" data-prov="${key}" data-shown="${shown}">Install</button>`;
+  return `<div class="prov-row" data-prov-row="${key}">
+    <div class="prov-top"><span class="prov-name">${name}</span><span class="prov-tier ${tierCls}">${esc(tier)}</span><span class="prov-account">${account}</span></div>
+    <div class="prov-body"><code class="prov-cmd">${shown}</code><span class="prov-act">${act}</span></div>
+    <p class="prov-msg" hidden></p></div>`;}
+function providerCard(heroEl){
+  fetch("/api/providers/setup",{cache:"no-store"}).then(r=>r.ok?r.json():null).then(d=>{
+    if(!heroEl.isConnected)return;
+    const detected=Array.isArray(d&&d.detected)?d.detected:[],missing=Array.isArray(d&&d.missing)?d.missing:[];
+    if(detected.length||!missing.length)return;
+    const card=document.createElement("section");card.className="prov-card";
+    card.innerHTML=`<h2 class="prov-title">Add an AI provider</h2>
+      <p class="prov-note">Subway runs your agents through a provider's app. Pick one to install; free ones are first.</p>
+      <div class="prov-list">${missing.map(provRow).join("")}</div>`;
+    heroEl.after(card);
+    card.addEventListener("click",e=>{
+      const btn=e.target.closest(".prov-install");if(!btn||btn.disabled)return;
+      const key=btn.dataset.prov||"",shown=btn.dataset.shown||"";
+      const row=btn.closest(".prov-row"),msg=row&&row.querySelector(".prov-msg");
+      if(btn.dataset.mode==="login"){
+        const cmd=btn.dataset.loginCmd||"";
+        if(!confirm(cmd?`Open a terminal window and run:\n\n${cmd}\n\nContinue?`:`Sign in to ${key}?`))return;
+        btn.disabled=true;btn.textContent="Opening…";
+        fetch("/api/providers/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key})})
+          .then(r=>r.json().catch(()=>({})).then(b=>({ok:r.ok,b}))).then(({b})=>{
+            const ok=b&&b.ok===true;
+            if(ok&&(b.flow==="device_code"||b.flow==="paste_code"||b.flow==="browser")){
+              if(msg){msg.hidden=false;msg.textContent="Sign-in started — finish it in Settings → Providers.";}
+              if(b.authorize_url)window.open(b.authorize_url,"_blank","noopener");
+              btn.textContent="Sign in";btn.disabled=false;return;}
+            if(msg){msg.hidden=false;msg.textContent=String((b&&(b.message||b.error))||(ok?"Sign-in terminal opened.":"Sign-in failed."));}
+            if(!ok){btn.disabled=false;btn.textContent="Sign in";}
+          }).catch(()=>{if(msg){msg.hidden=false;msg.textContent="Sign-in failed: network error.";}btn.disabled=false;btn.textContent="Sign in";});
+        return;}
+      if(!confirm(`Run this command?\n\n${shown}`))return;
+      btn.disabled=true;btn.textContent="Installing…";
+      fetch("/api/providers/install",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key})})
+        .then(r=>r.json().catch(()=>({})).then(b=>({ok:r.ok,b}))).then(({b})=>{
+          const ok=b&&b.ok===true;
+          if(msg){msg.hidden=false;msg.textContent=String((b&&(b.message||b.error))||(ok?"Installed.":"Install failed."));}
+          if(ok){const lc=(b.login_flow&&Array.isArray(b.login_flow.argv)&&b.login_flow.argv.length)?b.login_flow.argv:(Array.isArray(b.login_command)?b.login_command:[]);
+            if(lc.length){btn.dataset.mode="login";btn.dataset.loginCmd=lc.join(" ");btn.textContent="Sign in";btn.disabled=false;}
+            else btn.textContent="Installed";
+            if(b.login&&row){const li=document.createElement("p");li.className="prov-login";li.textContent=String(b.login);row.append(li);}}
+          else{btn.disabled=false;btn.textContent="Install";}
+          if(ok&&Array.isArray(b.detected)&&b.detected.length&&!b.login_command?.length)card.remove();
+        }).catch(()=>{if(msg){msg.hidden=false;msg.textContent="Install failed: network error.";}btn.disabled=false;btn.textContent="Install";});
+    });
+  }).catch(()=>{});}
+function mount(){document.querySelector(".tiles")?.remove();document.querySelector(".prov-card")?.remove();
   const r=(location.hash.slice(1)||"home").split("/")[0];if(r!=="home")return;
-  document.getElementById("page").append(hero());
+  const heroEl=hero();document.getElementById("page").append(heroEl);providerCard(heroEl);
   /* urgent tiles first inside each column */
   const el=document.createElement("nav");el.className="tiles";el.setAttribute("aria-label","Quick links");
   document.getElementById("page").append(el);paint();live();}

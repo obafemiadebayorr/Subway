@@ -234,6 +234,9 @@ def get_model_demotion_score(provider: str, model: str) -> float:
     return get_model_reliability_penalty(provider, model)
 
 
+_PI_FREE = {"muse-ember", "solar-mini-4", "gpt-6-luna", "claude-haiku-5-5", "mimo-2.6-pro", "glyph-cluster", "deepai-cyber"}
+
+
 def _reroute_cost_rank(provider: str, model: str) -> int:
     provider = (provider or "").lower()
     provider = {"claude-code": "claude", "opencode2": "opencode", "agy": "antigravity", "ollama": "local", "github-copilot": "copilot"}.get(provider, provider)
@@ -242,7 +245,15 @@ def _reroute_cost_rank(provider: str, model: str) -> int:
         return 0
     if provider == "opencode" and "free" in model_name:
         return 1
+    if provider == "pi":
+        # pi's default and every -flash/free DeepAI id cost 0 Theos; a stalled free pi worker must not
+        # reroute to a paid tier (it used to rank 3 and landed on gemini-4-neon).
+        if not model_name or "flash" in model_name or model_name in _PI_FREE:
+            return 1
+        return 3
     if provider == "antigravity":
+        if "carbon" in model_name:  # the low Gemini tier
+            return 1
         if "gpt-oss" in model_name or "flash" in model_name:
             return 2
         if "argon" in model_name:

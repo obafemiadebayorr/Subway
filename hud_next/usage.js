@@ -73,6 +73,20 @@ export async function hudSheet() {
       .pool .pool-cap{font-size:12px;color:var(--muted);margin-bottom:4px}
       .pool .legend-row{font-size:13px}
       .pool .legend-row+.row-sub{margin:-2px 0 6px 14px}
+      .accounts{display:flex;flex-direction:column;gap:10px}
+      .account{border-top:1px solid var(--line-soft);padding-top:10px;min-width:0}
+      .account:first-child{border-top:0;padding-top:0}
+      .account-head{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--text);min-width:0}
+      .account-head .tag{margin-left:auto}
+      .account .pool{grid-template-columns:120px minmax(0,1fr);gap:14px}
+      .account .gauge-chart{width:120px;max-width:120px}
+      .account .gauge-chart .gauge-value{font-size:40px}
+      @media (max-width:640px){
+        .pool{grid-template-columns:110px minmax(0,1fr);gap:12px}
+        .pool .gauge-chart{width:110px;max-width:110px}
+        .bd-row{grid-template-columns:minmax(0,1fr) auto}
+        .bd-form{grid-column:1/-1;justify-self:start}
+      }
       :host(.dg-bars) .bc-v{--bc-h:150px}
       .pool .gauge-chart .gauge-value{font-size:52px}
       .stats-head .card-title{display:none}
@@ -107,21 +121,26 @@ export function shadowHost(cls) {
 }
 
 /* ---------- Usage (the HUD's provider cards) ---------- */
-// Placement order: the first row holds the tools with limits; each later card goes to the shortest column,
-// so OpenCode sits under Claude and nothing leaves a tall gap.
-const PLACE = ["claude", "antigravity", "local", "pi", "opencode", "copilot"];
-const UNDER = { opencode: "claude" };   // asked for: OpenCode directly under Claude
-let PROVIDERS = [...PLACE];
-const placeRank = (p) => { const i = PROVIDERS.indexOf(p.id); return i < 0 ? PROVIDERS.length : i; };
-async function loadProviders(){try{
-  const r=await fetch("/api/models",{cache:"no-store"});
-  if(!r.ok)throw new Error("HTTP "+r.status);
-  const j=await r.json();
-  const arr=Array.isArray(j)?j:(j&&Array.isArray(j.models)?j.models:[]).filter(m=>m&&m.provider);
-  const seen=[];for(const m of arr){const p=m.provider;if(!seen.includes(p))seen.push(p);}
-  if(seen.length)PROVIDERS=[...PLACE,...seen.filter(p=>!PLACE.includes(p))];
-}catch(e){}
-  return PROVIDERS;}
+const cssId = (id) => String(id || "").toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+/* Provider colours come from the registry's hue, never a name table. Light theme is darker,
+   dark theme lighter; data-theme on :root wins, otherwise the OS preference decides. */
+function applyProviderHues(providers) {
+  const light = [], dark = [];
+  for (const p of providers || []) {
+    const id = cssId(p && p.id);
+    const hue = Number(p && p.hue);
+    if (!id || !Number.isFinite(hue)) continue;
+    const h = ((hue % 360) + 360) % 360;
+    light.push(`--pv-${id}:oklch(0.52 0.15 ${h});--series-${id}:var(--pv-${id})`);
+    dark.push(`--pv-${id}:oklch(0.76 0.12 ${h});--series-${id}:var(--pv-${id})`);
+  }
+  if (!light.length) return;
+  let style = document.getElementById("subway-provider-hues");
+  if (!style) { style = document.createElement("style"); style.id = "subway-provider-hues"; document.head.append(style); }
+  style.textContent = `:root{${light.join(";")}}\n`
+    + `:root[data-theme="dark"]{${dark.join(";")}}\n`
+    + `@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){${dark.join(";")}}}`;
+}
 function masonry(box, cards) {
   const w = box.clientWidth || 1200;
   const n = Math.max(1, Math.min(4, Math.floor((w + 14) / 314)));
@@ -129,10 +148,8 @@ function masonry(box, cards) {
   box._n = n; box._cards = cards;
   const cols = Array.from({ length: n }, () => h("div", { class: "prov-col" }));
   box.replaceChildren(...cols);
-  const at = {};
-  for (const { id, el } of cards) {
-    const col = (UNDER[id] && at[UNDER[id]]) || cols.reduce((m, c) => (c.offsetHeight < m.offsetHeight ? c : m));
-    col.append(el); at[id] = col;
+  for (const { el } of cards) {
+    cols.reduce((m, c) => (c.offsetHeight < m.offsetHeight ? c : m)).append(el);
   }
 }
 async function usageSection(slot) {
@@ -156,8 +173,8 @@ async function usageSection(slot) {
     const [d] = await Promise.all([fetch("/api/status?view=next", { cache: "no-store" }).then((r) => r.json()), hudSheet()]);
     const ps = d?.quotas?.providers || [];
     if (!ps.length) { body.replaceChildren(h("div", { class: "empty" }, "No LLM tools found on this machine.")); return; }
-    await loadProviders();
-    const cards = [...ps].sort((a, b) => (RANK[a.state] ?? 2) - (RANK[b.state] ?? 2) || placeRank(a) - placeRank(b)).map((p) => ({ id: p.id, el: capsBeside(providerCard(p, d.timestamp)) }));
+    applyProviderHues(ps);
+    const cards = [...ps].sort((a, b) => (RANK[a.state] ?? 2) - (RANK[b.state] ?? 2)).map((p) => ({ id: p.id, el: capsBeside(providerCard(p, d.timestamp)) }));
     await new Promise(requestAnimationFrame);   // the stylesheet is in; measure with real heights
     masonry(body, cards);
     new ResizeObserver(() => masonry(body, cards)).observe(body);
@@ -247,6 +264,7 @@ async function modelsSection(slot) {
     slot.innerHTML = `<h2>Models</h2><p class="us-note">Couldn't load models: ${esc(e.message || e)}</p>`;
     return;
   }
+  applyProviderHues((d.quotas && d.quotas.providers) || []);
   const models = Array.isArray(d.settings?.models) ? d.settings.models : [];
   if (!models.length) {
     slot.innerHTML = `<h2>Models</h2><p class="us-note">No models are configured on this station yet.</p>`;
@@ -506,30 +524,82 @@ const bdJson = async (url) => {
   if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
   return d;
 };
-const bdScopeName = (scope) => {
-  const k = String(scope || "").toLowerCase();
-  const names = { claude: "Claude", antigravity: "Antigravity", opencode: "OpenCode", copilot: "Copilot", pi: "Pi", local: "Local", custom: "Custom", chat: "Chat", deepai: "DeepAI" };
-  return names[k] || (k ? k.charAt(0).toUpperCase() + k.slice(1) : "Budget");
-};
+const BD_WINDOWS = [["5h", "5 hours"], ["week", "Week"]];
+const bdWindowName = (w) => (BD_WINDOWS.find(([k]) => k === w) || BD_WINDOWS[0])[1];
+const bdFallbackName = (id) => String(id || "").replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+const bdProviderInfo = (d) => new Map(((d && d.quotas && d.quotas.providers) || [])
+  .map((p) => [String(p.id || "").toLowerCase(), p]));
+const bdWindow = (row, win) => (row && row.windows && row.windows[win]) || row || {};
+function bdLabel(row, info) {
+  const provider = String(row.provider || row.scope || "").toLowerCase();
+  if (provider === "chat" || row.scope === "chat") return "Chat";
+  const p = info.get(provider);
+  const base = (p && p.name) || bdFallbackName(provider);
+  if (!row.account) return base;
+  const acct = ((p && p.accounts) || []).find((a) => String(a.id) === String(row.account));
+  return `${base} · ${(acct && acct.name) || row.name || row.account}`;
+}
+function bdSort(rows, info) {
+  const provRank = new Map([...info.values()].map((p, i) => [String(p.id || "").toLowerCase(), i]));
+  const acctRank = new Map();
+  for (const p of info.values()) {
+    ((p && p.accounts) || []).forEach((a, i) => acctRank.set(`${String(p.id).toLowerCase()}:${a.id}`, i));
+  }
+  return [...rows].sort((a, b) => {
+    if (a.scope === "chat" || b.scope === "chat") return a.scope === "chat" ? -1 : 1;
+    const ap = String(a.provider || a.scope || "").toLowerCase();
+    const bp = String(b.provider || b.scope || "").toLowerCase();
+    return (provRank.get(ap) ?? 1e6) - (provRank.get(bp) ?? 1e6)
+      || (a.account ? 1 : 0) - (b.account ? 1 : 0)
+      || (acctRank.get(`${ap}:${a.account}`) ?? 1e6) - (acctRank.get(`${bp}:${b.account}`) ?? 1e6);
+  });
+}
 
-function budgetCard(rows, slot) {
+function budgetCard(rows, slot, info = new Map()) {
   const card = h("section", { class: "bd-card", "aria-labelledby": "bd-budgets-title" },
-    h("div", { class: "bd-head" }, h("h3", { id: "bd-budgets-title" }, "Token budgets"), h("p", { class: "bd-note" }, "Per scope · 5-hour window")));
+    h("div", { class: "bd-head" }, h("h3", { id: "bd-budgets-title" }, "Token budgets"), h("p", { class: "bd-note" }, "Per provider and account · 5-hour or weekly window")));
   if (!rows.length) {
     card.append(h("p", { class: "bd-note" }, "No budget scopes are available."));
     return card;
   }
   const list = h("div", { class: "bd-list" });
-  for (const b of rows) {
+  for (const b of bdSort(rows, info)) {
     const scope = String(b.scope || "");
-    const limit = Number(b.limit || 0), used = Number(b.used || 0);
-    const pct = limit > 0 ? Math.min(100, Math.max(0, b.pct != null ? Number(b.pct) : (used / limit) * 100)) : 0;
-    const color = providerColour(scope);
+    const provider = String(b.provider || scope.split(":")[0] || "").toLowerCase();
+    const label = bdLabel(b, info);
+    const color = provider && provider !== "chat" ? providerColour(provider) : "var(--accent)";
+    let win = b.window === "week" ? "week" : "5h";
+
     const input = h("input", {
       type: "number", min: "0", step: "1000", class: "bd-input", inputmode: "numeric",
-      placeholder: "Tokens", value: limit > 0 ? String(limit) : "",
-      "aria-label": `${bdScopeName(scope)} budget in tokens`,
+      placeholder: "Tokens", "aria-label": `${label} budget in tokens`,
     });
+    const select = h("select", { class: "bd-select", "aria-label": `${label} budget window` },
+      BD_WINDOWS.map(([k, name]) => h("option", { value: k }, name)));
+    const usedEl = h("small");
+    const pctEl = h("span", { class: "bd-pct" });
+    const tagEl = h("span");
+    const fill = h("div", { class: "bd-fill", style: `background:${color}` });
+    const bar = h("div", { class: "bd-bar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100" }, fill);
+
+    const sync = () => {
+      const w = bdWindow(b, win);
+      const limit = Number(w.limit || 0), used = Number(w.used || 0);
+      const pct = limit > 0 ? Math.min(100, Math.max(0, w.pct != null ? Number(w.pct) : (used / limit) * 100)) : 0;
+      select.value = win;
+      input.value = limit > 0 ? String(limit) : "";
+      usedEl.textContent = limit > 0 ? `${tnum(used)} of ${tnum(limit)} tokens · ${bdWindowName(win)}` : `${tnum(used)} used · no ${bdWindowName(win).toLowerCase()} limit`;
+      pctEl.textContent = Math.round(pct) + "%";
+      bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+      bar.setAttribute("aria-label", `${label} ${bdWindowName(win)} budget used`);
+      fill.style.width = pct + "%";
+      tagEl.replaceChildren(...(w.status === "reached" ? [h("span", { class: "md-badge md-bad" }, "Reached")]
+        : w.status === "warning" ? [h("span", { class: "md-badge md-warn" }, "Almost gone")]
+        : limit > 0 ? [h("span", { class: "bd-note" }, "Within budget")] : []));
+    };
+    select.addEventListener("change", () => { win = select.value === "week" ? "week" : "5h"; sync(); });
+    sync();
+
     const btn = h("button", { class: "bd-btn", type: "submit" }, "Set");
     const form = h("form", { class: "bd-form", on: { submit: async (e) => {
       e.preventDefault();
@@ -539,8 +609,8 @@ function budgetCard(rows, slot) {
       btn.disabled = true;
       input.disabled = true;
       try {
-        const res = await api("/api/budget", { scope, tokens });
-        toast(res.result || `${bdScopeName(scope)} budget ${tokens > 0 ? "set" : "cleared"}`);
+        const res = await api("/api/budget", { scope, tokens, window: win });
+        toast(res.result || `${label} budget ${tokens > 0 ? "set" : "cleared"}`);
         document.dispatchEvent(new Event("subway:refresh"));
         budgetsSection(slot);
       } catch (err) {
@@ -549,22 +619,46 @@ function budgetCard(rows, slot) {
         btn.disabled = false;
         input.disabled = false;
       }
-    } } }, input, btn);
-    const tag = b.status === "reached" ? h("span", { class: "md-badge md-bad" }, "Reached")
-      : b.status === "warning" ? h("span", { class: "md-badge md-warn" }, "Almost gone")
-      : limit > 0 ? h("span", { class: "bd-note" }, "Within budget") : null;
+    } } }, select, input, btn);
+
+    let switchForm = null;
+    if (provider && provider !== "chat" && !b.account) {
+      const swInput = h("input", {
+        type: "number", min: "0", max: "100", step: "1", class: "bd-input bd-switch-input", inputmode: "numeric",
+        placeholder: "N", value: b.switch_at_pct != null ? String(b.switch_at_pct) : "",
+        "aria-label": `${label} weekly switch threshold`,
+      });
+      const swBtn = h("button", { class: "bd-btn", type: "submit" }, "Switch");
+      switchForm = h("form", { class: "bd-form bd-switch", on: { submit: async (e) => {
+        e.preventDefault();
+        const raw = swInput.value.trim();
+        if (raw && !/^\d+$/.test(raw)) { toast("Enter a percentage"); swInput.focus(); return; }
+        const pct = raw ? Math.min(100, parseInt(raw, 10)) : 0;
+        swBtn.disabled = true;
+        try {
+          const res = await api("/api/budget", { scope: provider, switch_at_pct: pct });
+          toast(res.result || (pct ? `Switching ${label} at ${pct}% weekly` : `Cleared ${label} switch threshold`));
+          document.dispatchEvent(new Event("subway:refresh"));
+          budgetsSection(slot);
+        } catch (err) {
+          toast(err.message || String(err));
+        } finally {
+          swBtn.disabled = false;
+        }
+      } } }, h("span", { class: "bd-note" }, "Switch to next account at"), swInput,
+        h("span", { class: "bd-note" }, "% weekly"), swBtn);
+    }
+
     list.append(h("div", { class: "bd-row" },
       h("div", { class: "bd-name" },
-        h("b", {}, bdScopeName(scope)),
-        h("small", {}, limit > 0 ? `${tnum(used)} of ${tnum(limit)} tokens` : `${tnum(used)} used · no limit`),
-        h("div", {
-          class: "bd-bar", role: "progressbar", "aria-valuenow": String(Math.round(pct)),
-          "aria-valuemin": "0", "aria-valuemax": "100", "aria-label": `${bdScopeName(scope)} budget used`,
-        }, h("div", { class: "bd-fill", style: `width:${pct}%;background:${color}` }))),
-      h("div", { class: "bd-status" }, h("span", { class: "bd-pct" }, Math.round(pct) + "%"), tag),
-      form));
+        h("b", {}, label),
+        usedEl,
+        bar),
+      h("div", { class: "bd-status" }, pctEl, tagEl),
+      form,
+      switchForm));
   }
-  card.append(list, h("p", { class: "bd-note" }, "Enter 0 to clear a budget. Tokens are counted over each scope's 5-hour window."));
+  card.append(list, h("p", { class: "bd-note" }, "Enter 0 to clear a budget. Tokens are counted over the chosen window."));
   return card;
 }
 
@@ -598,29 +692,38 @@ function hourlyCard(d) {
   return card;
 }
 
-function copilotEstimateCard(d) {
-  const days = d && d.days && typeof d.days === "object" && !Array.isArray(d.days) ? d.days : {};
-  const entries = Object.entries(days).sort(([a], [b]) => String(b).localeCompare(String(a))).slice(0, 7);
-  const card = h("section", { class: "bd-card", "aria-labelledby": "bd-copilot-title" },
-    h("div", { class: "bd-head" }, h("h3", { id: "bd-copilot-title" }, "Copilot inline estimate"), h("p", { class: "bd-note" }, "Completions counted per file")));
-  if (!entries.length) {
-    card.append(h("p", { class: "bd-note" }, "No Copilot inline completions have been estimated yet."));
+/* A reader may attach any extra card to its provider view as {title, note, rows}. */
+function extraCard(x) {
+  const title = x.title || x.name || "Extra";
+  const note = x.note || x.subtitle || "";
+  const rows = Array.isArray(x.rows) ? x.rows : [];
+  const card = h("section", { class: "bd-card", "aria-labelledby": `bd-extra-${cssId(x.id || title)}` },
+    h("div", { class: "bd-head" }, h("h3", { id: `bd-extra-${cssId(x.id || title)}` }, title), note ? h("p", { class: "bd-note" }, note) : null));
+  if (!rows.length) {
+    card.append(h("p", { class: "bd-note" }, x.empty || "Nothing to show yet."));
     return card;
   }
   const list = h("div", { class: "bd-list" });
-  for (const [day, files] of entries) {
-    const parts = Object.entries(files || {}).filter(([, v]) => Number(v) > 0);
-    const total = parts.reduce((n, [, v]) => n + Number(v || 0), 0);
-    const tags = parts.slice(0, 4).map(([f, v]) => h("span", { class: "md-tag", title: `${f} (${v})` },
-      `${String(f).split("/").pop() || f}: ${v}`));
+  for (const row of rows) {
+    const r = typeof row === "string" ? { label: row } : (row || {});
+    const tags = (Array.isArray(r.tags) ? r.tags : []).map((t) => h("span", { class: "md-tag", title: String(t && t.title || t) },
+      String(t && t.label || t)));
     list.append(h("div", { class: "bd-cop-row" },
-      h("span", { class: "bd-cop-day" }, String(day)),
-      h("span", { class: "bd-cop-n" }, `${total} est.`),
+      h("span", { class: "bd-cop-day" }, String(r.label || r.name || r.day || "")),
+      h("span", { class: "bd-cop-n" }, String(r.value != null ? r.value : r.total != null ? r.total : "")),
       h("span", { class: "bd-cop-files" }, tags)));
   }
-  card.append(list, h("p", { class: "bd-note" },
-    d.estimate === false ? "Reported directly by Copilot, not estimated." : "Estimates only; no prompt text is stored."));
+  card.append(list, x.foot ? h("p", { class: "bd-note" }, x.foot) : null);
   return card;
+}
+function extraCards(d) {
+  const out = [];
+  const push = (x) => { if (x && typeof x === "object" && !Array.isArray(x)) out.push(x); };
+  for (const p of (d && d.quotas && d.quotas.providers) || []) {
+    for (const x of [].concat(p.extra || [], p.extras || [])) push({ id: `${p.id}-${x.id || x.title || ""}`, provider: p.id, ...x });
+  }
+  for (const x of [].concat((d && d.extras) || [])) push(x);
+  return out;
 }
 
 async function budgetsSection(slot) {
@@ -629,23 +732,24 @@ async function budgetsSection(slot) {
   const cards = h("div", { class: "bd-cards" }, h("p", { class: "bd-note" }, "Loading budgets…"));
   slot.replaceChildren(
     h("h2", {}, "Budgets"),
-    h("p", { class: "us-note" }, "Token caps per scope, hourly spend, and Copilot inline estimates."),
+    h("p", { class: "us-note" }, "Token caps per provider and account, hourly spend, and reader extras."),
     cbSlot, cards);
   combinedBudgetSection(cbSlot);
-  const [st, hist, cp] = await Promise.allSettled([
+  const [st, hist] = await Promise.allSettled([
     bdJson("/api/status?view=next"),
     bdJson("/api/token_history?hours=24"),
-    bdJson("/api/copilot_inline_estimate"),
   ]);
   const blocks = [];
   if (st.status === "fulfilled") {
-    blocks.push(budgetCard(Array.isArray(st.value?.settings?.budgets) ? st.value.settings.budgets : [], slot));
+    const info = bdProviderInfo(st.value);
+    applyProviderHues([...info.values()]);
+    blocks.push(budgetCard(Array.isArray(st.value?.settings?.budgets) ? st.value.settings.budgets : [], slot, info));
+    for (const x of extraCards(st.value)) blocks.push(extraCard(x));
   } else {
     blocks.push(h("section", { class: "bd-card" }, h("p", { class: "bd-note" }, `Couldn't load budgets: ${esc(st.reason?.message || st.reason)}`)));
   }
   if (hist.status === "fulfilled") blocks.push(hourlyCard(hist.value));
   else blocks.push(h("section", { class: "bd-card" }, h("p", { class: "bd-note" }, `Couldn't load token history: ${esc(hist.reason?.message || hist.reason)}`)));
-  if (cp.status === "fulfilled") blocks.push(copilotEstimateCard(cp.value));
   cards.replaceChildren(...blocks);
 }
 
@@ -1054,7 +1158,7 @@ bindPush();
 
 /* ---------- page ---------- */
 const CSS = `
-:root{--ring-session:#F5C518;--ring-weekly:#5BB8E8;--pv-claude:#C2620F;--pv-antigravity:#5E6B33;--pv-opencode:#111111;--pv-copilot:#0969da;--pv-pi:#7E22CE;--pv-local:#0F766E;--pv-custom:#8b9299;--series-2:#1c1c1e;--series-3:#9a9aa0;--series-claude:var(--pv-claude);--series-antigravity:var(--pv-antigravity);--series-opencode:var(--pv-opencode);--series-copilot:var(--pv-copilot);--series-pi:var(--pv-pi);--series-deepai:var(--pv-pi);--series-local:var(--pv-local)}
+:root{--ring-session:#F5C518;--ring-weekly:#5BB8E8;--series-2:#1c1c1e;--series-3:#9a9aa0}
 .us-wrap{display:flex;flex-direction:column;gap:16px;margin-top:16px;min-width:0}
 .us-tabs{display:flex;gap:4px;padding:4px;border:1px solid var(--hair);border-radius:var(--radius);background:var(--surface);width:max-content;max-width:100%;overflow-x:auto;position:sticky;top:8px;z-index:3}
 .us-tabs a{padding:7px 14px;border-radius:8px;color:var(--muted);text-decoration:none;font-size:13px;font-weight:500;white-space:nowrap}
@@ -1212,8 +1316,11 @@ const MD_CSS = `.md{display:flex;flex-direction:column;gap:12px;min-width:0}
 .bd-fill{height:100%;border-radius:999px;background:var(--accent);transition:width .2s ease}
 .bd-status{display:flex;flex-direction:column;gap:4px;align-items:flex-start;min-width:0}
 .bd-pct{font:600 13px "JetBrains Mono",ui-monospace,monospace;color:var(--ink);font-variant-numeric:tabular-nums}
-.bd-form{display:flex;gap:6px;align-items:center;justify-self:end}
+.bd-form{display:flex;gap:6px;align-items:center;justify-self:end;flex-wrap:wrap}
 .bd-input{height:32px;width:112px;padding:0 8px;border:1px solid var(--hair);border-radius:8px;background:var(--ground);color:var(--ink);font:12px "JetBrains Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums}
+.bd-select{height:32px;padding:0 6px;border:1px solid var(--hair);border-radius:8px;background:var(--ground);color:var(--ink);font:12px "Instrument Sans",system-ui,sans-serif}
+.bd-switch{grid-column:1/-1;justify-self:start;gap:4px}
+.bd-switch-input{width:64px}
 .bd-btn{height:32px;padding:0 11px;border:1px solid var(--hair);border-radius:8px;background:var(--surface);color:var(--ink);font:500 12px "Instrument Sans",system-ui,sans-serif;cursor:pointer}
 .bd-btn:hover{background:var(--cloud)}
 .bd-bars{display:flex;align-items:flex-end;gap:2px;height:110px;padding-top:4px}

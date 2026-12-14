@@ -23,8 +23,8 @@ def _peer_frame_ok(*a, **k):
     return _h._peer_frame_ok(*a, **k)
 
 
-def _replay_gap(since: int, oldest: int) -> bool:
-    return since >= 0 and oldest > 0 and since < oldest - 1
+def _replay_gap(since: int, oldest) -> bool:
+    return since >= 0 and oldest is not None and oldest > 0 and since < oldest - 1
 
 
 # SSE event name for live streaming tool-call partials.
@@ -150,8 +150,23 @@ class StreamingMixin:
         self.end_headers()
 
         try:
-            init_msg = f"event: connect\ndata: {json.dumps({'thread': thread, 'status': 'connected'})}\n\n"
+            head_seq = 0
+            try:
+                from manifest import index as _midx
+                _seqs, _ = _midx._get_arrays(thread, base_dir=getattr(_s, "SUBWAY_DIR", None))
+                if _seqs:
+                    head_seq = int(_seqs[-1])
+            except Exception:
+                pass
+            init_msg = f"event: connect\ndata: {json.dumps({'thread': thread, 'status': 'connected', 'head_seq': head_seq})}\n\n"
             self.wfile.write(init_msg.encode("utf-8"))
+            if last_id is not None:
+                try:
+                    if int(last_id) > head_seq and head_seq > 0:
+                        reset_msg = f"event: reset\ndata: {json.dumps({'thread': thread, 'head_seq': head_seq})}\n\n"
+                        self.wfile.write(reset_msg.encode("utf-8"))
+                except (TypeError, ValueError):
+                    pass
             self.wfile.flush()
             from manifest.sse import stream_thread
 

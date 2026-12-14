@@ -14,6 +14,27 @@ manifest.sources discovers what is installed from these (a reader module may als
 declare its own module-level SOURCE with the same keys; it wins over this table).
 """
 
+from collections.abc import Mapping
+from typing import Any
+
+
+def is_transplanted(record: Any) -> bool:
+    """True when *record* is history copied in from another session (transplant).
+
+    transplant/writer.py stamps every record it writes into a provider's native
+    session with ``subwayTransplant``: top level for most record shapes, and on
+    the nested ``message`` dict for message-shaped records.  A transplant is not
+    a new turn, so readers must drop these records before turning them into
+    events, whichever provider's store holds them.
+    """
+    if not isinstance(record, Mapping):
+        return False
+    if record.get("subwayTransplant"):
+        return True
+    message = record.get("message")
+    return isinstance(message, Mapping) and bool(message.get("subwayTransplant"))
+
+
 SOURCES = {
     "claude": {"roots": ["{home}/.claude/projects"], "globs": ["**/*.jsonl"],
                "read": "read_new_bytes", "cursor": "bytes", "store_kind": "jsonl"},
@@ -39,4 +60,14 @@ SOURCES = {
                "read": "read_new_bubbles", "cursor": "rowid", "store_kind": "sqlite", "thread_from": "row"},
     "devin": {"roots": ["{xdg_data}/devin/cli"], "globs": ["sessions.db"],
               "read": "read_new_rows", "cursor": "rowid", "store_kind": "sqlite", "thread_from": "row"},
+    "kimi": {"roots": ["{home}/.kimi-code/sessions"], "globs": ["**/agents/main/wire.jsonl"],
+             "read": "read_new_lines", "cursor": "line", "store_kind": "jsonl",
+             "thread_from": "ancestor", "thread_ancestor": 3},
+    "kiro": {"roots": ["{home}/.kiro/sessions/cli"], "globs": ["*.jsonl"],
+             "read": "read_new_lines", "cursor": "line", "store_kind": "jsonl"},
+    "qwen": {"roots": ["{home}/.qwen/projects"], "globs": ["*/chats/*.jsonl"],
+             "read": "read_new_lines", "cursor": "line", "store_kind": "jsonl"},
+    "vibe": {"roots": ["{home}/.vibe/logs/session/unified"], "globs": ["*/journal/*.jsonl"],
+             "read": "read_new_lines", "cursor": "line", "store_kind": "jsonl",
+             "thread_from": "ancestor", "thread_ancestor": 2},
 }

@@ -216,6 +216,31 @@ def handle_post_chat_routes(self, path, payload) -> bool:
             _labels = [f"{a.get('name') or a.get('id')} ({a.get('station') or 'here'})" if isinstance(a, dict) else str(a) for a in _swap_apps if a]
             if _labels:
                 _swap_text += "\n\n[Attached apps: " + ", ".join(_labels) + " — use Subway MCP tool app_action]"
+        _raw_swap_text = str(payload.get("text") or "").strip()
+        if _raw_swap_text:
+            try:
+                from manifest.envelope import make_envelope
+                from manifest.store import append_event
+                from providers import lines as _pl_sw
+                _sw_tid = (_pl_sw._load_handoff_map() or {}).get(chat_id) or chat_id
+                try:
+                    from transplant import engine as _te_sw
+                    _sw_root, _ = _te_sw.conversation_for(_sw_tid)
+                    if _sw_root:
+                        _sw_tid = str(_sw_root)
+                except Exception:
+                    pass
+                _u_ev = make_envelope(
+                    thread=_sw_tid,
+                    provider=to_provider,
+                    model=str(payload.get("model") or ""),
+                    origin="hud",
+                    role="user",
+                    block={"type": "text", "text": _raw_swap_text},
+                )
+                append_event(_sw_tid, _u_ev, base_dir=getattr(_s, "SUBWAY_DIR", None))
+            except Exception:
+                pass
         try:
             res = conversation_swap.swap(chat_id, to_provider, text=_swap_text,
                                          model=str(payload.get("model") or ""), effort=str(payload.get("effort") or ""))

@@ -64,6 +64,53 @@ def claude_open_sessions() -> Dict[str, Dict[str, Any]]:
     return res
 
 
+def claude_app_dir() -> str:
+    """The Claude desktop app's data folder on this OS ("" when not installed)."""
+    if sys.platform == "darwin":
+        d = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Claude")
+    elif os.name == "nt":
+        d = os.path.join(os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming"), "Claude")
+    else:
+        d = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "Claude")
+    return d if os.path.isdir(d) else ""
+
+
+_app_sessions_cache: Dict[str, Any] = {"key": None, "rows": {}}
+
+
+def claude_app_sessions() -> Dict[str, Dict[str, Any]]:
+    """Code chats of the Claude desktop app, keyed by their Claude Code session id.
+
+    The app runs Claude Code for these chats, so the transcript is a normal one under
+    ~/.claude/projects; the app keeps its own record (title, folder, archived) in
+    claude-code-sessions/<account>/<org>/local_<id>.json. Read-only; plain app chats are kept on
+    Anthropic's servers and have no local transcript.
+    """
+    base = claude_app_dir()
+    if not base:
+        return {}
+    files = glob.glob(os.path.join(base, "claude-code-sessions", "*", "*", "local_*.json"))
+    try:
+        key = tuple(sorted((f, os.path.getmtime(f)) for f in files))
+    except OSError:
+        key = None
+    if key is not None and key == _app_sessions_cache["key"]:
+        return _app_sessions_cache["rows"]
+    rows: Dict[str, Dict[str, Any]] = {}
+    for f in files:
+        try:
+            with open(f, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+        except Exception:
+            continue
+        sid = str(d.get("cliSessionId") or "")
+        if sid:
+            rows[sid] = {"title": str(d.get("title") or ""), "cwd": str(d.get("cwd") or ""),
+                         "archived": bool(d.get("isArchived")), "app_session": str(d.get("sessionId") or "")}
+    _app_sessions_cache.update(key=key, rows=rows)
+    return rows
+
+
 _SUBWAY_CONTINUED_PREFIX = "[SUBWAY: this conversation continued"
 
 
@@ -304,6 +351,18 @@ def claude_meta(path: str, open_sessions: Optional[Dict[str, Dict[str, Any]]] = 
             "subagent": is_sub, "parent": parent_id,
         }
         _s._claude_meta_cache[path] = (key, dict(meta))
+    app = {}
+    try:
+        app = claude_app_sessions().get(sid) or {}
+    except Exception:
+        app = {}
+    if app:
+        # A Code chat of the Claude desktop app: show it under the title the app shows.
+        meta["host"] = "claude-app"
+        if app.get("title"):
+            meta["title"] = app["title"]
+        if app.get("archived"):
+            meta["archived"] = True
     os_ = open_sessions if open_sessions is not None else _s.claude_open_sessions()
     if sid in os_:
         meta["open"] = True

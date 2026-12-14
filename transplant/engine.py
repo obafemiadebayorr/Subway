@@ -50,6 +50,7 @@ NATIVE, TRANSPLANT, PRIMER = "native", "transplant", "primer"
 
 _lock = threading.RLock()
 _runs = {}
+_DRIFT_CACHE = {}
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 # Signature-based caches (no TTL): safe because callers must not observe stale data
@@ -522,7 +523,7 @@ def _log_path(provider, session_id):
 
 
 def _launch(argv, cwd, log_path):
-    """Start argv detached; if it exits non-zero within 2s, return its stderr tail (6.7)."""
+    """Start argv detached; monitor early non-zero exit in the background so swaps don't block 2s."""
     kwargs = {"cwd": cwd if cwd and os.path.isdir(cwd) else None, "stdin": subprocess.DEVNULL}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -536,13 +537,13 @@ def _launch(argv, cwd, log_path):
     with open(log_path, "ab") as log:
         start = log.tell()
         proc = subprocess.Popen(argv, stdout=log, stderr=log, **kwargs)
-    try:
-        proc.wait(timeout=EARLY_EXIT_SECONDS)
-    except subprocess.TimeoutExpired:
-        return True, "running", {"pid": proc.pid, "log": log_path, "offset": start, "proc": proc}
-    if proc.returncode != 0:
-        return False, "exited %s: %s" % (proc.returncode, _log_tail(log_path, start, 300)), {"pid": proc.pid, "log": log_path}
-    return True, "finished", {"pid": proc.pid, "log": log_path, "offset": start, "proc": proc}
+    # Fast check (0ms): catch instant launch failures without blocking 2s on the HTTP thread.
+    rc = proc.poll()
+    if rc is not None:
+        if rc != 0:
+            return False, "exited %s: %s" % (rc, _log_tail(log_path, start, 300)), {"pid": proc.pid, "log": log_path}
+        return True, "finished", {"pid": proc.pid, "log": log_path, "offset": start, "proc": proc}
+    return True, "running", {"pid": proc.pid, "log": log_path, "offset": start, "proc": proc}
 
 
 def _log_tail(path, start=0, limit=REPLY_MAX_CHARS, stop=None):
@@ -677,6 +678,27 @@ def continue_segment(root, seg, text, *, cwd, model="", effort="", finder=None, 
     if adapter is None:
         return {"ok": False, "delivered": False, "method": seg.get("method"), "provider": seg.get("provider"),
                 "chat_id": seg.get("session_id"), "detail": "no adapter for %s" % seg.get("provider")}
+    # Prefer a provider's warm IDE wake path (e.g. a live ConnectRPC cascade on the
+    # running IDE hub) when its adapter declares one: it skips the cold CLI + MCP
+    # startup. Which driver and method are adapter data, not hardcoded here.
+    _warm = adapter.data.get("warm_wake") if isinstance(adapter.data, dict) else None
+    if isinstance(_warm, dict) and launcher is None:
+        _sid = str(seg.get("ref") or seg.get("session_id") or "").strip()
+        if _sid:
+            try:
+                import wake_driver
+                _driver = getattr(wake_driver, str(_warm.get("driver") or ""))
+                _ok, _how = _driver(
+                    _sid, text, project_dir=cwd or "", require_running_fallback=True,
+                )
+                if _ok:
+                    note_sent(root, seg.get("session_id"), text, "", 0)
+                    _method = _how or _warm.get("method") or ""
+                    return {"ok": True, "delivered": True, "method": _method,
+                            "provider": adapter.id, "chat_id": seg.get("session_id"),
+                            "detail": _method, "was_pending": False}
+            except Exception:
+                pass
     binary = find_binary(adapter, finder)
     if not binary:
         return {"ok": False, "delivered": False, "method": seg.get("method"), "provider": adapter.id,
@@ -879,7 +901,13 @@ def transplant(chat, to_provider, text, *, model="", effort="", project_dir="", 
         return _primer(adapter.id, "no project directory")
     try:
         from transplant import learn
-        moved, where = learn.drifted(adapter)
+        _dnow = time.monotonic()
+        _dcached = _DRIFT_CACHE.get(adapter.id)
+        if _dcached is not None and (_dnow - _dcached[0]) < 60.0:
+            moved, where = _dcached[1], _dcached[2]
+        else:
+            moved, where = learn.drifted(adapter)
+            _DRIFT_CACHE[adapter.id] = (_dnow, moved, where)
     except Exception:
         moved, where = False, ""
     if moved:

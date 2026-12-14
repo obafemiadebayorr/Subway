@@ -21,6 +21,7 @@ import time
 from typing import Any, Mapping
 
 from manifest.envelope import ManifestEvent, make_envelope
+from manifest.readers import is_transplanted
 
 _MAX_ROWS = 2000
 READER_VERSION = 1
@@ -117,6 +118,8 @@ def read_store(db_path, *, cursor: Mapping[str, Any] | None = None, provider: st
         except Exception:
             continue  # a tree node, not a message
         if not isinstance(msg, Mapping):
+            continue
+        if is_transplanted(msg):
             continue
         role, blocks, model = _blocks(msg)
         # The HUD appends the files it attached to the prompt text; emit them as

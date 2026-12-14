@@ -90,6 +90,7 @@ def mirror_segment(session_id: str, provider: str = "", *, base_dir: str | None 
     copies = []
     tail: float | None = None
     root_users: dict[str, list[float]] | None = None
+    min_copy_ts = float("inf")
     for ev in events:
         d = ev.to_dict() if hasattr(ev, "to_dict") else dict(ev)
         if str(d.get("role") or "") in _SKIP_ROLES:
@@ -115,14 +116,28 @@ def mirror_segment(session_id: str, provider: str = "", *, base_dir: str | None 
                     continue
         d.pop("seq", None)
         d["thread"] = root
+        try:
+            _cts = float(d.get("ts") or 0.0)
+            if _cts > 0 and _cts < min_copy_ts:
+                min_copy_ts = _cts
+        except (TypeError, ValueError):
+            pass
         copies.append(d)
     if not copies:
         return 0
+    pre_tail = _tail_ts(root, base_dir)  # before the copies land at the tail
     if base_dir is None:
         LiveWriter(thread=root, provider=str(provider or seg.get("provider") or "")).commit(copies)
     else:
         for d in copies:
             store.append_event(root, d, base_dir=base_dir)
+    # A late copy lands at the tail by seq even when its ts belongs back in the
+    # middle; merge the root back into timestamp order once per mirror pass.
+    try:
+        if min_copy_ts < float("inf") and min_copy_ts + 1.0 < pre_tail:
+            store.resequences_thread(root, base_dir=base_dir, force=True)
+    except Exception:
+        pass
     return len(copies)
 
 

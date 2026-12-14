@@ -22,6 +22,7 @@ import re
 import secrets
 import select
 import shutil
+from system.binary_discovery import node_bin
 import signal
 import sqlite3
 import subprocess
@@ -409,6 +410,103 @@ def _lent_mcp_file(worker_id: str, fmt: str, workdir: str = "") -> Optional[str]
         return None
 
 
+def _find_codex_binary() -> Optional[str]:
+    """Locate the Muse: $CODEX_BIN, then PATH, then ~/.local/bin/codex."""
+    env_bin = os.environ.get("CODEX_BIN")
+    if env_bin:
+        return env_bin
+    found = shutil.which("codex")
+    if found:
+        return found
+    cand = os.path.join(os.path.expanduser("~"), ".local", "bin", "codex")
+    return cand if os.path.exists(cand) else None
+
+
+find_codex_binary = _find_codex_binary
+_codex_binary = _find_codex_binary
+
+
+def _find_qwen_binary() -> Optional[str]:
+    """Locate the Qwen Code CLI: $QWEN_BIN, then PATH, then ~/.local/bin/qwen."""
+    env_bin = os.environ.get("QWEN_BIN")
+    if env_bin:
+        return env_bin
+    found = shutil.which("qwen")
+    if found:
+        return found
+    cand = os.path.join(os.path.expanduser("~"), ".local", "bin", "qwen.exe" if os.name == "nt" else "qwen")
+    return cand if os.path.exists(cand) else None
+
+
+find_qwen_binary = _find_qwen_binary
+_qwen_binary = _find_qwen_binary
+
+
+def _find_kiro_binary() -> Optional[str]:
+    """Locate the Kiro CLI: $KIRO_BIN, then kiro-cli/kiro on PATH, then ~/.local/bin."""
+    env_bin = os.environ.get("KIRO_BIN")
+    if env_bin:
+        return env_bin
+    for name in ("kiro-cli", "kiro"):
+        found = shutil.which(name)
+        if found:
+            return found
+    home = os.path.expanduser("~")
+    for name in ("kiro-cli", "kiro"):
+        cand = os.path.join(home, ".local", "bin", name + (".exe" if os.name == "nt" else ""))
+        if os.path.exists(cand) or os.path.lexists(cand):
+            return cand
+    return None
+
+
+find_kiro_binary = _find_kiro_binary
+_kiro_binary = _find_kiro_binary
+
+
+def _find_kimi_binary() -> Optional[str]:
+    """Locate the Kimi Code CLI: $KIMI_BIN, then PATH, then ~/.local/bin/kimi."""
+    env_bin = os.environ.get("KIMI_BIN")
+    if env_bin:
+        return env_bin
+    found = shutil.which("kimi")
+    if found:
+        return found
+    cand = os.path.join(os.path.expanduser("~"), ".local", "bin", "kimi.exe" if os.name == "nt" else "kimi")
+    return cand if os.path.exists(cand) else None
+
+
+find_kimi_binary = _find_kimi_binary
+_kimi_binary = _find_kimi_binary
+
+
+def _find_vibe_binary() -> Optional[str]:
+    """Locate the Mistral Vibe CLI: $VIBE_BIN, then PATH, then ~/.local/bin/vibe."""
+    env_bin = os.environ.get("VIBE_BIN")
+    if env_bin:
+        return env_bin
+    found = shutil.which("vibe")
+    if found:
+        return found
+    cand = os.path.join(os.path.expanduser("~"), ".local", "bin", "vibe.exe" if os.name == "nt" else "vibe")
+    return cand if os.path.exists(cand) else None
+
+
+find_vibe_binary = _find_vibe_binary
+_vibe_binary = _find_vibe_binary
+
+
+def _find_grok_binary() -> Optional[str]:
+    """Locate the Grok CLI: $GROK_BIN, then PATH, then ~/.local/bin/grok."""
+    env_bin = os.environ.get("GROK_BIN")
+    if env_bin:
+        return env_bin
+    found = shutil.which("grok")
+    if found:
+        return found
+    cand = os.path.join(os.path.expanduser("~"), ".local", "bin", "grok.exe" if os.name == "nt" else "grok")
+    return cand if os.path.exists(cand) else None
+
+
 def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: bool, caps: List[str],
                     permission_mode: str, prompt: str, max_budget_usd: Optional[float],
                     thread_id: str, worker_id: str = "", workdir: str = "",
@@ -595,6 +693,23 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
         return [bin_path or "apple_llm"] + _flags
 
     if provider == "cursor":
+        _grok = _find_grok_binary()
+        if _grok:
+            cmd = [_grok, "-p", text, "--output-format", "streaming-json", "--cwd", workdir or os.getcwd(), "--no-auto-update"]
+            if model and model != "auto":
+                cmd.extend(["-m", model])
+            _perm = (permission_mode or "ask").strip().lower()
+            if god:
+                cmd.append("--always-approve")
+            elif _perm == "auto_approve":
+                cmd.extend(["--permission-mode", "bypassPermissions"])
+            elif _perm == "auto_safe":
+                cmd.extend(["--permission-mode", "acceptEdits"])
+            else:  # ask
+                cmd.extend(["--permission-mode", "dontAsk"])
+            if thread_id:
+                cmd.extend(["--resume", thread_id])
+            return _apply(cmd)
         cmd = [bin_path or "cursor-agent", "-p", text, "--output-format", "stream-json", "--trust", "--approve-mcps"]
         if model and model != "auto":
             cmd.extend(["--model", model])
@@ -605,6 +720,104 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
         if thread_id:
             cmd.extend(["--resume", thread_id])
         return _apply(_insert_flags(cmd, "-p"))
+
+    if provider == "codex":
+        # `codex exec` is headless: prompt is positional, events are JSON with --json.
+        # mode_flags' codex flags are deliberately not inserted here: its auto_approve
+        # flag is the dangerous bypass, which a worker may only get in god mode.
+        cmd = [bin_path or "codex", "exec", "--json"]
+        _perm = (permission_mode or "").strip().lower()
+        if god:
+            cmd.append("--dangerously-bypass-approvals-and-sandbox")
+        elif _is_plan:
+            cmd.extend(["--sandbox", "read-only", "--ask-for-approval", "on-request"])
+        elif _perm == "auto_approve" or (not _perm and skip_permissions):
+            cmd.extend(["--sandbox", "danger-full-access", "--ask-for-approval", "never", "--full-auto"])
+        elif _perm == "auto_safe" or safe:
+            cmd.extend(["--sandbox", "workspace-write", "--ask-for-approval", "on-request"])
+        else:  # ask: read-only sandbox, escalations ask first
+            cmd.extend(["--sandbox", "read-only", "--ask-for-approval", "on-request"])
+        if model and model not in ("auto", "inherit", "default"):
+            cmd.extend(["-m", model])
+        cmd.extend(["--cd", workdir or os.getcwd()])
+        if thread_id:
+            cmd.extend(["resume", thread_id])
+        cmd.append(text)
+        return _apply(cmd)
+
+    if provider == "qwen":
+        # `qwen -p` is headless: prompt follows -p, events are stream-json.
+        # No --cwd flag: the supervisor launches the process in the worker's workdir.
+        cmd = [bin_path or "qwen", "-p", text, "--output-format", "stream-json"]
+        _perm = (permission_mode or "").strip().lower()
+        if god:
+            cmd.append("--yolo")
+        elif _is_plan:
+            cmd.extend(["--approval-mode", "plan"])
+        elif _perm == "auto_approve" or (not _perm and skip_permissions):
+            cmd.extend(["--approval-mode", "yolo"])
+        elif _perm == "auto_safe" or safe:
+            cmd.extend(["--approval-mode", "auto-edit"])
+        else:  # ask
+            cmd.extend(["--approval-mode", "default"])
+        if model and model not in ("auto", "inherit", "default"):
+            cmd.extend(["-m", model])
+        if thread_id:
+            cmd.extend(["--resume", thread_id])
+        return _apply(cmd)
+
+    if provider == "kiro":
+        # `kiro-cli chat --no-interactive` is headless: the prompt is positional and
+        # events are ACP-shaped stream-json lines.
+        cmd = [bin_path or "kiro-cli", "chat", "--no-interactive", "--output-format", "stream-json"]
+        _perm = (permission_mode or "").strip().lower()
+        if god:
+            cmd.append("--trust-all-tools")
+        elif _perm == "auto_approve" or (not _perm and skip_permissions):
+            cmd.append("--trust-all-tools")
+        # ask / auto_safe / plan: keep tool trust off so approvals stay explicit.
+        if thread_id:
+            cmd.extend(["--resume-id", thread_id])
+        cmd.append(text)
+        return _apply(cmd)
+
+    if provider == "kimi":
+        # `kimi -p` is headless: the prompt follows -p and events are stream-json lines.
+        # No --cwd flag: the supervisor launches the process in the worker's workdir.
+        cmd = [bin_path or "kimi", "-p", text, "--output-format", "stream-json"]
+        _perm = (permission_mode or "").strip().lower()
+        if god:
+            cmd.extend(["--auto", "-y"])
+        elif _is_plan:
+            pass  # plan: keep approvals explicit
+        elif _perm == "auto_approve" or (not _perm and skip_permissions):
+            cmd.append("--auto")
+        elif _perm == "auto_safe" or safe:
+            cmd.append("-y")
+        if model and model not in ("auto", "inherit", "default"):
+            cmd.extend(["-m", model])
+        if thread_id:
+            cmd.extend(["-S", thread_id])
+        return _apply(cmd)
+
+    if provider == "vibe":
+        # `vibe -p` is headless; --output streaming prints one public entry per line.
+        # No --cwd flag: the supervisor launches the process in the worker's workdir.
+        cmd = [bin_path or "vibe", "-p", text, "--output", "streaming"]
+        _perm = (permission_mode or "").strip().lower()
+        if god:
+            cmd.append("--auto-approve")
+        elif _is_plan:
+            pass  # plan: keep approvals explicit
+        elif _perm == "auto_approve" or (not _perm and skip_permissions):
+            cmd.append("--auto-approve")
+        elif _perm == "auto_safe" or safe:
+            cmd.append("--smart-approve")
+        if model and model not in ("auto", "inherit", "default"):
+            cmd.extend(["--model", model])
+        if thread_id:
+            cmd.extend(["--resume", thread_id])
+        return _apply(cmd)
 
     if provider == "devin":  # its own print mode; without this branch it got the Antigravity argv and failed
         cmd = [bin_path or "devin"] + (["--resume", thread_id] if thread_id else []) + ["-p", text]
@@ -622,7 +835,10 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
         return _apply(cmd)  # a worker's caps set Devin's permission mode, not the chat-level flags
 
     if provider == "opencode":
-        return [bin_path, "acp"] + (_flags if _is_plan else [])
+        # `opencode acp` takes no --agent flag (only `opencode run` does): a plan worker passed it
+        # and died at launch. The ACP pump says plan-only in the first prompt and selects the
+        # agent's plan mode when the session advertises one.
+        return [bin_path, "acp"]
 
     cp = next((p for p in _s.load_custom_providers() if p["id"] == provider), None)
     if cp:
@@ -637,21 +853,8 @@ def _worker_command(provider: str, bin_path: str, model: str, effort: str, god: 
         return _apply(cmd)
 
     cmd = [bin_path, "--print", text, "--output-format", "stream-json", "--print-timeout", "0"]
-    if model and model != "inherit":
-        cmd.extend(["--model", model])
-    _eff_levels = _s.effort_levels(provider or "antigravity", model or "") if hasattr(_s, "effort_levels") else None
-    _has_effort_suffix = False
-    if model and "-" in model:
-        _suffix = model.rsplit("-", 1)[-1].lower()
-        if _eff_levels and _suffix in _eff_levels:
-            _has_effort_suffix = True
-        else:
-            _cat = _s.model_catalog() if hasattr(_s, "model_catalog") else []
-            _known_efforts = {eff.lower() for m in _cat for eff in (m.get("efforts") or []) if isinstance(eff, str)}
-            if _suffix in _known_efforts:
-                _has_effort_suffix = True
-    if effort and not _has_effort_suffix:
-        cmd.extend(["--effort", effort])
+    from providers.lines import agy_model_effort_args
+    cmd.extend(agy_model_effort_args(model or "", effort or ""))
     if thread_id:
         cmd.extend(["--conversation", thread_id])
     if skip_permissions:
@@ -873,6 +1076,7 @@ _PROVIDER_PRESERVED_ENV_KEYS: Dict[str, Tuple[str, ...]] = {
     ),
     "copilot": ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"),
     "codex": ("OPENAI_API_KEY",),
+    "qwen": ("OPENAI_API_KEY",),
     "antigravity": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
 }
 
@@ -1370,11 +1574,175 @@ def _healthy_sibling(provider: str, model: str) -> str:
     except Exception:
         return ""
     ok = [m for m in pool if m and m != model and not _s._model_is_bad(m)]
-    # Closest name first (same family/tier), so a cheap model is not swapped for a premium one.
-    return max(ok, key=lambda m: len(os.path.commonprefix([m, model])), default="")
+    # Never swap up a price tier. Name similarity alone moved gemini-4-carbon-medium (the low tier) to
+    # gemini-4-neon-medium: every gemini-4-* id shares the same prefix. Keep only siblings whose tier is
+    # known and no dearer, then prefer the same family (another effort level), then the closest name.
+    want = _sibling_tier(model)
+    if want is None:
+        # Unranked model (e.g. an OpenCode free id): only other unranked ids, never a known paid family.
+        ok = [m for m in ok if _sibling_tier(m) is None]
+    else:
+        ok = [m for m in ok if (_sibling_tier(m) is not None and _sibling_tier(m) <= want)]
+    fam = _sibling_family(model)
+    return max(ok, key=lambda m: (_sibling_family(m) == fam, len(os.path.commonprefix([m, model]))), default="")
 
 
-def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "main",
+# Cheapest first. Effort suffixes (-low/-medium/-high/-xhigh) are not tiers. Unknown families -> None,
+# so they are never chosen as a swap and never stand in for a known one.
+_SIBLING_TIERS = (
+    ("gemini-4-carbon", 1), ("gemini-4-neon", 2), ("gemini-4-hydrogen", 3), ("gemini-4-argon", 4),
+    ("flash", 1), ("gpt-oss", 1), ("haiku", 2), ("sonnet", 3), ("opus", 4), ("fable", 5),
+)
+
+
+def _sibling_family(model: str) -> str:
+    m = str(model or "").lower().split("/", 1)[-1]
+    parts = m.rsplit("-", 1)
+    return parts[0] if len(parts) == 2 and parts[1] in ("none", "minimal", "low", "medium", "high", "xhigh", "max") else m
+
+
+def _sibling_tier(model: str):
+    fam = _sibling_family(model)
+    for key, rank in _SIBLING_TIERS:
+        if key in fam:
+            return rank
+    return None
+
+
+def _resolve_code_item_for_spawn(item: str, cwd: str) -> Optional[Tuple[str, int, int, str, str]]:
+    """Resolve a code= item; for a bare path over the whole-file line limit, fall back to its outline."""
+    if not item:
+        return None
+    resolved = _s._extract_code_item(item, cwd)
+    if resolved:
+        return resolved
+    raw = str(item or "").strip()
+    if not raw or "\n" in raw or "\x00" in raw:
+        return None
+    root = os.path.realpath(cwd)
+    abs_path = os.path.realpath(os.path.join(root, raw))
+    norm_root = os.path.normcase(root)
+    norm_abs = os.path.normcase(abs_path)
+    if not (norm_abs == norm_root or norm_abs.startswith(norm_root + os.sep)):
+        return None
+    if not os.path.isfile(abs_path):
+        return None
+    try:
+        with open(abs_path, "rb") as f:
+            if b"\x00" in f.read(8192):
+                return None
+        with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return None
+    if not lines:
+        return None
+    from worker_supervision.code_items import outline as _file_outline
+    out = _file_outline(abs_path)
+    if not out:
+        head = "".join(lines[:40])
+        if head and not head.endswith("\n"):
+            head += "\n"
+        out = head + (f"[... {len(lines) - 40} more lines]\n" if len(lines) > 40 else "")
+    rel_path = os.path.relpath(abs_path, root)
+    header = f"# Outline of {rel_path} ({len(lines)} lines; pass path:symbol or path:START-END for full bodies)\n"
+    return (rel_path, 1, len(lines), header + out, abs_path)
+
+
+def _account_week_pct(provider: str, account_id: str, cfg: Optional[Dict[str, Any]] = None) -> float:
+    """Weekly use of one account as a percentage of its weekly cap (0 when uncapped)."""
+    scope = f"{provider}:{account_id}"
+    limit = int(_s.budget_limit(cfg, scope, "week") or 0)
+    if limit <= 0:
+        return 0.0
+    used = int(_s.budget_scope_used(scope, "week") or 0)
+    return (used / limit) * 100.0
+
+
+def _account_env(provider: str, account: Dict[str, Any]) -> Dict[str, str]:
+    """Home/API-key environment for a registry account (never reads credentials itself)."""
+    acct = account or {}
+    env: Dict[str, str] = {}
+    profile_id = str(acct.get("profile_id") or "").strip()
+    home = str(acct.get("home_dir") or "").strip()
+    shadow = ""
+    if profile_id:
+        try:
+            from providers import profiles
+            prof = profiles.get_profile(profile_id) or {}
+            shadow = str(prof.get("shadow_home_dir") or "").strip()
+            _binary, prof_env = profiles.resolve_profile_env(profile_id)
+            env.update(prof_env or {})
+            key = profiles.resolve_api_key(profile_id)
+            if key:
+                env.setdefault("ANTHROPIC_API_KEY", key)
+                env.setdefault("OPENAI_API_KEY", key)
+        except Exception:
+            pass
+    if shadow:
+        env["HOME"] = os.path.expanduser(shadow)
+    elif home:
+        target = os.path.expanduser(home)
+        if provider == "claude":
+            env.setdefault("CLAUDE_CONFIG_DIR", target)
+        elif provider == "codex":
+            env.setdefault("CODEX_HOME", target)
+    return env
+
+
+def _spawn_account(provider: str, cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """First account in configured order whose weekly use is below switch_at_pct.
+
+    Returns {} when the provider has one account, no switch threshold is set, or every
+    account is at/over the threshold. The chosen account's "env" is resolved at launch.
+    """
+    cfg = cfg if cfg is not None else _s._load_json("config.json")
+    threshold = _s.switch_at_pct(provider, cfg)
+    if threshold is None:
+        return {}
+    try:
+        from providers import registry
+        accounts = _s.ordered_accounts(provider, registry.accounts_for(provider), cfg)
+    except Exception:
+        return {}
+    if len(accounts) <= 1:
+        return {}
+    default_id = str((next((a for a in accounts if a.get("default")), accounts[0])).get("id") or "")
+    for acct in accounts:
+        aid = str(acct.get("id") or "")
+        if not aid:
+            continue
+        if _account_week_pct(provider, aid, cfg) < threshold:
+            return {
+                "id": aid,
+                "name": str(acct.get("name") or aid),
+                "home_dir": str(acct.get("home_dir") or ""),
+                "profile_id": str(acct.get("profile_id") or ""),
+                "default_id": default_id,
+                "switched": aid != default_id,
+            }
+    return {}
+
+
+def _account_spawn_env(meta: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """Environment for the account recorded on a worker record, resolved at launch time."""
+    account_id = str(meta.get("account") or "").strip()
+    provider = str(meta.get("provider") or "").strip().lower()
+    if not account_id or not provider:
+        return None
+    try:
+        from providers import registry
+        account = next((a for a in registry.accounts_for(provider)
+                        if str(a.get("id") or "") == account_id), None)
+    except Exception:
+        account = None
+    if not account:
+        return None
+    env = _account_env(provider, account)
+    return env or None
+
+
+def t_spin_worker(role: str = "", prompt: str = "", provider: str = "auto", track: str = "main",
                   project_dir: str = "", timeout_seconds: int = getattr(_s, "DEFAULT_WORKER_TIMEOUT", 3600), effort: str = "auto",
                   mode: str = "standard", model: str = "", permission_mode: str = "",
                   capabilities: Optional[List[str]] = None,
@@ -1397,12 +1765,26 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
                   sandbox_policy: Any = None, thread_kind: str = "",
                   pattern: str = "", allowed_files: Optional[List[str]] = None, fork: bool = False,
                   fresh: bool = False, steps: Optional[List[Dict[str, Any]]] = None,
-                  work_mode: str = "") -> str:
+                  work_mode: str = "", title: str = "",
+                  files: Optional[List[str]] = None) -> str:
     """Queue a worker for user approval. Agents can request workers, but only the user can launch them.
 
     wait=True makes this the native subagent shape: the call returns when the worker is done,
     with the worker's own report, instead of leaving the caller to look for it later.
     """
+    title_str = str(title or "").strip()
+    role_str = str(role or "").strip()
+    if not role_str and title_str:
+        role = title_str
+    elif role_str:
+        role = role_str
+    label_str = title_str if (title_str and role_str) else ""
+    if files is not None:
+        files_list = [files] if isinstance(files, str) else list(files)
+        if allowed_files:
+            allowed_files = list(allowed_files) + [f for f in files_list if f not in allowed_files]
+        else:
+            allowed_files = files_list
     _tool_steps = steps
     if session_id and session_sender:
         try:
@@ -1545,9 +1927,12 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         return f"Error: doctor_budget must not be negative: {doctor_budget}"
     _s._ensure_subway_dir()
 
-    cwd = os.path.realpath(os.path.expanduser(project_dir)) if project_dir else os.getcwd()
+    cwd = os.path.realpath(os.path.expanduser(project_dir)) if project_dir else default_workdir()
     if not os.path.isdir(cwd):
         return f"[ERROR] project_dir does not exist: {project_dir or cwd}"
+    if not project_dir and _is_root_dir(cwd):
+        return ("[ERROR] No project folder: this chat app runs Subway from the filesystem root. "
+                "Pass project_dir (the repo the worker should work in).")
 
     lane_arg = str(lane or "").strip()
     kind_arg = str(kind or "").strip()
@@ -1614,15 +1999,15 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
             _ucode = _u.get("code") or []
             if _ucode:
                 # Later units may name files an earlier unit creates: a missing file re-resolves when the unit starts.
-                _ufailed = [c for c in _ucode if not _s._extract_code_item(c, cwd) and (_ui == 1 or os.path.exists(
+                _ufailed = [c for c in _ucode if not _resolve_code_item_for_spawn(c, cwd) and (_ui == 1 or os.path.exists(
                     os.path.join(cwd, c.rsplit(":", 1)[0] if ":" in os.path.basename(c) else c)))]
                 if _ufailed:
                     return (
                         f"Error: unit {_ui}: could not resolve code names: "
                         f"{', '.join(str(f) for f in _ufailed)}. "
-                        "Use path:symbol, path:LINE, path:START-END, or a bare path to a file under 400 lines."
+                        "Use path:symbol, path:LINE, path:START-END, or an existing file path."
                     )
-        unit_plan, unit_err = _units.plan(units, cwd, max_tool_calls=int(max_tool_calls or 0))
+        unit_plan, unit_err = _units.plan(units, cwd, max_tool_calls=int(max_tool_calls or 0), context=str(prompt or ""))
         if unit_err:
             return f"Error: {unit_err}"
         try:
@@ -1689,7 +2074,7 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         packet_pieces = []
         failed_names = []
         for item in code:
-            resolved = _s._extract_code_item(item, cwd) if item else None
+            resolved = _resolve_code_item_for_spawn(item, cwd) if item else None
             if not resolved:
                 failed_names.append(item)
             else:
@@ -1701,7 +2086,7 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
 
         if failed_names:
             return (f"Error: could not resolve code names: {', '.join(str(f) for f in failed_names)}. "
-                    "Use path:symbol, path:LINE, path:START-END, or a bare path to a file under 400 lines.")
+                    "Use path:symbol, path:LINE, path:START-END, or an existing file path.")
 
         if packet_pieces:
             packet_text = "\n".join(packet_pieces).strip()
@@ -1855,7 +2240,7 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         selected_provider, selected_mode = "auto", "god"
     selected_provider = {"claude-code": "claude", "opencode2": "opencode", "agy": "antigravity", "ollama": "local", "github-copilot": "copilot"}.get(selected_provider, selected_provider)
     custom_map = {p["id"]: p for p in _s.load_custom_providers()}
-    valid_providers = ("auto", "claude", "opencode", "antigravity", "local", "copilot", "pi", "cursor", "devin", "apple") + tuple(custom_map.keys())
+    valid_providers = ("auto", "claude", "opencode", "antigravity", "local", "copilot", "pi", "cursor", "codex", "qwen", "kiro", "kimi", "vibe", "devin", "apple") + tuple(custom_map.keys())
     if selected_provider not in valid_providers:
         # Derive the message from the list actually accepted, so a provider can never be
         # valid but invisible (pi was, which made the error actively misleading).
@@ -1966,6 +2351,11 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
     cursor_bin = os.environ.get("CURSOR_AGENT_BIN") or _ww("cursor-agent") or next(
         (c for c in (os.path.join(os.path.expanduser("~"), ".local", "bin", "cursor-agent"),) if os.path.exists(c)), None)
     devin_bin = getattr(_s, "find_devin_binary", lambda: None)()
+    codex_bin = _find_codex_binary()
+    qwen_bin = _find_qwen_binary()
+    kiro_bin = _find_kiro_binary()
+    kimi_bin = _find_kimi_binary()
+    vibe_bin = _find_vibe_binary()
     binaries = {
         "claude": _s.find_claude_binary(),
         "opencode": opencode_bin,
@@ -1974,6 +2364,11 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         "copilot": copilot_bin,
         "pi": getattr(_s, "find_pi_binary", lambda: None)(),
         "cursor": cursor_bin,
+        "codex": codex_bin,
+        "qwen": qwen_bin,
+        "kiro": kiro_bin,
+        "kimi": kimi_bin,
+        "vibe": vibe_bin,
         "apple": os.environ.get("APPLE_LLM_BIN") or next((c for c in (os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "apple_llm", "apple_llm"),) if os.path.exists(c)), None),
         "devin": devin_bin,
     }
@@ -2033,6 +2428,7 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
     privacy_warning = privacy.provider_policy(
         route["private"], private_reason, privacy_mode, bool(private), selected_provider, local_model_available,
     )["warning"]
+    spawn_account = _spawn_account(selected_provider, cfg)
 
     thread_id = ""
     if thread:
@@ -2076,6 +2472,10 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         target_model = target_model or "auto"
     elif selected_provider == "cursor":
         target_model = target_model or "auto"  # _worker_command omits --model for auto
+    elif selected_provider == "codex":
+        target_model = target_model or "auto"  # _worker_command omits -m for auto
+    elif selected_provider == "qwen":
+        target_model = target_model or "auto"  # _worker_command omits -m for auto
     elif selected_provider == "apple":
         target_model = target_model or "on-device"
     elif selected_provider in custom_map:
@@ -2171,7 +2571,12 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
     meta = {
         "id": worker_id,
         "role": role,
+        **({"title": title_str} if title_str else {}),
+        **({"label": label_str} if label_str else {}),
         "provider": selected_provider,
+        **({"account": spawn_account["id"], "account_name": spawn_account["name"],
+            **({"account_home": spawn_account["home_dir"]} if spawn_account.get("home_dir") else {})}
+           if spawn_account else {}),
         **({"copilot_session_id": copilot_session_id} if copilot_session_id else {}),
         "model": target_model,
         "requested_model": requested_model,
@@ -2222,6 +2627,7 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
         "paid_by": selected_provider,
         "spin_args": {
             "role": role,
+            **({"title": title_str} if title_str else {}),
             "prompt": original_prompt,
             "provider": selected_provider,
             "track": track,
@@ -2325,6 +2731,16 @@ def t_spin_worker(role: str, prompt: str, provider: str = "auto", track: str = "
     if _steps_norm:
         meta["steps_total"] = len(_steps_norm)
     _s._save_worker(meta)
+    if spawn_account.get("switched"):
+        import sse_stream
+        with contextlib.suppress(Exception):
+            sse_stream.publish("worker_account", {
+                "id": worker_id,
+                "provider": selected_provider,
+                "account": spawn_account["id"],
+                "account_name": spawn_account["name"],
+                "default": spawn_account["default_id"],
+            })
     if _steps_norm:
         _steps_mod.save(worker_id, _steps_norm)
     if _heal_pid:
@@ -2676,6 +3092,77 @@ def _link_worktree_node_modules(repo: str, worktree_path: str) -> None:
             _link_dir_if_missing(os.path.join(sub_repo, "node_modules"), os.path.join(sub_wt, "node_modules"))
 
 
+_IGNORED_SKIP = frozenset({"node_modules", "__pycache__", "worktrees", "build", "dist", "out", "target",
+                           "coverage", "htmlcov", "tmp", "temp", "logs"})
+
+
+def _link_worktree_ignored_dirs(repo: str, worktree_path: str, limit: int = 40) -> List[str]:
+    """Symlink the main checkout's git-ignored folders (data/, venv/, models/ ...) into a worktree.
+
+    A worktree only holds tracked files, so an isolated worker could not see the inputs a task
+    is about (a run_concurrent worker found no data/). Ignored folders are linked, not copied:
+    git keeps ignoring them, so nothing in them is ever staged or landed. Dot folders, caches and
+    build output are skipped. Returns the linked relative paths.
+    """
+    try:
+        raw = subprocess.run(["git", "-C", repo, "ls-files", "-z", "--others", "--ignored",
+                              "--exclude-standard", "--directory"],
+                             capture_output=True, timeout=30, check=True).stdout
+    except Exception:
+        return []
+    linked: List[str] = []
+    for ent in raw.split(b"\x00"):
+        rel = ent.decode("utf-8", "replace")
+        if not rel.endswith("/"):
+            continue  # folders only: a stray ignored file is often a secret (.env)
+        parts = rel.rstrip("/").split("/")
+        if any(p.startswith(".") or p.lower() in _IGNORED_SKIP or p.endswith(".egg-info") for p in parts):
+            continue
+        src = os.path.join(repo, *parts)
+        dst = os.path.join(worktree_path, *parts)
+        if not os.path.isdir(src) or os.path.islink(src) or not os.path.isdir(os.path.dirname(dst)):
+            continue
+        if os.path.lexists(dst):
+            continue
+        _link_dir_if_missing(src, dst)
+        if os.path.lexists(dst):
+            linked.append("/".join(parts))
+        if len(linked) >= limit:
+            break
+    if linked:
+        _exclude_linked_paths(repo, linked)
+    return linked
+
+
+def _exclude_linked_paths(repo: str, rels: List[str]) -> None:
+    """Keep the links themselves out of git: "data/" ignores a folder but not a symlink named data.
+
+    The exact "/data" lines go in the repo's shared info/exclude. In the main checkout those paths
+    are ignored folders already, so the lines change nothing there.
+    """
+    try:
+        common = subprocess.run(["git", "-C", repo, "rev-parse", "--git-common-dir"], capture_output=True,
+                                text=True, timeout=10, check=True).stdout.strip()
+    except Exception:
+        return
+    if not common:
+        return
+    path = os.path.join(common if os.path.isabs(common) else os.path.join(repo, common), "info", "exclude")
+    try:
+        have = open(path, encoding="utf-8").read().splitlines() if os.path.exists(path) else []
+    except OSError:
+        return
+    add = [f"/{r}" for r in rels if f"/{r}" not in have]
+    if not add:
+        return
+    with contextlib.suppress(OSError):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            if "# subway: ignored folders linked into worker worktrees" not in have:
+                fh.write("\n# subway: ignored folders linked into worker worktrees\n")
+            fh.write("\n".join(add) + "\n")
+
+
 def _prepare_worktree(meta: Dict[str, Any]) -> None:
     """Give a worker its own copy of the repo, including uncommitted work, so workers can't overwrite each other."""
     repo = _s._git(meta["project_dir"], "rev-parse", "--show-toplevel")
@@ -2715,6 +3202,9 @@ def _prepare_worktree(meta: Dict[str, Any]) -> None:
     else:
         _s._git(repo, "worktree", "add", "--detach", path, base)
     _link_worktree_node_modules(repo, path)
+    linked_ignored = _link_worktree_ignored_dirs(repo, path)
+    if linked_ignored:
+        meta["linked_ignored"] = linked_ignored
     if meta.get("seed_patch"):
         seed_patch = str(meta["seed_patch"])
         err = ""
@@ -2745,6 +3235,10 @@ def _prepare_worktree(meta: Dict[str, Any]) -> None:
         if "prompt" in meta and isinstance(meta["prompt"], str):
             meta["prompt"] = meta["prompt"].replace(proj, path)
     dir_msg = f"\nYour working directory is your private worktree {path}; edit files only there."
+    if linked_ignored:
+        dir_msg += (f" Git-ignored folders from the main checkout are linked in for reading: "
+                    f"{', '.join(linked_ignored[:12])}{' …' if len(linked_ignored) > 12 else ''}. "
+                    f"Writes there change the main checkout and are never landed; write results inside the worktree.")
     if "prompt" in meta and isinstance(meta["prompt"], str) and dir_msg not in meta["prompt"]:
         meta["prompt"] = f"{meta['prompt']}{dir_msg}"
     seed_note = meta.get("seed_note")
@@ -3320,7 +3814,8 @@ def _stage_worktree_changes(path: str) -> None:
         text=False,  # porcelain -z paths are handled as bytes below (3.14 defaults to text)
     )
     entries = status.stdout.split(b"\x00")
-    paths: List[bytes] = []
+    to_add: List[bytes] = []
+    to_remove: List[bytes] = []
     i = 0
     while i < len(entries):
         entry = entries[i]
@@ -3334,17 +3829,37 @@ def _stage_worktree_changes(path: str) -> None:
             i += 1
         if not rel or rel == b"node_modules" or rel.startswith(b"node_modules/"):
             continue
-        paths.append(rel)
-    if not paths:
-        return
-    subprocess.run(
-        ["git", "-C", path, "add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        input=b"\x00".join(paths) + b"\x00",
-        capture_output=True,
-        timeout=60,
-        check=True,
-        text=False,
-    )
+        if xy[1:2] == b" " or xy == b"!!":
+            # Worktree already matches the index (e.g. `git rm` -> `D `, staged edits/renames) or ignored.
+            continue
+        rel_str = os.fsdecode(rel).rstrip("/")
+        full_path = os.path.join(path, *rel_str.split("/")) if rel_str else path
+        if xy[1:2] == b"D" or not os.path.lexists(full_path):
+            to_remove.append(rel)
+        else:
+            to_add.append(rel)
+    if to_add:
+        subprocess.run(
+            ["git", "-C", path, "--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            input=b"\x00".join(to_add) + b"\x00",
+            capture_output=True,
+            timeout=60,
+            check=True,
+            text=False,
+        )
+    if to_remove:
+        subprocess.run(
+            [
+                "git", "-C", path, "--literal-pathspecs",
+                "rm", "--cached", "--ignore-unmatch",
+                "--pathspec-from-file=-", "--pathspec-file-nul",
+            ],
+            input=b"\x00".join(to_remove) + b"\x00",
+            capture_output=True,
+            timeout=60,
+            check=True,
+            text=False,
+        )
 
 
 def _report_excerpt(worker_id: str, max_chars: int = 400) -> str:
@@ -3783,8 +4298,8 @@ def verify_worker(worker_id: Any) -> Dict[str, Any]:
                     py_compile.compile(target_path, doraise=True)
                 except py_compile.PyCompileError as e:
                     fail_reasons.append(f"compilation error in {cf}: {e}")
-            elif cf.endswith(".js") and shutil.which("node"):
-                nproc = subprocess.run(["node", "--check", target_path], capture_output=True, text=True, timeout=15)
+            elif cf.endswith(".js") and (_node := node_bin()):
+                nproc = subprocess.run([_node, "--check", target_path], capture_output=True, text=True, timeout=15)
                 if nproc.returncode != 0:
                     fail_reasons.append(f"node --check failed for {cf}: {_s.one_line(nproc.stderr, 120)}")
 
@@ -4049,7 +4564,7 @@ def _launch_worker(worker_id: str) -> str:
 
     # Option A: do not wrap the outer agent CLI command in sandbox-exec;
     # keep meta["sandbox_policy"] so supervise.py configures the tool-level OS jail.
-    spawn_env: Optional[Dict[str, str]] = None
+    spawn_env: Optional[Dict[str, str]] = _account_spawn_env(meta)
     _s._save_worker(meta)
 
     # A supervisor that dies leaves the worker reporting "supervisor disappeared before
@@ -4160,14 +4675,37 @@ def _active_subworkers(worker_id: str) -> List[str]:
     return sorted(active)
 
 
+def _is_root_dir(path: str) -> bool:
+    p = os.path.realpath(path or "")
+    return p == os.path.dirname(p)  # "/" on POSIX, "C:\\" on Windows
+
+
+def default_workdir() -> str:
+    """Where a worker runs when no project_dir is given: the calling chat's folder.
+
+    Chat apps that host Subway themselves (the Claude desktop app) start it with the filesystem
+    root as cwd, and one process serves every chat, so the caller's own folder (from its session
+    record) is the workspace, not the process cwd.
+    """
+    with contextlib.suppress(Exception):
+        me = _s.detect_self() or {}
+        c = str(me.get("cwd") or "")
+        if me.get("via_app") and c and os.path.isdir(c):
+            return os.path.realpath(c)
+    return os.getcwd()
+
+
 def t_spin_batch(role: str, prompt: str, input_glob: str, output_file: str, model: str = "", project_dir: str = "",
                  track: str = "main", timeout_seconds: int = 0, merge_prompt: str = "") -> str:
     """Queue a big job for a local model: split into chunks that fit, saved one at a time so it can resume."""
     if not role or not prompt or not input_glob or not output_file:
         return "Error: role, prompt, input_glob and output_file are required."
-    cwd = os.path.realpath(os.path.expanduser(project_dir)) if project_dir else os.getcwd()
+    cwd = os.path.realpath(os.path.expanduser(project_dir)) if project_dir else default_workdir()
     if not os.path.isdir(cwd):
         return f"[ERROR] project_dir does not exist: {project_dir or cwd}"
+    if not project_dir and _is_root_dir(cwd):
+        return ("[ERROR] No project folder: this chat app runs Subway from the filesystem root. "
+                "Pass project_dir (the repo the worker should work in).")
     files = sorted(p for p in glob.glob(os.path.join(cwd, input_glob), recursive=True) if os.path.isfile(p))
     if not files:
         return f"Error: no files match '{input_glob}' in {cwd}."
@@ -4853,10 +5391,11 @@ def pending_worker_pings(chat: str, consume: bool = True) -> List[str]:
             role = w.get("role") or "worker"
             reason = w.get("reason") or w.get("report") or ""
             if len(str(reason)) > 160 or "\n" in str(reason):
-                rdir = os.path.join(_s.SUBWAY_DIR, "reports"); os.makedirs(rdir, exist_ok=True)
-                with contextlib.suppress(OSError):
-                    with open(os.path.join(rdir, f"{wid}.md"), "w", encoding="utf-8") as fh:
-                        fh.write(str(reason))
+                rpath = os.path.join(_s.SUBWAY_DIR, "reports", f"{wid}.md")
+                if not os.path.exists(rpath):  # written at finish (report and reason); don't clobber it
+                    with contextlib.suppress(Exception):
+                        from workers.outcomes import write_report_file
+                        write_report_file(w)
                 reason = f"{_s.one_line(str(reason), 160)} (full: ~/{os.path.basename(_s.SUBWAY_DIR)}/reports/{wid}.md)"
             reason_str = f": {reason}" if reason else ""
             prefix = "[URGENT] " if w.get("priority") == "urgent" else ""

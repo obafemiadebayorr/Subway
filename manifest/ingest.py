@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import threading
+import time
 
 _BUSY_LOCK = threading.Lock()
 _BUSY: dict[str, threading.Lock] = {}  # one ingest per source path at a time
@@ -25,6 +26,41 @@ _LOG = logging.getLogger(__name__)
 _FAILED: dict[str, str] = {}  # key -> last error; a trace is logged once per new error
 MAX_EVENTS_PER_TICK = 200
 _INGEST_BATCH_START = 0
+
+# Threads that received out-of-order (backlog) appends, awaiting a ts resequence.
+# Keyed by (base_dir, thread); survives across chunked reads of one source and is
+# flushed by whichever ingest call next touches the thread to completion.
+_RESEAT_PENDING: dict[tuple[str, str], float] = {}
+_RESEAT_LOCK = threading.Lock()
+_RESEAT_TTL_S = 3600.0
+# Only flag genuinely-out-of-place events: routine multi-writer skew is seconds,
+# real backlog (reset re-ingests, mirrored segments) is minutes to days old.
+_RESEAT_TS_TOLERANCE_S = 1.0
+
+
+def _reseat_key(thread: str, base_dir: str | None) -> tuple[str, str]:
+    return (str(base_dir or ""), str(thread))
+
+
+def _mark_reseat(thread: str, base_dir: str | None = None) -> None:
+    now = time.monotonic()
+    with _RESEAT_LOCK:
+        for k, ts in list(_RESEAT_PENDING.items()):
+            if now - ts > _RESEAT_TTL_S:
+                _RESEAT_PENDING.pop(k, None)
+        _RESEAT_PENDING[_reseat_key(thread, base_dir)] = now
+
+
+def _reseat_take(targets: set[str], base_dir: str | None) -> list[str]:
+    """Clear and return pending reseat threads that are in *targets*."""
+    out: list[str] = []
+    with _RESEAT_LOCK:
+        for t in targets:
+            k = _reseat_key(t, base_dir)
+            if k in _RESEAT_PENDING:
+                _RESEAT_PENDING.pop(k, None)
+                out.append(t)
+    return out
 
 
 def _log_failure(key: str, e: BaseException) -> None:
@@ -105,6 +141,14 @@ def _derive_thread_id(provider: str, path: str) -> str:
         # parent directory name
         parent = os.path.basename(os.path.dirname(path))
         return parent if parent else stem or provider
+    elif thread_from == "ancestor":
+        # N directories above the file's parent dir (1=parent, 2=grandparent, ...);
+        # depth comes from spec["thread_ancestor"], default 2
+        depth = int(spec.get("thread_ancestor") or 2)
+        d = os.path.dirname(path)
+        for _ in range(max(1, depth) - 1):
+            d = os.path.dirname(d)
+        return os.path.basename(d) or stem or provider
     elif thread_from == "stem_tail":
         # text after the last "_" in the stem; whole stem if no "_"
         if "_" in stem:
@@ -204,6 +248,8 @@ def _ingest_path_unlocked(
             if is_live_fed(thread_id, base_dir=base_dir):
                 return 0
         cursor = cursors.get_cursor(prov, norm_path, base_dir=base_dir)
+        in_reingest = bool(isinstance(cursor, Mapping) and cursor.get("reingest"))
+        did_reset = False
 
         fn = _sources.reader_function(prov, specs)
         if fn is None:
@@ -211,18 +257,57 @@ def _ingest_path_unlocked(
         reader_rv = int(getattr(sys.modules.get(getattr(fn, "__module__", ""), None), "READER_VERSION", 0) or 0)
         store_rv = int(getattr(store, "READER_VERSION", 0) or 0)
         rv = reader_rv + store_rv if reader_rv else reader_rv  # +store bump only for versioned readers
-        if cursor and int(cursor.get("rv", 0) or 0) != rv and spec and spec.get("thread_from") != "row":
-            # Drop only THIS provider's native events: a swapped conversation's root
-            # holds other providers' segments too, and their sources are not re-read
-            # here (their cursors stay at the end), so wiping them loses that history.
-            store.reset_thread(
-                root or thread_id,
-                keep=lambda ev, _p=prov: (getattr(ev, "origin", "native") != "native"
-                                          or str(getattr(ev, "provider", "") or "") not in (_p, "")),
-                base_dir=base_dir,
-            )
+        if cursor and int(cursor.get("rv", 0) or 0) != rv and spec:
+            if spec.get("thread_from") != "row":
+                # Drop only THIS provider's native events: a swapped conversation's root
+                # holds other providers' segments too, and their sources are not re-read
+                # here (their cursors stay at the end), so wiping them loses that history.
+                store.reset_thread(
+                    root or thread_id,
+                    keep=lambda ev, _p=prov: (getattr(ev, "origin", "native") != "native"
+                                              or str(getattr(ev, "provider", "") or "") not in (_p, "")),
+                    base_dir=base_dir,
+                )
             cursor = None  # decoder changed: re-read this source from the start
+            did_reset = True
+            # Persist a reingest marker immediately.  The real cursor is only
+            # saved after the append loop below, so without this the stale cursor
+            # survives every later ingest and each one resets again - the reset
+            # loop that inflated seqs and interleaved live events with history.
+            try:
+                cursors.set_cursor(prov, norm_path, {"rv": rv, "reingest": True}, base_dir=base_dir)
+            except Exception:
+                pass
         events, new_cursor = _sources.call_reader(fn, norm_path, thread=thread_id, cursor=cursor)
+        # Normalise HUD attachment trailers centrally for every reader (including newer/custom readers).
+        if events:
+            try:
+                from manifest import attach_section
+                _expanded = []
+                for _ev in events:
+                    _blk = getattr(_ev, "block", None) if not isinstance(_ev, Mapping) else _ev.get("block")
+                    _role = getattr(_ev, "role", "") if not isinstance(_ev, Mapping) else _ev.get("role", "")
+                    if _role == "user" and isinstance(_blk, Mapping) and _blk.get("type") == "text" and isinstance(_blk.get("text"), str) and "=== ATTACHMENTS" in _blk["text"]:
+                        _body, _atts = attach_section.split(_blk["text"])
+                        if _atts:
+                            _d = _ev.to_dict() if hasattr(_ev, "to_dict") else dict(_ev)
+                            _eid = str(_d.get("id") or "")
+                            _t = str(_d.get("thread") or root or thread_id)
+                            for _ai, (_apath, _aname) in enumerate(_atts):
+                                _aev = dict(_d)
+                                if _eid:
+                                    _aev["id"] = f"{_eid}:att{_ai}"
+                                _aev["block"] = attach_section.block(_apath, _t, base_dir=base_dir)
+                                _expanded.append(_aev)
+                            if _body.strip():
+                                _bev = dict(_d)
+                                _bev["block"] = {**dict(_blk), "text": _body}
+                                _expanded.append(_bev)
+                            continue
+                    _expanded.append(_ev)
+                events = _expanded
+            except Exception:
+                pass
         try:
             _sources.learn_from_events(prov, events, base_dir=base_dir)
         except Exception:
@@ -230,11 +315,28 @@ def _ingest_path_unlocked(
 
         appended = 0
         budget_exhausted = False
+        call_targets: set[str] = set()
         # A shared store (one db for every session) hands back events already filed
         # under each one's own session: route each by ITS session's conversation, never
         # by the session this read was asked for, or opening one switched chat pulls
         # every other session's new rows into it.
         own_roots: dict[str, str] = {}
+        tail_ts_cache: dict[str, float] = {}
+
+        def _target_tail_ts(target: str) -> float:
+            """Newest event ts in *target*'s manifest tail, sampled once per call."""
+            if target not in tail_ts_cache:
+                best = 0.0
+                try:
+                    mpath = os.path.join(store.get_thread_dir(target, base_dir=base_dir), "manifest.jsonl")
+                    for _ev in store._recent_events(mpath, 10):
+                        _ts = store._event_ts(_ev)
+                        if _ts is not None and _ts > best:
+                            best = _ts
+                except Exception:
+                    pass
+                tail_ts_cache[target] = best
+            return tail_ts_cache[target]
 
         def _route(ev_thread: str) -> tuple[str, str]:
             if not ev_thread or ev_thread == session_id:
@@ -256,7 +358,19 @@ def _ingest_path_unlocked(
             except Exception:
                 pass
             existed = store.has_event_id(target_thread, ev.id, base_dir=base_dir)
+            if not existed:
+                # An event whose ts predates the target's current tail is backlog
+                # (first-open catch-up, a mirrored segment, a reset re-ingest): it
+                # lands at the tail by seq but belongs back in the middle.  Flag the
+                # target for a ts resequence once this read finishes.
+                try:
+                    _ev_ts = store._event_ts(ev)
+                    if _ev_ts is not None and _ev_ts > 0 and _ev_ts + _RESEAT_TS_TOLERANCE_S < _target_tail_ts(target_thread):
+                        _mark_reseat(target_thread, base_dir=base_dir)
+                except Exception:
+                    pass
             stored = store.append_event(target_thread, ev, base_dir=base_dir)
+            call_targets.add(target_thread)
             if str(getattr(stored, "role", "") or "") == "assistant":
                 # The reply is in: whatever send was in flight for this session is no
                 # longer pending. Done on the reply, not on the sender, because a
@@ -296,8 +410,17 @@ def _ingest_path_unlocked(
         if budget_exhausted:
             return appended
 
+        reingest_done = False
         if rv and isinstance(new_cursor, Mapping):
             new_cursor = {**new_cursor, "rv": rv}
+            if in_reingest or did_reset:
+                if new_cursor.get("more") or int(new_cursor.get("offset") or 0) < int(new_cursor.get("size") or 0):
+                    new_cursor["reingest"] = True  # still chunking: keep the marker
+                else:
+                    reingest_done = True
+        elif in_reingest or did_reset:
+            # Reader returned no cursor: a single-shot read is already complete.
+            reingest_done = True
         if isinstance(new_cursor, Mapping) and new_cursor != cursor:
             cursors.set_cursor(prov, norm_path, new_cursor, base_dir=base_dir)
             if new_cursor.get("more") or int(new_cursor.get("offset") or 0) < int(new_cursor.get("size") or 0):  # bounded reader: next chunk
@@ -305,6 +428,18 @@ def _ingest_path_unlocked(
                                               root_providers=root_providers, broker=broker, bus=bus,
                                               skip_live=skip_live,
                                               event_budget=max(0, event_budget - appended))
+
+        # This read finished (not budget-exhausted): merge any out-of-order
+        # appends back into timestamp order.  A finished reader-version reingest
+        # always resequences its target - reset+reappend cannot preserve order.
+        try:
+            if reingest_done:
+                store.resequences_thread(root or thread_id, base_dir=base_dir, force=True)
+            for _t in _reseat_take(call_targets, base_dir):
+                if not (reingest_done and _t == (root or thread_id)):
+                    store.resequences_thread(_t, base_dir=base_dir)
+        except Exception:
+            pass
 
         return appended
     except Exception as e:

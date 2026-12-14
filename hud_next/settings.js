@@ -147,20 +147,53 @@ const ROOT=[
   ["startup","rocket-launch","Startup",()=>OPEN_IN[openIn(s.hud_open_in)]],
   ["terminal","terminal-window","Terminal commands",()=>({ask:"Approve everything",auto_safe:"Auto-approve safe commands",auto_approve:"Auto-approve everything"}[s.terminal_mode||"ask"]||"Approve everything")]]];
 const READY=new Set(["appearance","providers","workers","permissions","local","mcp","collab","context","archive","tasks","principal","behaviour","reply","tokens","git","storage","notifications","mail","startup","terminal","wake"]);
-let PROV={list:null,profiles:null,loading:false,err:"",profErr:"",showAdd:false,editing:null,draft:{}};
-const PROV_BASE=[["claude","Claude"],["antigravity","Antigravity"],["opencode","OpenCode"],["copilot","Copilot"],["local","Local"],["custom","Custom"]];
+let PROV={list:null,profiles:null,status:null,statusErr:"",loading:false,err:"",profErr:"",showAdd:false,editing:null,draft:{}};
+let PROV_BASE=[["custom","Custom"]];
+let PROV_BASE_LOADED=false;
 const PROV_AUTH=[["api_key","API key"],["oauth","OAuth"],["env","Environment"],["none","None"]];
-const emptyProvDraft=()=>({name:"",base_provider:"claude",binary_path:"",home_dir:"",shadow_home_dir:"",api_key:"",base_url:"",default_model:"",auth_mode:"api_key"});
+const emptyProvDraft=()=>({name:"",base_provider:"custom",binary_path:"",home_dir:"",shadow_home_dir:"",api_key:"",base_url:"",default_model:"",auth_mode:"api_key"});
+/* Base-provider choices come from the registry; custom stays available for BYOK. */
+async function loadBaseProviders(){
+  try{const r=await fetch("/api/providers/registry",{cache:"no-store"});
+    const j=await r.json();
+    const opts=(Array.isArray(j.providers)?j.providers:[])
+      .filter(p=>p&&p.id&&String(p.id)!=="custom")
+      .map(p=>[String(p.id),String(p.name||p.id)]);
+    PROV_BASE=[...opts,["custom","Custom"]];
+    PROV.baseErr=j.error||"";
+  }catch(e){PROV.baseErr="Couldn't load the provider list.";}
+  PROV_BASE_LOADED=true;if(isOpen())render(false);}
 async function loadDiscovered(refresh){PROV.discLoading=true;
   try{const r=await fetch("/api/providers/discovered"+(refresh?"?refresh=1":""),{cache:"no-store"});
     const j=await r.json();PROV.disc=Array.isArray(j.providers)?j.providers:[];PROV.discErr=j.error||"";}
   catch(e){PROV.disc=PROV.disc||[];PROV.discErr="Couldn't reach the HUD.";}
   PROV.discLoading=false;if(isOpen())render(false);}
-async function loadProvidersPage(){if(PROV.loading)return;PROV.loading=true;
-  try{const[r,pr]=await Promise.all([fetch("/api/transplant/providers",{cache:"no-store"}),fetch("/api/provider_profiles",{cache:"no-store"}).catch(()=>null)]);
+/* Folders an uninstalled provider left behind (old chats, settings). Deleted only on request. */
+async function loadLeftovers(refresh){PROV.leftLoading=true;
+  try{const r=await fetch("/api/providers/local_data"+(refresh?"?refresh=1":""),{cache:"no-store"});
+    const j=await r.json();PROV.left=Array.isArray(j.providers)?j.providers:[];PROV.leftErr=j.error||"";}
+  catch(e){PROV.left=PROV.left||[];PROV.leftErr="Couldn't reach the HUD.";}
+  PROV.leftLoading=false;if(isOpen())render(false);}
+const fmtBytes=n=>{n=Number(n)||0;return n>=1e9?(n/1e9).toFixed(1)+" GB":n>=1e6?(n/1e6).toFixed(1)+" MB":n>=1e3?Math.round(n/1e3)+" KB":n+" B";};
+const tildePath=p=>String(p||"").replace(/^\/(Users|home)\/[^/]+/,"~").replace(/^[A-Za-z]:\\Users\\[^\\]+/,"~");
+function provDeleteData(id){const d=(PROV.left||[]).find(x=>x.id===id);if(!d)return;
+  const ok=d.paths.filter(p=>!p.blocked);if(!ok.length)return;
+  const size=fmtBytes(d.bytes)+(d.exact?"":"+");
+  if(!confirm(`Delete ${d.name}'s local data (${size})?\n\n${ok.map(p=>tildePath(p.path)).join("\n")}\n\nIts old chats will no longer be readable in Subway. This can't be undone.`))return;
+  toast.loading(`Deleting ${d.name} data…`,{id:"st-prov-deldata"});
+  fetch("/api/providers/delete_data",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id,confirm:id})})
+    .then(r=>r.json().catch(()=>({}))).then(b=>{
+      if(b&&b.ok===true)toast.success("Deleted",{id:"st-prov-deldata",description:`${fmtBytes(b.bytes)} freed from ${d.name}.`});
+      else toast.error("Not fully deleted",{id:"st-prov-deldata",description:String((b&&(b.error||(b.skipped||[]).map(s=>tildePath(s.path)+": "+s.reason).join("; ")))||"Couldn't delete.")});
+      loadLeftovers(true);})
+    .catch(()=>{toast.error("Delete failed",{id:"st-prov-deldata",description:"Couldn't reach the HUD."});loadLeftovers(true);});}
+async function loadProvidersPage(refresh){if(PROV.loading)return;PROV.loading=true;
+  try{const[r,pr,sr]=await Promise.all([fetch("/api/transplant/providers",{cache:"no-store"}),fetch("/api/provider_profiles",{cache:"no-store"}).catch(()=>null),fetch("/api/providers/status"+(refresh?"?refresh=1":""),{cache:"no-store"}).catch(()=>null)]);
     const j=await r.json();PROV.list=j.providers||[];PROV.err=j.error||"";
     if(pr&&pr.ok){const pj=await pr.json();PROV.profiles=Array.isArray(pj.profiles)?pj.profiles:[];PROV.profErr=pj.error||"";}
-    else if(!PROV.profiles){PROV.profiles=[];}}
+    else if(!PROV.profiles){PROV.profiles=[];}
+    if(sr&&sr.ok){const sj=await sr.json().catch(()=>({}));PROV.status=Array.isArray(sj.providers)?sj.providers:[];PROV.statusErr=sj.error||"";}
+    else if(!PROV.status){PROV.status=[];PROV.statusErr="Couldn't check provider status.";}}
   catch(e){PROV.err="Couldn't reach the HUD.";}
   PROV.loading=false;if(isOpen())render(false);}
 async function provPost(body,label){pending++;
@@ -177,6 +210,37 @@ const provSummary=()=>{const ps=PROV.profiles||[];const inst=ps.length?`${ps.len
   const n=o=>PROV.list.filter(p=>p.origin===o).length,d=PROV.list.filter(p=>p.drifted).length;
   return `${inst}${n("shipped")+n("learned")} mapped · ${n("unmapped")} unmapped${d?` · ${d} drifted`:""}`;};
 const ago=ts=>{const x=Math.max(0,Date.now()/1000-ts);return x<60?"just now":x<3600?`${Math.floor(x/60)}m ago`:x<86400?`${Math.floor(x/3600)}h ago`:`${Math.floor(x/86400)}d ago`;};
+function provLogin(key,cmd){if(!key)return;
+  if(PROV.loginSess&&PROV.loginSess[key])return pollProvLogin(key);
+  fetch("/api/providers/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key})})
+    .then(r=>r.json().catch(()=>({})).then(b=>({ok:r.ok,b}))).then(({b})=>{
+      if(!b)return;
+      if(b.ok===true&&b.state==="launched"){toast.success("Terminal opened",{id:"st-prov-login",description:String(b.message||`${key} sign-in launched`)});return;}
+      if(b.ok===true&&(b.flow==="device_code"||b.flow==="paste_code"||b.flow==="browser")){PROV.loginSess=PROV.loginSess||{};PROV.loginSess[key]=b;render(false);pollProvLogin(key);return;}
+      toast.error("Sign-in failed",{id:"st-prov-login",description:String(b.message||b.error||"Couldn't launch sign-in.")});})
+    .catch(()=>toast.error("Sign-in failed",{id:"st-prov-login",description:"Couldn't reach the HUD."}));}
+function pollProvLogin(key){const sess=PROV.loginSess&&PROV.loginSess[key];if(!sess)return;
+  fetch(`/api/providers/login?key=${encodeURIComponent(key)}`,{cache:"no-store"})
+    .then(r=>r.json().catch(()=>({}))).then(b=>{
+      if(!b||b.error==="no sign-in in progress"){delete PROV.loginSess[key];loadProvidersPage(true);render(false);return;}
+      Object.assign(sess,b);
+      if(b.state==="done"){delete PROV.loginSess[key];toast.success("Signed in",{id:"st-prov-login",description:`${key} is signed in.`});loadProvidersPage(true);render(false);return;}
+      if(b.state==="error"||b.state==="cancelled"){delete PROV.loginSess[key];toast.error("Sign-in failed",{id:"st-prov-login",description:String(b.error||"Sign-in did not complete.")});loadProvidersPage(true);render(false);return;}
+      render(false);setTimeout(()=>{if(isOpen()&&PROV.loginSess&&PROV.loginSess[key])pollProvLogin(key);},3000);})
+    .catch(()=>{setTimeout(()=>{if(isOpen()&&PROV.loginSess&&PROV.loginSess[key])pollProvLogin(key);},5000);});}
+function provLoginCode(key,code){fetch("/api/providers/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"code",key,code})})
+  .then(r=>r.json().catch(()=>({}))).then(b=>{if(!(b&&b.ok))toast.error("Code not accepted",{id:"st-prov-login",description:String((b&&(b.error||b.message))||"Try again.")});})
+  .catch(()=>toast.error("Code not accepted",{id:"st-prov-login",description:"Couldn't reach the HUD."}));}
+function provLoginCancel(key){fetch("/api/providers/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"cancel",key})}).finally(()=>{if(PROV.loginSess)delete PROV.loginSess[key];render(false);});}
+function provUninstall(key,name){if(!key)return;
+  if(!confirm(`Uninstall ${name||key}? This removes the program only — settings and sign-ins are kept.`))return;
+  toast.loading(`Uninstalling ${name||key}…`,{id:"st-prov-uninstall"});
+  fetch("/api/providers/uninstall",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key})})
+    .then(r=>r.json().catch(()=>({})).then(b=>({ok:r.ok,b}))).then(({b})=>{
+      if(b&&b.ok===true){toast.success("Uninstalled",{id:"st-prov-uninstall",description:String(b.message||`${name||key} removed.`)});}
+      else{toast.error("Uninstall failed",{id:"st-prov-uninstall",description:String((b&&(b.message||b.error))||"Couldn't uninstall.")});}
+      loadProvidersPage(true);loadLeftovers(true);})
+    .catch(()=>{toast.error("Uninstall failed",{id:"st-prov-uninstall",description:"Couldn't reach the HUD."});loadProvidersPage(true);});}
 
 /* ---------- controls ---------- */
 /* Optional last arg `post`: send {key:value} to that endpoint (Archive, Principal) instead of the settings save(). */
@@ -292,6 +356,10 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
  "workers/delegation":{title:"Delegation",back:"workers",sections:[
   {title:"Delegation shapes",rows:SHAPES.map(([k,l])=>row({label:l,trailing:sw(`shape:${k}`,shapes.includes(k),l)})),
    footer:"Tree: workers spawn sub-workers. Mesh: iteration rounds. Pipeline: then= chains. Adaptive: learned routing. Iteration needs Mesh on."},
+  {title:"Thread & worker trees",rows:[
+   row({label:"Child thread depth",detail:"Levels of spawned child threads. Siblings are unlimited.",trailing:stepper("thread_max_depth",s.thread_max_depth,3,1,10)}),
+   row({label:"Worker lineage depth",detail:"Levels of sub-workers a worker may spawn.",trailing:stepper("worker_max_depth",s.worker_max_depth,3,1,3)})],
+   footer:"Depth counts nesting, not siblings: a main chat's children are level 1, their children level 2, and so on."},
   {title:"Iteration mode",rows:[
    row({label:"Goal threshold",detail:"Percent the self and peer scores must both reach",trailing:stepper("iteration.threshold_pct",s["iteration.threshold_pct"],85,1,100)}),
    row({label:"Max rounds",detail:"0 means no limit",trailing:stepper("iteration.max_rounds",s["iteration.max_rounds"],4,0,20)}),
@@ -466,7 +534,7 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
   const sw2=k=>`<span style="display:inline-block;width:56px;height:36px;border-radius:8px;flex-shrink:0;border:1px solid var(--hair);background:${W[k]||"var(--ground)"}"></span>`;
   return{title:"Appearance",back:"",sections:[{title:"Wallpaper",rows:[...Object.keys(W).map(k=>row({label:k.charAt(0).toUpperCase()+k.slice(1),trailing:`<span style="display:flex;gap:8px;align-items:center">${sw2(k)}<button type="button" class="st-act" data-wp="${k}" aria-pressed="${String(cur===k)}">${cur===k?"Selected":"Save"}</button></span>`})),
    row({label:"Custom image",detail:cur.startsWith("custom:")?"In use · PNG, JPG or WebP, up to 8 MB":"PNG, JPG or WebP, up to 8 MB",trailing:`<span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input type="file" accept="image/png,image/jpeg,image/webp" data-wpfile aria-label="Upload wallpaper" style="max-width:180px"><button type="button" class="st-act" data-wpsave>Save</button></span>`})]},{title:"Display",rows:[row({label:"Low-power mode",detail:"Static map and background, no idle animation. Auto turns it on for laptops with 4 cores or 4 GB or less.",trailing:`<span style="display:flex;gap:6px">${[["auto","Auto"],["1","On"],["0","Off"]].map(([v,l])=>{const on=(window.HudMotion?window.HudMotion.setting():"auto")===v;return `<button type="button" class="st-act" data-lowpower="${v}" aria-pressed="${String(on)}">${l}</button>`;}).join("")}</span>`})]}]};})(),
- providers:(()=>{if(!PROV.list&&!PROV.loading)loadProvidersPage();const L=PROV.list||[],PS=PROV.profiles||[];
+ providers:(()=>{if(!PROV.list&&!PROV.loading)loadProvidersPage();if(!PROV_BASE_LOADED)loadBaseProviders();const L=PROV.list||[],PS=PROV.profiles||[];
   const provForm=(d,existing)=>{const isEdit=!!(existing&&existing.id);
     const sel=(field,val,opts,label)=>`<span class="st-sel"><select data-prov-field="${esc(field)}" aria-label="${esc(label)}">${opts.map(([v,l])=>`<option value="${esc(v)}"${String(v)===String(val)?" selected":""}>${esc(l)}</option>`).join("")}</select>${SI["caret-down"]}</span>`;
     const inp=(field,ph,type="text")=>`<input type="${type}" class="st-text" data-prov-field="${esc(field)}"${type==="password"?' autocomplete="off"':""} placeholder="${esc(ph)}" value="${esc(d[field]||"")}" aria-label="${esc(field)}">`;
@@ -508,7 +576,39 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
       const caps=[d.mcp?"MCP":"",d.loopback?"loopback":"",st.kind?"history":""].filter(Boolean).join(", ")||"none";
       return row({label:d.id,detail:`${fmt} · ${d.store_path||d.root||""} · ${caps}`});})]};
   if(!DP&&!PROV.discLoading)loadDiscovered(false);
-  const secs=[discSec,instancesSec,acpPumpSec,move,...grp("shipped","Shipped"),...grp("learned","Learned"),...grp("unmapped","Unmapped","Mapping writes a drafting brief; the drafting worker still needs your approval.")];
+  const statusRows=Array.isArray(PROV.status)?PROV.status:[]; // catalog providers + profile instances, as returned by /api/providers/status
+  const statusChecked=statusRows.length?Math.max(...statusRows.map(p=>Number(p.checked_at)||0)):0;
+  const statusLine=p=>{
+    if(p.health==="unavailable")return `Unavailable · ${p.reason||"version check failed"}`;
+    if(p.health==="not_installed"||p.installed===false)return `Unavailable · ${p.reason||"not installed"}`;
+    return p.signed_in===false?"Not signed in":"Signed in";};
+  const statusDot=p=>p.health==="not_installed"||p.installed===false?"#8a8a8a":p.health==="unavailable"?"#d1242f":"#2da44e";
+  const statusSec={title:"Provider status",rows:[
+    row({label:statusChecked?`Checked ${ago(statusChecked)}`:"Provider status",detail:PROV.statusErr||(PROV.status?`${statusRows.length} provider${statusRows.length===1?"":"s"}`:"Checking…"),trailing:`<button type="button" class="st-act" data-prov-status-refresh>Refresh</button>`}),
+    ...(!PROV.status&&!PROV.statusErr?[row({label:"Checking provider status…"})]:[]),
+    ...statusRows.map(p=>{const ts=Number(p.checked_at)||0;const pk=p.key||p.base_provider||p.id||"";
+      const sess=p.kind!=="profile"&&PROV.loginSess?PROV.loginSess[pk]:null;
+      if(sess){const url=sess.authorize_url||"";
+        const acts=sess.needs_code
+          ?`<span class="mcp-acts"><input type="text" class="st-text" data-prov-code="${esc(pk)}" placeholder="Paste code" aria-label="Sign-in code" style="width:130px"><button type="button" class="st-act" data-prov-code-go="${esc(pk)}">Submit</button><button type="button" class="st-act" data-prov-login-cancel="${esc(pk)}">Cancel</button></span>`
+          :`<span class="mcp-acts">${url?`<a class="st-act" href="${esc(url)}" target="_blank" rel="noopener noreferrer">Open page</a>`:""}<button type="button" class="st-act" data-prov-login-cancel="${esc(pk)}">Cancel</button></span>`;
+        const detail=sess.state==="starting"?"Starting sign-in…":sess.user_code?`Enter code ${esc(sess.user_code)} on the provider's page`:(sess.needs_code?"Complete sign-in in your browser, then paste the code here":"Complete sign-in in your browser");
+        return `<div class="st-row"><span class="st-txt"><span class="st-label" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${esc(p.name||p.id||p.key||"")}</span><span class="st-detail"><span aria-hidden="true" style="display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ochre,#d29922);margin-right:6px;vertical-align:middle"></span>${detail}</span></span>${acts}</div>`;}
+      const notInstalled=p.health==="not_installed"||p.installed===false;
+      const canLogin=p.kind!=="profile"&&!notInstalled&&p.health!=="unavailable"&&Array.isArray(p.login_command)&&p.login_command.length&&p.signed_in!==true;
+      const canUninstall=p.kind!=="profile"&&!notInstalled&&p.can_uninstall===true;
+      const act=notInstalled?`<button type="button" class="st-act" data-prov-install="${esc(pk)}" data-shown="${esc(p.shown||"")}">Install</button>`
+        :(canLogin||canUninstall)?`<span class="mcp-acts">${canLogin?`<button type="button" class="st-act" data-prov-login="${esc(pk)}" data-cmd="${esc((p.login_command||[]).join(" "))}">Sign in</button>`:""}${canUninstall?`<button type="button" class="st-act" data-prov-uninstall="${esc(pk)}" data-name="${esc(p.name||p.id||p.key||pk)}">Uninstall</button>`:""}</span>`:"";
+      return `<div class="st-row"><span class="st-txt"><span class="st-label" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${esc(p.name||p.id||p.key||"")}${p.version?` ${esc(p.version)}`:""}</span><span class="st-detail"><span aria-hidden="true" style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${statusDot(p)};margin-right:6px;vertical-align:middle"></span>${esc(statusLine(p))}${ts?` · Checked ${esc(ago(ts))}`:""}</span></span>${act}</div>`;})
+  ]};
+  if(!PROV.left&&!PROV.leftLoading)loadLeftovers(false);
+  const LD=PROV.left||[];
+  const leftSec=LD.length||PROV.leftErr?{title:"Left behind by uninstalled providers",rows:[
+    row({label:"Local data",detail:PROV.leftErr||"Old chats and settings stay readable until you delete them."}),
+    ...LD.map(d=>row({label:d.name,
+      detail:`${fmtBytes(d.bytes)}${d.exact?"":"+"} · ${d.paths.map(p=>tildePath(p.path)+(p.blocked?` (kept: ${p.blocked})`:"")).join(", ")}`,
+      trailing:d.deletable?`<button type="button" class="st-act" data-prov-deldata="${esc(d.id)}">Delete local data</button>`:undefined}))]}:null;
+  const secs=[statusSec,...(leftSec?[leftSec]:[]),discSec,instancesSec,acpPumpSec,move,...grp("shipped","Shipped"),...grp("learned","Learned"),...grp("unmapped","Unmapped","Mapping writes a drafting brief; the drafting worker still needs your approval.")];
   return{title:"Providers",back:"",sub:PROV.err||(PROV.list?"":"Loading…"),sections:secs.length?secs:[{rows:[row({label:PROV.loading?"Loading…":"No providers found"})]}]};})(),
  wake:(()=>{ensureWake();
   const muted=WAKE.fast&&Array.isArray(WAKE.fast.muted_senders)?WAKE.fast.muted_senders:[];
@@ -620,6 +720,21 @@ function render(animate){const page=document.getElementById("page");if(state!=="
     const wps=e.target.closest("[data-wpsave]");if(wps){uploadWpFile(host.querySelector("[data-wpfile]"));return;}
     const wp=e.target.closest("[data-wp]");if(wp){save({hud_wallpaper:wp.dataset.wp});applyWpEverywhere(wp.dataset.wp);render(false);return;}
     if(e.target.closest("[data-disc-rescan]")){PROV.disc=null;loadDiscovered(true);render(false);return;}
+    if(e.target.closest("[data-prov-status-refresh]")){loadProvidersPage(true);return;}
+    const pinst=e.target.closest("[data-prov-install]");if(pinst){const key=pinst.dataset.provInstall||"",shown=pinst.dataset.shown||"";
+      if(!confirm(shown?`Run this command?\n\n${shown}`:`Install ${key}?`))return;
+      pinst.disabled=true;const oldLabel=pinst.textContent;pinst.textContent="Installing…";
+      fetch("/api/providers/install",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key})})
+        .then(r=>r.json().catch(()=>({})).then(b=>({ok:r.ok,b}))).then(({b})=>{
+          if(b&&b.ok===true){toast.success("Installed",{id:"st-prov-install",description:String(b.message||b.login||`${key} installed`)});loadProvidersPage(true);
+            if(Array.isArray(b.login_command)&&b.login_command.length&&confirm(`Sign in to ${key} now?`))provLogin(key,(b.login_command||[]).join(" "));}
+          else{toast.error("Install failed",{id:"st-prov-install",description:String((b&&(b.message||b.error))||"Install failed.")});pinst.disabled=false;pinst.textContent=oldLabel;render(false);}})
+        .catch(()=>{toast.error("Install failed",{id:"st-prov-install",description:"Couldn't reach the HUD."});pinst.disabled=false;pinst.textContent=oldLabel;});return;}
+    const plogin=e.target.closest("[data-prov-login]");if(plogin){provLogin(plogin.dataset.provLogin||"",plogin.dataset.cmd||"");return;}
+    const pcode=e.target.closest("[data-prov-code-go]");if(pcode){const inp=host.querySelector(`[data-prov-code="${pcode.dataset.provCodeGo}"]`);provLoginCode(pcode.dataset.provCodeGo||"",inp?inp.value:"");return;}
+    const pcancel=e.target.closest("[data-prov-login-cancel]");if(pcancel){provLoginCancel(pcancel.dataset.provLoginCancel||"");return;}
+    const pdd=e.target.closest("[data-prov-deldata]");if(pdd){provDeleteData(pdd.dataset.provDeldata||"");return;}
+    const pun=e.target.closest("[data-prov-uninstall]");if(pun){provUninstall(pun.dataset.provUninstall||"",pun.dataset.name||"");return;}
     const pat=e.target.closest("[data-prov-add-toggle]");if(pat){PROV.showAdd=!PROV.showAdd;PROV.editing=null;PROV.draft=emptyProvDraft();render(false);return;}
     const ped=e.target.closest("[data-prov-edit]");if(ped){const id=ped.dataset.provEdit;
       if(PROV.editing===id){PROV.editing=null;PROV.draft={};}

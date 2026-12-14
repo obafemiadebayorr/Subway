@@ -158,6 +158,37 @@ svg { display: block; }
 .hero-figure { font-family: var(--font-display); font-size: 40px; line-height: 1.1; letter-spacing: .5px; color: var(--strong); font-variant-numeric: tabular-nums; }
 .hero-side { display: flex; flex-direction: column; gap: 2px; }
 
+/* Home provider setup card: only when no provider is detected. */
+.prov-card { max-width: 720px; margin: 28px auto 0; padding: 18px; border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--surface); display: flex; flex-direction: column; gap: 6px; }
+.prov-title { margin: 0; font-size: 18px; font-weight: 700; color: var(--strong); }
+.prov-note { margin: 0; font-size: 13px; line-height: 1.5; color: var(--muted); }
+.prov-list { display: flex; flex-direction: column; margin-top: 8px; }
+.prov-row { display: flex; flex-direction: column; gap: 10px; padding: 14px 0; }
+.prov-row + .prov-row { border-top: 1px solid var(--line-soft); }
+.prov-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.prov-name { font-size: 15px; font-weight: 600; color: var(--strong); }
+.prov-tier { padding: 2px 8px; border-radius: var(--radius-pill); background: var(--raised); color: var(--muted); font-size: 11px; font-weight: 600; }
+.prov-tier.free { color: var(--green); }
+.prov-tier.sub { color: var(--amber); }
+.prov-tier.local { color: var(--accent); }
+.prov-account { font-size: 12px; color: var(--muted); }
+.prov-body { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.prov-cmd { flex: 1 1 260px; min-width: 0; padding: 6px 8px; border-radius: var(--radius-sm); background: var(--bg); color: var(--strong); font-family: var(--font-mono); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.prov-act { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; min-width: 0; }
+.prov-install, .prov-dl { min-height: 34px; padding: 0 14px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--raised); color: var(--strong); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; text-decoration: none; }
+.prov-install { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.prov-install:hover, .prov-dl:hover { border-color: var(--accent-line); color: var(--accent); }
+.prov-install:hover { background: var(--accent-strong); color: var(--accent-ink); }
+.prov-install:disabled { opacity: .5; cursor: default; }
+.prov-hint, .prov-msg, .prov-login { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
+.prov-msg { color: var(--strong); }
+@media (max-width: 600px) {
+  .prov-card { padding: 16px 14px; }
+  .prov-body { flex-direction: column; align-items: stretch; }
+  .prov-cmd { flex: none; width: 100%; }
+  .prov-act { justify-content: flex-start; }
+}
+
 /* KPI */
 .kpis { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .kpi { padding: 14px; border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--surface); display: flex; flex-direction: column; gap: 8px; min-width: 0; }

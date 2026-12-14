@@ -94,6 +94,26 @@ def _compile_hud_data(project: str = "") -> Dict[str, Any]:
         return _compile_hud_data_unpinned(project)
 
 
+def project_matches(project: str, path: str, prefix: bool = False) -> bool:
+    """Does a worker's folder (or, with prefix, a file inside it) belong to `project`?
+
+    `project` is a folder name ("dziner") or a path. hud_status took the argument and ignored it.
+    """
+    want = str(project or "").strip().rstrip("/\\")
+    have = str(path or "").replace("\\", "/").rstrip("/")
+    if not want:
+        return True
+    if not have:
+        return False
+    if "/" in want.replace("\\", "/") or want.startswith("~"):
+        root = os.path.realpath(os.path.expanduser(want)).replace("\\", "/").rstrip("/")
+        return have == root or have.startswith(root + "/")
+    parts = have.split("/")
+    if prefix:
+        return want in parts[:-1] or (len(parts) == 1 and parts[0] == want)
+    return parts[-1] == want
+
+
 def _compile_hud_data_unpinned(project: str = "") -> Dict[str, Any]:
     _s._ensure_subway_dir()
     state = _s.load_locks()
@@ -103,6 +123,8 @@ def _compile_hud_data_unpinned(project: str = "") -> Dict[str, Any]:
         lease_files[path] = dict(s, drifted=bool(s.get("content_sha")) and _s._file_sha(path) != s["content_sha"])
 
     records = _s._all_workers()
+    if project:
+        records = [w for w in records if project_matches(project, w.get("project_dir") or w.get("repo") or "")]
     active, history = [], []
     for w in records:
         w = dict(w)
@@ -168,8 +190,11 @@ def _compile_hud_data_unpinned(project: str = "") -> Dict[str, Any]:
         "timestamp": now,
         "fetched_at": now,
         "time_iso": _dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
-        "locks": state["locks"],
-        "signoffs": lease_files,
+        "locks": state["locks"] if not project else
+                 {k: v for k, v in state["locks"].items() if project_matches(project, k, prefix=True)},
+        "signoffs": lease_files if not project else
+                    {k: v for k, v in lease_files.items() if project_matches(project, k, prefix=True)},
+        "project": project,
         "workers": active,
         "history": [_slim_hist(e) for e in history[:50]],
         "total_history": len(history),
@@ -587,7 +612,10 @@ def _live_settings(cfg_data=None, low_limits=None, benchmarks_meta=None, tracks_
         "low_limits": low_limits,
         "budgets": _s.budget_rows(),
     }
-    return {**slow, **_fast_settings(cfg_data)}
+    out = {**slow, **_fast_settings(cfg_data)}
+    # config.json's raw "budgets" dict must not replace the computed rows the Budgets tab lists.
+    out["budgets"] = slow["budgets"]
+    return out
 
 
 def patch_cached_worker(event_type: str, data: dict) -> None:

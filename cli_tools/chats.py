@@ -149,10 +149,38 @@ def _t_search_chat_local(quote: str = "", query: str = "", source: str = "all", 
     return "\n".join(lines)
 
 
+def _manifest_search_lines(target: str, limit: int = 5, thread: str = "") -> List[str]:
+    if not target:
+        return []
+    try:
+        from manifest.search import search_manifest
+        hits = search_manifest(target, limit=limit, thread=thread)
+    except Exception:
+        return []
+    lines: List[str] = []
+    for hit in hits:
+        tid = hit.get("thread") or ""
+        seq = hit.get("seq")
+        role = hit.get("role") or ""
+        snippet = " ".join((hit.get("snippet") or "").split())
+        lines.append(f"thread {tid} · seq {seq} · {role} · {snippet}")
+        lines.append(f'  read with read_chat(chat_id="thread:{tid}", ...)')
+    return lines
+
+
 def t_search_chat(quote: str = "", query: str = "", source: str = "all", project: str = "", limit: int = 5,
                   include_subagents: bool = True, segment: Union[str, int] = "all", peers_too: bool = True) -> str:
-    out = _t_search_chat_local(quote, query, source, project, limit, include_subagents, segment)
     target = (quote or query or "").strip()
+    if source == "manifest":
+        lines = _manifest_search_lines(target, limit)
+        if not lines:
+            return f"No matches found in the Subway manifest for: '{target}'."
+        return "Subway manifest\n" + "\n".join(lines)
+    out = _t_search_chat_local(quote, query, source, project, limit, include_subagents, segment)
+    if target:
+        lines = _manifest_search_lines(target, limit)
+        if lines:
+            out = out + "\n\nSubway manifest\n" + "\n".join(lines)
     if peers_too and target:
         from network import peers as _peers
         extra = []
@@ -203,6 +231,9 @@ def t_read_chat(chat_id: str, mode: str = "recent", turns: int = 6, start: Optio
                 max_chars: int = _s.DEFAULT_MAX_CHARS, include_tools: bool = False,
                 include_thoughts: Optional[bool] = None, source: str = "all", project: str = "",
                 segment: Union[str, int] = "all", local_only: bool = False) -> str:
+    if chat_id.startswith("thread:"):
+        from manifest.search import read_manifest_thread
+        return read_manifest_thread(chat_id[7:], turns, start)
     if not local_only:
         from network import peers as _peers
         r = _peers.split_remote(chat_id)
@@ -305,9 +336,11 @@ def _emit_split_manifest(thread_id, era_from, era_to, action, highlights=None, s
     """Best-effort manifest entry for a compaction-split transition; never raises."""
     try:
         from manifest.envelope import make_envelope
+        from manifest.state import update_state
         from manifest.store import append_event
 
         tid = str(thread_id or "main")
+        base = getattr(_s, "SUBWAY_DIR", None)
         block = {
             "type": "split",
             "era_from": int(era_from),
@@ -324,7 +357,8 @@ def _emit_split_manifest(thread_id, era_from, era_to, action, highlights=None, s
             block=block,
             actor={"kind": "station", "id": tid, "verified": True},
         )
-        append_event(thread_id, ev, base_dir=getattr(_s, "SUBWAY_DIR", None))
+        ev = append_event(tid, ev, base_dir=base)
+        update_state(tid, ev, base_dir=base)
     except Exception:
         pass
 

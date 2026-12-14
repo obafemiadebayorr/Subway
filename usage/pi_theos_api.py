@@ -117,12 +117,15 @@ def _fetch_theos() -> Optional[Dict[str, Any]]:
     if not key:
         return None
     url = f"{DEEPAI_API_ORIGIN}/deepai_code{THEOS_PATH}"
-    headers = {
-        "Content-Type": "application/json",
-        "Api-Key": key,
-        "X-DeepAI-Code-Theos": "4",
-        "X-DeepAI-Code-Instance": secrets.token_hex(16),
-    }
+    # The app's full lane headers (machine hash + beacon). Without them /theos answers 403
+    # check_in_refused, which used to read as "0 Theos left".
+    try:
+        from workers import pi_lane as _lane
+        headers = _lane.build_lane_headers()
+        headers[_lane.H_BEACON] = _lane.beacon()
+    except Exception:
+        headers = {"X-DeepAI-Code-Theos": "4", "X-DeepAI-Code-Instance": secrets.token_hex(16)}
+    headers.update({"Content-Type": "application/json", "Api-Key": key})
     req = urllib.request.Request(url, method="GET", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT) as resp:
@@ -135,7 +138,8 @@ def _fetch_theos() -> Optional[Dict[str, Any]]:
             body = json.loads(exc.read().decode("utf-8", "replace"))
         except Exception:
             body = None
-        if exc.code == 403:
+        # Only a real exhaustion is "0 left"; check_in_refused and other 403s are unknown, not empty.
+        if exc.code == 403 and "exhaust" in json.dumps(body or {}):
             return _map_exhausted(body)
         return None
     except Exception:

@@ -10,6 +10,7 @@ Provider-specific mapping lives here, not in transplant/.
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any, Iterable, Mapping, Optional
 
 from manifest.envelope import ManifestEvent, make_envelope
@@ -690,7 +691,9 @@ class _TurnAdapter:
         self.session_id = ""
         self.model = ""
         self.replacements: dict[str, str] = {}
+        self._run = uuid.uuid4().hex[:8]
         self._turn = 0
+        self._last_text = ""  # text of the most recent committed turn, to drop result echoes
         self._text: dict[str, list[str]] = {KIND_TEXT: [], KIND_THINKING: []}
         self._pending: list[tuple[str, str]] = []
         self._tools: dict[str, dict] = {}
@@ -699,7 +702,7 @@ class _TurnAdapter:
         return self.thread or self.session_id or "live"
 
     def _delta_id(self, kind: str) -> str:
-        return f"{self.provider}-live-{self._turn}-{kind}"
+        return f"{self.provider}-live-{self._run}-{self._turn}-{kind}"
 
     def _push(self, kind: str, text: Any, deltas: list) -> None:
         if not isinstance(text, str) or not text:
@@ -722,7 +725,7 @@ class _TurnAdapter:
     def _tool_finals(self, call_id: str, tool: str, args: Any, ok: bool, output: Any) -> list:
         if not isinstance(args, dict):
             args = {} if args in (None, "") else {"value": args}
-        base = f"{self._tid()}:{call_id}"
+        base = f"{self._tid()}:{self._run}:{call_id}"
         out = []
         for ev in (
             _live_event(self._tid(), self.provider, {"type": "tool_call", "call_id": call_id, "tool": tool or "tool",
@@ -737,7 +740,7 @@ class _TurnAdapter:
 
     def _end_turn(self, fallback_text: str = "") -> list:
         finals = []
-        base = f"{self._tid()}:t{self._turn}"
+        base = f"{self._tid()}:{self._run}:t{self._turn}"
         thinking = "".join(self._text[KIND_THINKING])
         if thinking.strip():
             ev = _live_event(self._tid(), self.provider, {"type": "thinking", "kind": "text", "text": thinking,
@@ -751,6 +754,7 @@ class _TurnAdapter:
                              ev_id=f"{base}:text", role="assistant", model=self.model)
             if ev is not None:
                 finals.append(ev)
+            self._last_text = text
         self._text = {KIND_TEXT: [], KIND_THINKING: []}
         self._turn += 1
         return finals
@@ -790,18 +794,28 @@ class _AntigravityAdapter(_TurnAdapter):
                     finals = self._end_turn()
             elif stype == "tool":
                 call_id = f"step-{st.get('step_index', len(self._tools))}"
-                params = (st.get("tool_info") or {}).get("parameters") if isinstance(st.get("tool_info"), Mapping) else {}
+                tinfo = st.get("tool_info") if isinstance(st.get("tool_info"), Mapping) else {}
+                params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), Mapping) else {}
+                tname = str(st.get("tool_name") or tinfo.get("name") or "").strip()
                 if state == "ACTIVE":
-                    self._tool_delta(call_id, params or {}, deltas)
+                    payload = dict(params) if params else {}
+                    if tname and "tool" not in payload:
+                        payload["tool"] = tname
+                    self._tool_delta(call_id, payload, deltas)
                 elif state in ("DONE", "ERROR"):
                     out = st.get("output") or st.get("result") or st.get("error") or ""
-                    finals = self._tool_finals(call_id, str(st.get("tool_name") or ""), params or {}, state == "DONE", out)
+                    finals = self._tool_finals(call_id, tname, params or {}, state == "DONE", out)
         elif ev == "result":
             res = rec.get("result") if isinstance(rec.get("result"), Mapping) else {}
             if not self.session_id:
                 self.session_id = str(res.get("conversation_id") or "")
-            if self._text[KIND_TEXT] or self._text[KIND_THINKING]:
-                finals = self._end_turn()
+            resp = str(res.get("response") or "")
+            buffered = bool(self._text[KIND_TEXT] or self._text[KIND_THINKING])
+            # A result that only echoes the turn already streamed+committed must
+            # not re-commit it (that duplicates the text in the transcript). Emit
+            # only when there is buffered text, or the response is genuinely new.
+            if buffered or (resp.strip() and resp != self._last_text):
+                finals = self._end_turn(fallback_text=resp)
         return deltas, self._finish(finals)
 
 
@@ -860,6 +874,38 @@ class _AcpAdapter(_TurnAdapter):
                         pass
         elif res is not None and res.get("stopReason"):
             finals = self._end_turn()
+        else:
+            # Handle `opencode run --format json` events (step_start, text, reasoning, tool_use, step_finish, error).
+            sid = rec.get("sessionID") or rec.get("session_id")
+            if sid and not self.session_id:
+                self.session_id = str(sid)
+            ev_type = str(rec.get("type") or "")
+            part = rec.get("part") if isinstance(rec.get("part"), Mapping) else {}
+            if ev_type == "text":
+                txt = part.get("text") if isinstance(part.get("text"), str) else rec.get("text")
+                if isinstance(txt, str) and txt:
+                    self._push(KIND_TEXT, txt, deltas)
+            elif ev_type in ("reasoning", "thinking"):
+                txt = part.get("text") if isinstance(part.get("text"), str) else rec.get("text")
+                if isinstance(txt, str) and txt:
+                    self._push(KIND_THINKING, txt, deltas)
+            elif ev_type == "tool_use":
+                call_id = str(part.get("callID") or part.get("id") or "")
+                tname = str(part.get("tool") or part.get("name") or "")
+                state = part.get("state") if isinstance(part.get("state"), Mapping) else {}
+                status = str(state.get("status") or "")
+                args = state.get("input") if isinstance(state.get("input"), Mapping) else {}
+                if call_id and status in ("completed", "error", "failed"):
+                    out = state.get("output") if state.get("output") is not None else state.get("error")
+                    finals = self._tool_finals(call_id, tname, args, status == "completed", out)
+            elif ev_type == "step_finish":
+                finals = self._end_turn()
+            elif ev_type == "error":
+                err = rec.get("error")
+                msg = (err.get("message") if isinstance(err, Mapping) else str(err or "")) or str(rec.get("message") or "")
+                if msg:
+                    self._push(KIND_TEXT, f"[error] {msg}", deltas)
+                finals = self._end_turn()
         return deltas, self._finish(finals)
 
 
@@ -1130,11 +1176,23 @@ class LiveWriter:
         thread = str(thread or "")
         if not thread or thread == self.thread:
             return
+        old_thread = self.thread
         self.thread = thread
         inner = getattr(self._adapter, "_adapter", None)  # wrappers that build a bus adapter lazily
         for obj in (self._adapter, inner):
             if obj is not None and hasattr(obj, "thread"):
                 obj.thread = thread
+        # Carry over any Turn-1 HUD user prompt written to the launch placeholder so immediate
+        # cross-provider handoffs on the real thread see the user's opening message.
+        if old_thread:
+            try:
+                from manifest.store import append_event, read_events
+                bdir = getattr(self, "_base_dir", None)
+                for ev in read_events(old_thread, base_dir=bdir):
+                    if getattr(ev, "origin", "") == "hud" and getattr(ev, "role", "") == "user":
+                        append_event(thread, ev, base_dir=bdir)
+            except Exception:
+                pass
 
     def _sender_obj(self) -> Any:
         if self._sender is None:
@@ -1244,25 +1302,37 @@ class LiveWriter:
         """
         if events is None:
             events = []
-        saw_event = False
+        saw_native = False
+        last_written = None
         for ev in events:
             ev_id = _event_id(ev)
             if not ev_id:
                 continue
-            saw_event = True
+            ev_origin = getattr(ev, "origin", None) if not isinstance(ev, dict) else ev.get("origin")
+            if str(ev_origin or "native") == "native":
+                saw_native = True
             try:
                 if has_event_id(self.thread, ev_id):
                     continue
             except Exception:
                 pass
             try:
-                append_event(self.thread, ev)
+                written = append_event(self.thread, ev)
+                if written is not None:
+                    last_written = written
             except Exception:
                 # HUD down means finals still land; but a store failure shouldn't crash.
                 continue
-        if saw_event and self.thread:
-            # First-hand coverage: the file watcher must not ingest this thread
-            # a second time. Never let a marker failure break a commit.
+        if last_written is not None and self.thread:
+            try:
+                from manifest import state as _mstate
+                _mstate.update_state(self.thread, last_written)
+            except Exception:
+                pass
+        if saw_native and self.thread:
+            # First-hand coverage: only mark live-fed when real native stream events
+            # were committed — never for one-off [SUBWAY SYSTEM] notices or HUD cards,
+            # which otherwise blind the file watcher to IDE .db/.jsonl updates.
             try:
                 mark_live_fed(self.thread, source=self.provider)
             except Exception:

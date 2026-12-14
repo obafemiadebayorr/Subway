@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.12 - 2026-12-14
+
+- **Bundled server**: Runs the Subway server packaged inside the extension with no npm or GitHub trip, keeping a local checkout or global install as fallbacks.
+- **Node features without system Node**: AST parsing and Subway Tunnel work out of the box using a cross-platform Electron Node shim when `node` is not on `PATH`.
+- **Python 3 install helper**: When Python 3 is missing, offers a visible terminal install (`brew`, `winget`, or `apt-get`) or platform install instructions.
+
 ## 0.1.11 - 2026-12-07
 
 - **Wake for editor agents**: The extension delivers Subway wake messages to the agent panel in Devin and other Windsurf-family editors (current conversation, else a new one) and to Cursor's composer, picking the window that has a folder open.

@@ -32,7 +32,9 @@ const SECTIONS=[
   ["Model","Model family and tier assigned to the task."],
   ["Effort","How long a model thinks."],
   ["Now/Auto","Run now or schedule for when limits reset."],
-  ["Budget ok","The provider has room for this brief."]]},
+  ["Budget ok","The provider has room for this brief."],
+  ["Drafts","Composer text is kept per thread: switching chats shows that chat's own draft (or an empty box), and switching back restores yours."],
+  ["Mat-trans","The lightning button in the composer bar. Stash the current draft — text and any attached files — then bring it back in any thread. Entries live in the popover; click one to insert it, × to delete. Up to 20, kept across reloads."]]},
  {title:"Shortcuts",sub:"Keys that work anywhere in the HUD",items:[
   ["⌘ ,","Open Settings."],["?","Open this page (when you're not typing)."],
   ["← → Home End","Move along the bottom nav once it has focus."],

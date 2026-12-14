@@ -242,6 +242,11 @@ class SSEBroker:
         )
         with self._lock:
             self._subscribers.setdefault(thread, set()).add(client)
+        try:
+            from manifest import watcher as _mw
+            _mw.wake()
+        except Exception:
+            pass
         return client
 
     def unsubscribe(self, client: SSEClient) -> None:
@@ -252,6 +257,11 @@ class SSEBroker:
                 subs.discard(client)
                 if not subs:
                     del self._subscribers[client.thread]
+        try:
+            from manifest import watcher as _mw
+            _mw.wake()
+        except Exception:
+            pass
 
     def publish(self, thread: str, event: ManifestEvent | Mapping[str, Any]) -> int:
         """Publish an event to all subscribers of ``thread``.
@@ -278,6 +288,10 @@ class SSEBroker:
                         subs.discard(client)
                     if not subs:
                         del self._subscribers[thread]
+            # Close pruned clients so their HTTP SSE handler exits and the browser's
+            # EventSource reconnects with Last-Event-ID instead of staying a zombie.
+            for client in to_remove:
+                client.close()
 
         return delivered
 

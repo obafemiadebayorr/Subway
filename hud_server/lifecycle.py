@@ -499,6 +499,15 @@ def _start_manifest_sources() -> None:
         pass
 
 
+def _start_manifest_watcher() -> None:
+    """Start the scoped open-thread Manifest watcher (zero-polling; no full-disk scan)."""
+    try:
+        from manifest import watcher as manifest_watcher
+        manifest_watcher.start()
+    except Exception as e:
+        _s.log(f"Manifest watcher not started: {e}")
+
+
 def _warm_caches() -> None:
     """Pre-warm heavy scans on a background daemon thread after the server is listening."""
     # Worker chat session ids (registry scan over ~/.subway workers).
@@ -585,6 +594,12 @@ def start_hud_server(port: int = _s.HUD_PORT, daemon: bool = True) -> Optional[h
         tunnel_supervisor.start(port, _s._load_json("config.json"), _s.log)
     except Exception as e:  # the HUD must start even if the tunnel can't
         _s.log(f"Subway Tunnel supervisor not started: {e}")
+    try:
+        from network import lan_discovery
+        lan_discovery.start_beacon(port)
+    except Exception as e:
+        _s.log(f"LAN discovery beacon not started: {e}")
+    _start_manifest_watcher()
     try:
         from hud_server import peer_watch
         if not os.environ.get("SUBWAY_WORKER"):

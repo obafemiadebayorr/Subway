@@ -18,6 +18,20 @@ function renderLinkBox(info, noteText, onNew, onClose) {
     return box;
   }
   box.append(el("div", "dv-note", noteText));
+  if (info.short_code) {
+    const scWrap = el("div", "dv-shortcode-box");
+    scWrap.style.cssText = "display:flex;align-items:center;justify-content:center;gap:12px;margin:10px 0;padding:12px 16px;border-radius:12px;background:var(--surface-2,rgba(128,128,128,.12));border:1px solid var(--border,rgba(128,128,128,.22))";
+    const scVal = el("span", "dv-mono", info.short_code);
+    scVal.style.cssText = "font-size:26px;font-weight:700;letter-spacing:0.16em;user-select:all";
+    const scCopy = el("button", "dv-btn", "Copy code");
+    scCopy.type = "button";
+    scCopy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(info.short_code); window.toast?.success("Copied " + info.short_code); }
+      catch (_) {}
+    });
+    scWrap.append(scVal, scCopy);
+    box.append(scWrap);
+  }
   if (info.link) box.append(renderQrSvg(info.link));
   const expAt = info.expires_at ? (Number(info.expires_at) > 1e12 ? Number(info.expires_at) : Number(info.expires_at) * 1000) : (info._exp || (info._exp = Date.now() + 300000));
   const timerEl = el("div", "dv-note");
@@ -323,7 +337,7 @@ async function showQr() {
 
 // --- render helpers -------------------------------------------------------
 
-let stationData = null, pairData = null, peersData = null;
+let stationData = null, pairData = null, peersData = null, nearbyData = [];
 let peerModels = null, peerMcps = null, vmsData = [];
 const activityData = {}; // peer_id -> /api/peers/activity payload
 let activityTimer = 0;
@@ -1020,7 +1034,7 @@ function renderLinkedStations() {
   if (linkFormOpen) {
     const form = el("form", "dv-linkform");
     const ta = el("textarea", "dv-linktext dv-mono");
-    ta.rows = 3; ta.placeholder = "subway://pair?…"; ta.required = true; ta.autocomplete = "off";
+    ta.rows = 2; ta.placeholder = "6-character code (e.g. K7M-4QP) or subway://pair?…"; ta.required = true; ta.autocomplete = "off";
     const sel = el("select", "dv-scope-sel");
     for (const [v, l] of [["personal", "Personal"], ["collaborator", "Collaborator"], ["observer", "Observer"]]) {
       const o = el("option", "", l); o.value = v; sel.append(o);
@@ -1033,7 +1047,7 @@ function renderLinkedStations() {
     sel.addEventListener("change", syncRel);
     syncRel();
     const out = el("div", "dv-note");
-    const row1 = el("div", "dv-field"); row1.append(el("div", "dv-label", "Link from the other station"), ta);
+    const row1 = el("div", "dv-field"); row1.append(el("div", "dv-label", "Code or link from the other station"), ta);
     const row2 = el("div", "dv-field"); row2.append(el("div", "dv-label", "Access for it here"), sel);
     const row3 = el("div", "dv-field"); row3.append(el("div", "dv-label", "Whose station?"), relSel);
     form.append(row1, row2, row3, el("div", "dv-note", "On the other station: Devices → Linked stations → Show my link. Codes work once and expire."), out);
@@ -1053,6 +1067,33 @@ function renderLinkedStations() {
       } catch (err) { out.textContent = String(err.message || err); }
     });
     card.append(form);
+  }
+
+  if (Array.isArray(nearbyData) && nearbyData.length) {
+    const nbHead = el("div", "dv-note", "Nearby on this network");
+    nbHead.style.cssText = "margin-top:12px;font-weight:600";
+    card.append(nbHead);
+    const nbList = el("div", "dv-rows");
+    for (const st of nearbyData) {
+      const row = el("div", "dv-req");
+      const nameLine = el("div", "name");
+      nameLine.append(el("span", "dv-dot on"), document.createTextNode(st.name || st.ip || "Subway station"));
+      nameLine.append(el("span", "dv-dim", ` · ${st.ip}${st.os ? " · " + st.os : ""}`));
+      const btn = el("button", "dv-btn primary", "Link");
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        linkFormOpen = true;
+        myLinkInfo = null;
+        renderAll();
+        const taEl = card.querySelector(".dv-linktext");
+        if (taEl) { taEl.focus(); taEl.placeholder = `Type the 6-char code shown on ${st.name || st.ip} (e.g. K7M-4QP)`; }
+      });
+      const actions = el("div", "dv-btns");
+      actions.append(btn);
+      row.append(nameLine, actions);
+      nbList.append(row);
+    }
+    card.append(nbList);
   }
 
   if (peers.length) {
@@ -1218,14 +1259,16 @@ let tickTimer = 0;
 
 async function load() {
   try {
-    const [s, p, pr, vmr] = await Promise.all([
+    const [s, p, pr, vmr, nbr] = await Promise.all([
       fetch("/api/station").then((r) => r.json()),
       fetch("/api/pair/list").then((r) => r.json()),
       fetch("/api/peers").then((r) => r.json()).catch(() => ({ peers: [] })),
       fetch("/api/vms").then((r) => r.json()).catch(() => ({ vms: [] })),
+      fetch("/api/devices/nearby").then((r) => r.ok ? r.json() : { stations: [] }).catch(() => ({ stations: [] })),
     ]);
     stationData = s; pairData = p; peersData = pr;
     vmsData = Array.isArray(vmr?.vms) ? vmr.vms : [];
+    nearbyData = Array.isArray(nbr?.stations) ? nbr.stations : [];
     renderAll();
     startActivityFallback();
     if ((pr?.peers || []).length) {

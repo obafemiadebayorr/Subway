@@ -1,12 +1,22 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
 import tempfile
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
 
 CURSORS_FILENAME = "ingest_cursors.json"
 
@@ -32,6 +42,40 @@ def _get_lock(path: str) -> threading.RLock:
             rlock = threading.RLock()
             _PATH_LOCKS[key] = rlock
         return rlock
+
+
+@contextlib.contextmanager
+def _cursors_lock(path: str) -> Iterator[None]:
+    """Cross-process + in-process lock for ingest_cursors.json."""
+    rlock = _get_lock(path)
+    with rlock:
+        lock_path = os.path.abspath(path) + ".lock"
+        directory = os.path.dirname(lock_path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        fh = None
+        try:
+            fh = open(lock_path, "a+", encoding="utf-8")
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            elif msvcrt is not None:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            yield
+        finally:
+            if fh is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    elif msvcrt is not None:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except Exception:
+                    pass
+                try:
+                    fh.close()
+                except Exception:
+                    pass
 
 
 def make_cursor_key(provider: str, source_key: str) -> str:
@@ -107,7 +151,7 @@ def get_cursor(provider: str, source_key: str, *, base_dir: str | None = None) -
 def set_cursor(provider: str, source_key: str, cursor: Mapping[str, Any], *, base_dir: str | None = None) -> dict[str, Any]:
     key = make_cursor_key(provider, source_key)
     path = cursors_path(base_dir=base_dir)
-    with _get_lock(path):
+    with _cursors_lock(path):
         data = _load_raw(base_dir=base_dir)
         data[key] = {k: copy.deepcopy(v) for k, v in cursor.items()}
         save_cursors(data, base_dir=base_dir)
@@ -117,7 +161,7 @@ def set_cursor(provider: str, source_key: str, cursor: Mapping[str, Any], *, bas
 def delete_cursor(provider: str, source_key: str, *, base_dir: str | None = None) -> bool:
     key = make_cursor_key(provider, source_key)
     path = cursors_path(base_dir=base_dir)
-    with _get_lock(path):
+    with _cursors_lock(path):
         data = _load_raw(base_dir=base_dir)
         if key in data:
             del data[key]

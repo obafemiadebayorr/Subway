@@ -587,11 +587,17 @@ def antigravity_connectrpc_wake(
     project_dir: str = "",
     daemon_dir: Optional[str] = None,
     sender_id: str = "subway",
+    *,
+    require_running: bool = False,
 ) -> bool:
     """Wake an Antigravity chat via the local language server daemon ConnectRPC endpoint.
 
     Pushes directly into CascadeState.PendingAgentMessages via SendAgentMessage, triggering
     a native reactive wake without fake keystrokes or CLI trajectory mismatches.
+    When ``require_running=True``, only sends to a hub where ``cid`` is currently
+    ``CASCADE_RUN_STATUS_RUNNING`` (on IDLE/dormant conversations, SendAgentMessage
+    returns HTTP 200 without starting a turn, so callers should fall back to headless
+    ``agy --conversation <cid> --print``).
     """
     clean = (chat_id or "").strip().lstrip("@")
     cid = clean if _AGY_CID_RE.match(clean) and agy_conversation_known(clean) else ""
@@ -623,6 +629,15 @@ def antigravity_connectrpc_wake(
         hubs.sort(key=lambda h: 0 if int(h.get("pid") or 0) == target_pid else 1)
 
     for hub in hubs:
+        if require_running:
+            try:
+                res = _s._agy_rpc(hub, "GetAllCascadeTrajectories", data={}, timeout=1.5)
+                sums = (res or {}).get("trajectorySummaries") or {}
+                st = (sums.get(cid) or {}).get("status")
+                if st != "CASCADE_RUN_STATUS_RUNNING":
+                    continue
+            except Exception:
+                continue
         try:
             _s._agy_rpc(
                 hub,
@@ -685,22 +700,31 @@ def _agy_hubs_owning(hubs: List[Dict[str, Any]], cid: str) -> List[Dict[str, Any
 
 
 def _agy_cascade_model(hub: Dict[str, Any], cid: str) -> str:
-    """The model this conversation last ran on, else the app's default; "" if neither is known."""
+    """The model this conversation last ran on (if still valid on this hub), else the hub's default."""
+    valid_models: set[str] = set()
+    default_model = ""
+    with contextlib.suppress(Exception):
+        cfg = _s._agy_rpc(hub, "GetCascadeModelConfigData", data={}, timeout=5.0) or {}
+        for entry in (cfg.get("clientModelConfigs") or []):
+            if isinstance(entry, dict):
+                m = ((entry.get("modelOrAlias") or {}).get("model") or "").strip()
+                if m:
+                    valid_models.add(m)
+        dm = ((cfg.get("defaultOverrideModelConfig") or {}).get("modelOrAlias") or {}).get("model")
+        if dm:
+            default_model = str(dm).strip()
+            valid_models.add(default_model)
     with contextlib.suppress(Exception):
         steps = ((_s._agy_rpc(hub, "GetCascadeTrajectory", data={"cascadeId": cid}, timeout=5.0)
                   or {}).get("trajectory") or {}).get("steps") or []
         found = re.findall(r'"(?:generatorModel|planModel)":\s*"([A-Z0-9_]+)"', json.dumps(steps))
-        if found:
-            return found[-1]
-    with contextlib.suppress(Exception):
-        cfg = _s._agy_rpc(hub, "GetCascadeModelConfigData", data={}, timeout=5.0) or {}
-        model = ((cfg.get("defaultOverrideModelConfig") or {}).get("modelOrAlias") or {}).get("model")
-        if model:
-            return str(model)
-    return ""
+        for cand in reversed(found):
+            if not valid_models or cand in valid_models:
+                return cand
+    return default_model
 
 
-def antigravity_ade_wake(chat_id: str, text: str, project_dir: str = "") -> bool:
+def antigravity_ade_wake(chat_id: str, text: str, project_dir: str = "", *, require_running_fallback: bool = False) -> bool:
     """Wake the active Antigravity ADE (Antigravity.app) chat via its local daemon.
 
     Checks ADE-injected ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN, plus
@@ -755,6 +779,7 @@ def antigravity_ade_wake(chat_id: str, text: str, project_dir: str = "") -> bool
             clean_text,
             project_dir=project_dir,
             daemon_dir=daemon_dir,
+            require_running=require_running_fallback,
         )
     except Exception:
         return False

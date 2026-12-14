@@ -10,9 +10,12 @@ const CHAT_CACHE_STALE_MS = 10000;
 const CHAT_DEFAULT_TURNS = 20;
 // Initial retry delay for SSE stream reconnection on readyState 2 (ms)
 const SSE_RETRY_DELAY_MS = 1500;
-const OLDER_PAGE_EVENTS = 200;   /* events per "Load older" request */
-const OLDER_WANT_VISIBLE = 10;   /* one click pages until this many messages were added */
-const OLDER_MAX_REQUESTS = 5;    /* ...or this many requests, whichever comes first */
+const OLDER_PAGE_EVENTS = 120;   /* events per "Load older" request */
+/* One click pages until this many messages were added... A busy chat can hold thousands of
+   tool/meta events between two messages; with 2 requests a click often added nothing and
+   "Load older" looked dead. Pages answer in ~10ms, so a dozen per click is still instant. */
+const OLDER_WANT_VISIBLE = 20;
+const OLDER_MAX_REQUESTS = 12;   /* ...or this many requests, whichever comes first */
 function isVisibleMessage(ev) {
   const b = ev && ev.block;
   return Boolean(b && b.type === "text" && !ev.hidden && !(ev.meta && ev.meta.hidden));
@@ -24,6 +27,8 @@ const SSE_BACKOFF_FACTOR = 1.5;
 const SSE_BACKOFF_MAX_MS = 15000;
 // Queues refresh on "mail" events from the HUD event stream (push.js), debounced by this much (ms). No polling.
 const QUEUE_EVENT_DEBOUNCE_MS = 250;
+// Speculative handoff pre-warm: ignore the same chat/provider/model for this long (ms).
+const PREWARM_DEDUPE_MS = 10000;
 
 // Terminal states for mail items
 const MAIL_TERMINAL_STATES = new Set(["done", "dropped", "cancelled", "failed"]);
@@ -73,6 +78,7 @@ class SubwayChatStore {
     this._skillsCache = null;
     this._hubServersCache = null;
     this._queueRefreshTimer = 0;
+    this._prewarmAt = new Map(); // `${chat}:${provider}:${model}` -> last POST time
     // push.js re-emits each /api/events event as "subway:event"; postmail emits "mail" on every item change.
     const bus = typeof window !== "undefined" ? window : globalThis;
     if (bus && typeof bus.addEventListener === "function") {
@@ -81,7 +87,7 @@ class SubwayChatStore {
         if (n === "mail" || n === "connect") this._refreshQueues();
         if (n === "message" || n === "status" || n === "connect") {
           for (const id of this._openChats.keys()) {
-            const st = this._chats.get(id);
+            const st = this._chatStates.get(id);
             if (st && st.starting) this._refetchChat(id);
           }
         }
@@ -213,27 +219,39 @@ class SubwayChatStore {
     state._readAt = Date.now();
   }
 
-  // Keep at most MANIFEST_MAX_EVENTS per thread; evict the lowest seqs unless pinned
-  // by loadOlderManifest, but never evict the newest tail window.
+  // Keep at most MANIFEST_MAX_EVENTS per thread by evicting the lowest seqs, never the
+  // newest tail window. Once the user has paged into history (ms.pinned) nothing is
+  // evicted: dropping events then either cut a gap between that history and the tail or
+  // threw away the page just loaded, so minSeq snapped back, the next click refetched the
+  // same page and "Load older" looked dead. The held set shrinks again on reopen.
+  _putManifestEvent(ms, seq, ev) {
+    if (ev && ev.id != null) {
+      const idStr = String(ev.id);
+      if (!ms.seqById || ms.seqById.size < ms.eventsBySeq.size) {
+        ms.seqById = new Map();
+        for (const [s, e] of ms.eventsBySeq.entries()) {
+          if (e && e.id != null) ms.seqById.set(String(e.id), s);
+        }
+      }
+      const prevSeq = ms.seqById.get(idStr);
+      if (prevSeq != null && prevSeq !== seq) {
+        ms.eventsBySeq.delete(prevSeq);
+      }
+      ms.seqById.set(idStr, seq);
+    }
+    ms.eventsBySeq.set(seq, ev);
+  }
+
   _evictManifest(ms) {
     if (!ms || ms.eventsBySeq.size <= MANIFEST_MAX_EVENTS) return;
-    const pinned = ms.pinned || new Set();
+    if (ms.pinned && ms.pinned.size) { this._recomputeSeqBounds(ms); return; }
     const seqs = Array.from(ms.eventsBySeq.keys()).sort((a, b) => a - b);
     const keepNewest = new Set(seqs.slice(-60));
     for (const seq of seqs) {
       if (ms.eventsBySeq.size <= MANIFEST_MAX_EVENTS) break;
-      if (pinned.has(seq) || keepNewest.has(seq)) continue;
+      if (keepNewest.has(seq)) continue;
       ms.eventsBySeq.delete(seq);
       ms.hasOlder = true;
-    }
-    if (ms.eventsBySeq.size > MANIFEST_MAX_EVENTS) {
-      for (const seq of seqs) {
-        if (ms.eventsBySeq.size <= MANIFEST_MAX_EVENTS) break;
-        if (keepNewest.has(seq) || !ms.eventsBySeq.has(seq)) continue;
-        ms.eventsBySeq.delete(seq);
-        if (ms.pinned) ms.pinned.delete(seq);
-        ms.hasOlder = true;
-      }
     }
     this._recomputeSeqBounds(ms);
   }
@@ -302,6 +320,18 @@ class SubwayChatStore {
     this._updatePendingSteps(state.id);
   }
 
+  // The user scrolled back to the newest entry: unpin the history pages they loaded so the
+  // held set trims back to the cap (a busy chat would otherwise grow until it was reopened).
+  // "Load older" still works afterwards: minSeq moves up and paging starts from there again.
+  releaseOlderManifest(threadId) {
+    const ms = this.getManifestState(threadId);
+    if (!ms.pinned || !ms.pinned.size) return false;
+    ms.pinned.clear();
+    this._evictManifest(ms);
+    this._applyManifest(this.get(threadId));
+    return true;
+  }
+
   // Page older events before the oldest one held. Tool calls, results and meta far
   // outnumber messages, so one click keeps paging (bigger pages, a few requests at most)
   // until it has added enough visible messages, then renders once.
@@ -315,7 +345,7 @@ class SubwayChatStore {
     let added = 0, fetched = 0;
     try {
       for (let i = 0; i < maxRequests && ms.minSeq != null; i++) {
-        const res = await globalThis.fetch(`/api/manifest?thread=${encodeURIComponent(threadId)}&before_seq=${ms.minSeq}&limit=${pageSize}`);
+        const res = await globalThis.fetch(`/api/manifest?thread=${encodeURIComponent(threadId)}&before_seq=${ms.minSeq}&limit=${pageSize}&skip_meta=1`);
         if (!res || !res.ok) {
           if (i === 0) return { ok: false, error: `HTTP ${res ? res.status : "no_response"}` };
           break;
@@ -324,14 +354,18 @@ class SubwayChatStore {
         for (const ev of data.events || []) {
           if (ev && ev.seq != null) {
             const seq = Number(ev.seq);
-            ms.eventsBySeq.set(seq, ev);
+            this._putManifestEvent(ms, seq, ev);
             ms.pinned.add(seq);  // user-paged older events are not evicted
             fetched += 1;
             if (isVisibleMessage(ev)) added += 1;
           }
         }
         const seqs = Array.from(ms.eventsBySeq.keys());
-        ms.minSeq = seqs.length ? Math.min(...seqs) : null;
+        let nextMin = seqs.length ? Math.min(...seqs) : null;
+        if (typeof data.min_seq === "number") {
+          nextMin = nextMin == null ? data.min_seq : Math.min(nextMin, data.min_seq);
+        }
+        ms.minSeq = nextMin;
         ms.hasOlder = Boolean(data.has_more);
         if (!ms.hasOlder || !(data.events || []).length || added >= wantVisible) break;
       }
@@ -721,6 +755,35 @@ class SubwayChatStore {
     });
   }
 
+  /* Speculative handoff pre-warm: the backend starts preparing a provider swap while
+     the user is still typing. Fire-and-forget, deduped per chat/provider/model so a
+     burst of composer renders costs one request. Errors stay silent by design. */
+  prewarmSwap(id, toProvider, model = "", effort = "") {
+    const chatId = String(id || "").trim();
+    const provider = String(toProvider || "").trim();
+    if (!chatId || !provider) return undefined;
+    const modelId = String(model || "");
+    const key = `${chatId}:${provider}:${modelId}`;
+    const now = Date.now();
+    const last = this._prewarmAt.get(key) || 0;
+    if (now - last < PREWARM_DEDUPE_MS) return undefined;
+    this._prewarmAt.set(key, now);
+    if (this._prewarmAt.size > 64) {
+      for (const [k, at] of this._prewarmAt) {
+        if (now - at >= PREWARM_DEDUPE_MS) this._prewarmAt.delete(k);
+      }
+    }
+    return request("/api/handoff/prewarm", {
+      method: "POST",
+      body: JSON.stringify({
+        chat_id: chatId,
+        to_provider: provider,
+        model: modelId,
+        effort: String(effort || ""),
+      }),
+    }).catch(() => null);
+  }
+
   async upload(file) {
     if (!file) return { ok: false, error: "file is required" };
     let b64 = file.data_base64 || file.base64 || "";
@@ -1098,7 +1161,7 @@ class SubwayChatStore {
           if (ev.id != null) {
             curState.partialsById.set(ev.id, ev);
           }
-          this._applyManifest(this.get(threadId));
+          this._applyManifestSoon(threadId);
           this._notifyManifest(threadId, { kind: "delta", event: ev, state: curState });
           return;
         }
@@ -1109,7 +1172,7 @@ class SubwayChatStore {
         if (ev.id != null) {
           curState.partialsById.delete(String(ev.id));
         }
-        curState.eventsBySeq.set(seq, ev);  // set() dedups replayed seqs
+        this._putManifestEvent(curState, seq, ev);  // dedups by both seq and ev.id across resequences
         if (curState.minSeq === null || seq < curState.minSeq) curState.minSeq = seq;
         if (curState.maxSeq === null || seq > curState.maxSeq) curState.maxSeq = seq;
         if (curState.headSeq === null || seq > curState.headSeq) curState.headSeq = seq;
@@ -1124,8 +1187,14 @@ class SubwayChatStore {
       es.onmessage = onFrame;
       if (typeof es.addEventListener === "function") {
         es.addEventListener("entry", onFrame);
+        es.addEventListener("append", onFrame);
         es.addEventListener("patch-by-id", onFrame);
+        es.addEventListener("tool_call_partial", onFrame);
         es.addEventListener("final", onFrame);
+        es.addEventListener("reset", () => {
+          if (entry.closed || entry.es !== es) return;
+          this.openManifestWindow(threadId).catch(() => {});
+        });
       }
 
       es.onerror = () => {

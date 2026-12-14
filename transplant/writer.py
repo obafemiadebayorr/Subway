@@ -182,7 +182,9 @@ def _add_results(records, spec, native, turn_ctx, last_uuid):
             rctx[key] = turn_ctx[key]
         rctx["uuid"] = _new_id(spec.get("record_id"), "write.record_id")
         rctx["parent_uuid"] = last_uuid
-        records.append(omit_empty(template.render(tpl, rctx), spec.get("omit_empty")))
+        rec = omit_empty(template.render(tpl, rctx), spec.get("omit_empty"))
+        rec["subwayTransplant"] = True
+        records.append(rec)
         last_uuid = rctx["uuid"]
     return last_uuid
 
@@ -268,6 +270,7 @@ def build_records(adapter, conv, *, session_id, cwd, model="", extra=None):
             rec = omit_empty(template.render(turn_tpl, turn_ctx), spec.get("omit_empty"))
             if native:
                 attach_blocks(rec, spec["tool"]["path"], [n[0] for n in native])
+            rec["subwayTransplant"] = True
             records.append(rec)
         last_uuid = turn_ctx["uuid"]
         last_uuid = _add_results(records, spec, native, turn_ctx, last_uuid)

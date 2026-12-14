@@ -255,8 +255,10 @@ def retryable_interrupts(chunks):
 _HOP = {"host", "connection", "content-length", "accept-encoding", "transfer-encoding", "keep-alive"}
 # The only client headers the DeepAI Code app's proxy carries over to upstream.
 _CLIENT_COPY = {"content-type", "x-session-affinity"}
-# The app allows one in-flight metered request at a time; ours must do the same.
-_METERED = threading.Lock()
+# No request lock: every model, free or Theos-metered, runs in parallel. A global lock here once queued
+# all pi workers one turn at a time, and queued turns hit pi's 300 s request timeout.
+
+
 _BUSY_RETRIES = 5
 
 
@@ -398,8 +400,7 @@ def make_server(upstream=ORIGIN, checkin=None, idle_seconds=1800, logger=None):
                     except Exception:
                         pass
                 try:
-                    with _METERED:
-                        self._relay(hdr, body)
+                    self._relay(hdr, body)
                 finally:
                     stop.set()
             else:

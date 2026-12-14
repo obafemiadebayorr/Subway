@@ -213,11 +213,24 @@ def _state_cache_key(thread: str, base_dir: str | None = None) -> str:
     return __import__("os").path.abspath(os.path.join(get_thread_dir(thread, base_dir=base_dir), "state.json"))
 
 
+def _file_stamp(path: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
 def _get_cached_state(thread: str, base_dir: str | None = None) -> dict[str, Any] | None:
     key = _state_cache_key(thread, base_dir=base_dir)
+    disk_stamp = _file_stamp(key)
     with _STATE_CACHE_LOCK:
         cached = _STATE_CACHE.get(key)
         if cached is None:
+            return None
+        # If another process updated state.json on disk, invalidate stale cache.
+        if disk_stamp is not None and cached.get("stamp") != disk_stamp:
+            _STATE_CACHE.pop(key, None)
             return None
         return __import__("copy").deepcopy(cached["state"])
 
@@ -246,29 +259,39 @@ def flush_state(thread: str, base_dir: str | None = None) -> None:
         state = __import__("copy").deepcopy(cached["state"])
         saved_pending = pending
     save_state(thread, state, base_dir=base_dir, durable=False)
+    new_stamp = _file_stamp(key)
     with _STATE_CACHE_LOCK:
         c = _STATE_CACHE.get(key)
         if c is not None:
             c["pending"] = max(0, c.get("pending", 0) - saved_pending)
             c["last_save"] = _time.monotonic()
+            c["stamp"] = new_stamp
 
 
 def update_state(thread: str, event: ManifestEvent, base_dir: str | None = None) -> dict[str, Any]:
     """Load, apply, save under thread_lock; returns updated state."""
     with thread_lock(thread, base_dir=base_dir):
+        key = _state_cache_key(thread, base_dir=base_dir)
         cached = _get_cached_state(thread, base_dir=base_dir)
         if cached is not None:
             state = cached
+            with _STATE_CACHE_LOCK:
+                stamp = (_STATE_CACHE.get(key) or {}).get("stamp")
         else:
-            state = load_state(thread, base_dir=base_dir)
+            # The stamp of the disk copy this state came from: a later stamp change means
+            # another process wrote, and only then is the cache stale.
+            stamp = _file_stamp(key)
+            with _STATE_CACHE_LOCK:
+                _STATE_CACHE.pop(key, None)
+            state = load_state(thread, base_dir=base_dir)  # cache dropped above: reads disk
         state = apply_event(state, event)
-        key = _state_cache_key(thread, base_dir=base_dir)
         with _STATE_CACHE_LOCK:
             prev = _STATE_CACHE.get(key, {})
             _STATE_CACHE[key] = {
                 "state": __import__("copy").deepcopy(state),
                 "pending": prev.get("pending", 0) + 1,
                 "last_save": prev.get("last_save", _time.monotonic()),
+                "stamp": stamp,
                 "thread": thread,
                 "base_dir": base_dir,
             }

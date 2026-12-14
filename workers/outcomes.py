@@ -435,6 +435,31 @@ def _is_principal_class_thread(meta: Dict[str, Any]) -> bool:
     )
 
 
+def write_report_file(meta: Dict[str, Any]) -> str:
+    """Save every finished worker's report to SUBWAY_DIR/reports/<id>.md, whatever its length.
+
+    Only long reports used to be saved (and only when the launching chat was pinged), so callers
+    that read reports/ found one file for three finished workers. Returns the path, or "".
+    """
+    wid = str(meta.get("id") or "")
+    report = str(meta.get("report") or "").strip()
+    reason = str(meta.get("reason") or "").strip()
+    if not wid or not (report or reason):
+        return ""
+    rdir = os.path.join(_s.SUBWAY_DIR, "reports")
+    os.makedirs(rdir, exist_ok=True)
+    path = os.path.join(rdir, f"{wid}.md")
+    head = f"# {wid} · {meta.get('role') or 'worker'} · {meta.get('status') or ''}\n\n"
+    body = report or ""
+    if reason and reason != report:
+        body = (body + "\n\n" if body else "") + f"Ended: {reason}"
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(head + body + "\n")
+    os.replace(tmp, path)
+    return path
+
+
 def _update_worker_status(meta: Dict[str, Any]) -> Dict[str, Any]:
     """Settle a running worker from its supervisor's exit record, the only reliable result."""
     if meta.get("status") not in ("running", "stopping"):
@@ -469,6 +494,13 @@ def _update_worker_status(meta: Dict[str, Any]) -> Dict[str, Any]:
             })
             _s._save_worker(current)
             should_record = True
+    if should_record:
+        with contextlib.suppress(Exception):
+            write_report_file(current)
+        if current.get("thread_id"):
+            with contextlib.suppress(Exception):
+                from threads import spawn as _spawn_thread
+                _spawn_thread.settle_run(str(current["thread_id"]), wid)
     if should_record and result is not None:
         # Activity ledger: the record just reached a terminal status with its
         # final usage; count it once (record_finished is idempotent per id).

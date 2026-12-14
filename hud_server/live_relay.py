@@ -149,11 +149,84 @@ def _publish_replace(key: str, msg: Mapping[str, Any], final_id: str, delta_id: 
     )
 
 
+_PATCH_COALESCE_S = 0.05
+_PATCH_LAST_AT: Dict[Tuple[str, str], float] = {}
+_PATCH_PENDING: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_PATCH_TIMERS: Dict[Tuple[str, str], threading.Timer] = {}
+
+
+def _flush_coalesced_patch(pk: Tuple[str, str]) -> None:
+    with _lock:
+        payload = _PATCH_PENDING.pop(pk, None)
+        _PATCH_TIMERS.pop(pk, None)
+        if payload is not None:
+            _PATCH_LAST_AT[pk] = time.monotonic()
+    if payload is None:
+        return
+    try:
+        from manifest.sse import get_default_broker
+        get_default_broker().publish(pk[0], payload)
+    except Exception:
+        pass
+
+
+def _publish_coalesced_patch(thread_key: str, key: str, delta: str, full_text: str) -> None:
+    """Coalesce rapid per-token patch-by-id frames to <= 20 Hz per (thread, id)."""
+    pk = (thread_key, key)
+    now = time.monotonic()
+    emit_now = None
+    with _lock:
+        prev = _PATCH_PENDING.get(pk)
+        acc_delta = (prev.get("delta", "") + delta) if prev else delta
+        payload = {
+            "event": "patch-by-id",
+            "id": key,
+            "thread": thread_key,
+            "delta": acc_delta,
+            "text": full_text,
+        }
+        last = _PATCH_LAST_AT.get(pk, 0.0)
+        if now - last >= _PATCH_COALESCE_S and pk not in _PATCH_TIMERS:
+            _PATCH_PENDING.pop(pk, None)
+            _PATCH_LAST_AT[pk] = now
+            emit_now = payload
+        else:
+            _PATCH_PENDING[pk] = payload
+            if pk not in _PATCH_TIMERS:
+                delay = max(0.005, _PATCH_COALESCE_S - (now - last))
+                t = threading.Timer(delay, _flush_coalesced_patch, args=(pk,))
+                t.daemon = True
+                _PATCH_TIMERS[pk] = t
+                t.start()
+    if emit_now is not None:
+        try:
+            from manifest.sse import get_default_broker
+            get_default_broker().publish(thread_key, emit_now)
+        except Exception:
+            pass
+
+
+_COLD_START_TAIL_CAP = 32
+
+
+def reset_thread_cursor(thread: str, head_seq: int | None = None) -> None:
+    """Reset or seed the in-memory relay cursor (e.g. after resequences_thread)."""
+    if not thread:
+        return
+    with _lock:
+        if head_seq is None:
+            _THREAD_CURSOR.pop(thread, None)
+        else:
+            _THREAD_CURSOR[thread] = max(0, int(head_seq))
+
+
 def _handle_notice(thread: str) -> None:
     """Publish every Manifest entry after the last seq published for thread.
 
     A lost notice is covered by the next one: the per-thread cursor only
-    advances when entries are actually published.
+    advances when entries are actually published.  On cold start (thread not
+    yet in _THREAD_CURSOR after a HUD restart), cap replay to the most recent
+    tail window so huge threads do not flood seq 1..N into SSE queues.
     """
     if not thread:
         return
@@ -162,11 +235,19 @@ def _handle_notice(thread: str) -> None:
     except Exception:
         return
     with _lock:
+        cold_start = thread not in _THREAD_CURSOR
         cursor = int(_THREAD_CURSOR.get(thread, 0))
     try:
-        events = resume_from(thread, cursor)
+        if cold_start and cursor == 0:
+            from manifest import index as manifest_index
+            events = list(manifest_index.page_events(thread, limit=_COLD_START_TAIL_CAP))
+        else:
+            events = resume_from(thread, cursor)
     except Exception:
-        return
+        try:
+            events = resume_from(thread, cursor)
+        except Exception:
+            return
     try:
         broker = get_default_broker()
     except Exception:
@@ -315,17 +396,9 @@ def _recv_loop() -> None:
                         key,
                         {"delta": delta, "text": r["text"], "role": "assistant"},
                     )
-                    broker.publish(
-                        thread_key,
-                        {
-                            "event": "patch-by-id",
-                            "id": key,
-                            "thread": thread_key,
-                            "delta": delta,
-                            "text": r["text"],
-                        },
-                    )
+                    _publish_coalesced_patch(thread_key, key, delta, r["text"])
                 if done:
+                    _flush_coalesced_patch((thread_key, key))
                     bus.publish_final(
                         thread_key,
                         {"id": key, "text": r["text"], "role": "assistant"},

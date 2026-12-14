@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from manifest.envelope import ManifestEvent, make_envelope
+from manifest.readers import is_transplanted
 
 PROVIDER_ID: str = Path(__file__).stem
 READER_VERSION = 1
@@ -135,6 +136,8 @@ def _is_user_bubble(bubble) -> bool:
 
 
 def bubble_to_events(bubble, *, thread, composer_id="", bubble_id="", provider=PROVIDER_ID, era=0, model=""):
+    if is_transplanted(bubble):
+        return []
     ts = 0.0
     if bubble.get("createdAt") is not None:
         ts = _normalize_ts(bubble.get("createdAt"))

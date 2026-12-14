@@ -49,6 +49,18 @@ import server as _s
 MAX_LINEAGE_DEPTH = 3
 
 
+def _max_depth() -> int:
+    """Sub-worker depth cap: the `worker_max_depth` setting, else the constant."""
+    try:
+        from hud_server import settings_api as _settings_api
+        v = _settings_api.value("worker_max_depth")
+        if v is not None:
+            return int(v)
+    except Exception:
+        pass
+    return MAX_LINEAGE_DEPTH
+
+
 def ram_gb() -> float:
     try:
         return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / (1024 ** 3)
@@ -118,8 +130,9 @@ def _lineage_error(parent: Optional[Dict[str, Any]]) -> Optional[str]:
     if "subagents" not in caps:
         return f"Error: worker '{parent.get('id')}' lacks 'subagents' capability to spawn sub-workers."
     depth = _lineage_depth(parent)
-    if depth >= MAX_LINEAGE_DEPTH:
-        return f"Error: maximum sub-worker lineage depth ({MAX_LINEAGE_DEPTH}) reached."
+    max_depth = _max_depth()
+    if depth >= max_depth:
+        return f"Error: maximum sub-worker lineage depth ({max_depth}) reached."
     pid = str(parent.get("id") or "")
     n = _active_children(pid)
     cap = fanout_cap(depth)

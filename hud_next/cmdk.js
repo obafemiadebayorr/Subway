@@ -132,7 +132,7 @@
           items.push({
             kind: "Chats",
             title: c.title || c.name || c.alias || id,
-            sub: [c.alias ? "@" + c.alias : "", c.source || ""].filter(Boolean).join(" \u00b7 "),
+            sub: [c.alias ? "@" + c.alias : "", c.source || "", c.uninstalled ? "uninstalled" : ""].filter(Boolean).join(" \u00b7 "),
             hash: "#threads/" + encodeURIComponent(id)
           });
         });

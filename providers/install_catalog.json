@@ -1,0 +1,995 @@
+{
+  "version": 1,
+  "providers": [
+    {
+      "key": "opencode",
+      "name": "OpenCode",
+      "bin": "opencode",
+      "env": "opencode",
+      "tier": "free",
+      "needs_account": false,
+      "login": "Free models work with no sign-in.",
+      "docs": "https://opencode.ai/docs/",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [
+        "~/.local/share/opencode/auth.json"
+      ],
+      "hue": 165,
+      "homes": [
+        "~/.config/opencode",
+        "~/.local/share/opencode"
+      ],
+      "skills_dirs": [
+        [
+          "~/.config/opencode/skills",
+          "skill"
+        ],
+        [
+          "~/.config/opencode/agents",
+          "agent"
+        ],
+        [
+          "~/.config/opencode/commands",
+          "command"
+        ],
+        [
+          "~/.config/opencode/plugins",
+          "plugin"
+        ],
+        [
+          "~/.config/opencode/plugin",
+          "plugin"
+        ]
+      ],
+      "mcp_files": [
+        "~/.config/opencode/opencode.json"
+      ],
+      "npm": [
+        "npm",
+        "install",
+        "-g",
+        "opencode-ai"
+      ],
+      "scripts": {
+        "Darwin": "curl -fsSL https://opencode.ai/install | bash",
+        "Linux": "curl -fsSL https://opencode.ai/install | bash"
+      },
+      "login_command": [
+        "opencode",
+        "auth",
+        "login"
+      ],
+      "uninstall": [
+        [
+          "npm",
+          "uninstall",
+          "-g",
+          "@opencode/cli"
+        ],
+        [
+          "npm",
+          "uninstall",
+          "-g",
+          "opencode-ai"
+        ],
+        [
+          "rm",
+          "-f",
+          "~/.opencode/bin/opencode",
+          "~/.local/bin/opencode"
+        ]
+      ]
+    },
+    {
+      "key": "antigravity",
+      "name": "Antigravity CLI (agy)",
+      "bin": "agy",
+      "env": "antigravity",
+      "tier": "free",
+      "needs_account": true,
+      "login": "Run `agy` once; it opens Google sign-in. (Replaced Gemini CLI's free sign-in in June 2026.)",
+      "docs": "https://antigravity.google/docs/cli/install",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [
+        "~/.gemini/jetski-standalone-oauth-token",
+        "~/.gemini/oauth_creds.json",
+        "keychain"
+      ],
+      "hue": 218,
+      "homes": [
+        "~/.gemini"
+      ],
+      "skills_dirs": [
+        [
+          "~/.gemini/config/skills",
+          "skill"
+        ],
+        [
+          "~/.gemini/config/plugins",
+          "plugin"
+        ],
+        [
+          "~/.gemini/antigravity/builtin/skills",
+          "skill"
+        ],
+        [
+          "~/.gemini/antigravity-ide/builtin/skills",
+          "skill"
+        ],
+        [
+          "~/.gemini/antigravity/skills",
+          "skill"
+        ]
+      ],
+      "mcp_files": [
+        "~/.gemini/config/mcp_config.json",
+        "~/.gemini/antigravity/mcp_config.json"
+      ],
+      "npm": [],
+      "scripts": {
+        "Darwin": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        "Linux": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        "Windows": "irm https://antigravity.google/cli/install.ps1 | iex"
+      },
+      "login_command": [
+        "agy",
+        "login"
+      ],
+      "login_flow": {
+        "type": "paste_code",
+        "argv": [
+          "agy",
+          "login",
+          "--no-browser"
+        ]
+      },
+      "uninstall": [
+        [
+          "rm",
+          "-f",
+          "~/.local/bin/agy",
+          "~/.local/bin/antigravity",
+          "~/.antigravity/bin/agy"
+        ]
+      ],
+      "apps": [
+        "Antigravity IDE.app",
+        "Antigravity.app"
+      ],
+      "app_dirs": [
+        "Antigravity IDE",
+        "Antigravity",
+        "antigravity-ide"
+      ]
+    },
+    {
+      "key": "claude",
+      "name": "Claude Code",
+      "bin": "claude",
+      "env": "claude",
+      "tier": "subscription",
+      "needs_account": true,
+      "login": "Run `claude` once; it opens browser sign-in.",
+      "docs": "https://code.claude.com/docs",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [
+        "~/.claude/.credentials.json",
+        "keychain"
+      ],
+      "hue": 28,
+      "homes": [
+        "~/.claude"
+      ],
+      "skills_dirs": [
+        [
+          "~/.claude/skills",
+          "skill"
+        ],
+        [
+          "~/.claude/agents",
+          "agent"
+        ],
+        [
+          "~/.claude/commands",
+          "command"
+        ],
+        [
+          "~/.claude/output-styles",
+          "output_style"
+        ],
+        [
+          "~/.claude/plugins",
+          "plugin"
+        ]
+      ],
+      "mcp_files": [
+        "~/.claude.json",
+        "~/.claude/.mcp.json"
+      ],
+      "npm": [
+        "npm",
+        "install",
+        "-g",
+        "@anthropic-ai/claude-code"
+      ],
+      "scripts": {
+        "Darwin": "curl -fsSL https://claude.ai/install.sh | bash",
+        "Linux": "curl -fsSL https://claude.ai/install.sh | bash",
+        "Windows": "irm https://claude.ai/install.ps1 | iex"
+      },
+      "login_command": [
+        "claude",
+        "auth",
+        "login"
+      ],
+      "login_flow": {
+        "type": "paste_code",
+        "argv": [
+          "claude",
+          "auth",
+          "login"
+        ]
+      },
+      "uninstall": [
+        [
+          "npm",
+          "uninstall",
+          "-g",
+          "@anthropic-ai/claude-code"
+        ],
+        [
+          "rm",
+          "-f",
+          "~/.local/bin/claude",
+          "~/.claude/local/claude"
+        ]
+      ],
+      "apps": [
+        "Claude.app"
+      ],
+      "app_dirs": [
+        "Claude",
+        "AnthropicClaude"
+      ]
+    },
+    {
+      "key": "pi",
+      "name": "pi (DeepAI Code)",
+      "bin": "pi",
+      "env": "pi",
+      "tier": "subscription",
+      "needs_account": true,
+      "login": "Run `pi` once to sign in.",
+      "docs": "https://github.com/badlogic/pi-mono",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [
+        "~/.pi/agent/auth.json"
+      ],
+      "hue": 285,
+      "homes": [
+        "~/.pi",
+        "~/.pi/agent"
+      ],
+      "skills_dirs": [
+        [
+          "~/.pi/agent/skills",
+          "skill"
+        ],
+        [
+          "~/.pi/agent/prompts",
+          "command"
+        ],
+        [
+          "~/.pi/agent/extensions",
+          "plugin"
+        ],
+        [
+          "~/.pi/agent/themes",
+          "theme"
+        ],
+        [
+          "~/.pi/skills",
+          "skill"
+        ],
+        [
+          "~/.pi/prompts",
+          "command"
+        ],
+        [
+          "~/.pi/extensions",
+          "plugin"
+        ],
+        [
+          "~/.pi/themes",
+          "theme"
+        ]
+      ],
+      "mcp_files": [
+        "~/.pi/agent/mcp.json",
+        "~/.pi/mcp.json"
+      ],
+      "npm": [],
+      "scripts": {},
+      "login_command": [
+        "pi"
+      ],
+      "uninstall": [
+        [
+          "npm",
+          "uninstall",
+          "-g",
+          "@earendil-works/pi-coding-agent"
+        ],
+        [
+          "npm",
+          "uninstall",
+          "-g",
+          "@mariozechner/pi-coding-agent"
+        ]
+      ],
+      "apps": [
+        "DeepAI Code.app"
+      ],
+      "app_dirs": [
+        "DeepAI Code"
+      ]
+    },
+    {
+      "key": "codex",
+      "name": "Codex",
+      "bin": "codex",
+      "env": "codex",
+      "tier": "subscription",
+      "needs_account": true,
+      "login": "Run `codex` once; it opens ChatGPT sign-in.",
+      "docs": "https://developers.openai.com/codex/cli",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [
+        "~/.codex/auth.json"
+      ],
+      "hue": 145,
+      "homes": [
+        "~/.codex"
+      ],
+      "skills_dirs": [
+        [
+          "~/.codex/skills",
+          "skill"
+        ],
+        [
+          "~/.codex/prompts",
+          "skill"
+        ],
+        [
+          "~/.codex/agents",
+          "agent"
+        ],
+        [
+          "~/.codex/commands",
+          "command"
+        ],
+        [
+          "~/.codex/plugins",
+          "plugin"
+        ]
+      ],
+      "mcp_files": [
+        "~/.codex/config.toml",
+        "~/.codex/mcp.json"
+      ],
+      "npm": [
+        "npm",
+        "install",
+        "-g",
+        "@openai/codex"
+      ],
+      "scripts": {},
+      "login_command": [
+        "codex",
+        "login"
+      ],
+      "login_flow": {
+        "type": "device_code",
+        "argv": [
+          "codex",
+          "login",
+          "--device-auth"
+        ]
+      },
+      "uninstall": [
+        [
+          "npm",
+          "uninstall",
+          "-g",
+          "@openai/codex"
+        ],
+        [
+          "rm",
+          "-f",
+          "~/.local/bin/codex",
+          "~/.codex/bin/codex"
+        ]
+      ]
+    },
+    {
+      "key": "grok",
+      "name": "Grok Build (formerly Cursor)",
+      "bin": "grok",
+      "env": "cursor",
+      "tier": "subscription",
+      "needs_account": true,
+      "login": "Run `grok login` (or `grok login --device-auth` over SSH); it opens browser sign-in.",
+      "docs": "https://docs.x.ai/build/overview",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [
+        "~/.grok/auth.json"
+      ],
+      "hue": 200,
+      "homes": [
+        "~/.grok"
+      ],
+      "skills_dirs": [
+        [
+          "~/.grok/skills",
+          "skill"
+        ],
+        [
+          "~/.grok/agents",
+          "agent"
+        ],
+        [
+          "~/.grok/commands",
+          "command"
+        ],
+        [
+          "~/.grok/plugins",
+          "plugin"
+        ]
+      ],
+      "mcp_files": [
+        "~/.grok/mcp.json"
+      ],
+      "npm": [],
+      "scripts": {
+        "Darwin": "curl -fsSL https://x.ai/cli/unified/install.sh | bash",
+        "Linux": "curl -fsSL https://x.ai/cli/unified/install.sh | bash",
+        "Windows": "irm https://x.ai/cli/unified/install.ps1 | iex"
+      },
+      "login_command": [
+        "grok",
+        "login"
+      ],
+      "login_flow": {
+        "type": "device_code",
+        "argv": [
+          "grok",
+          "login",
+          "--device-auth"
+        ]
+      },
+      "uninstall": [
+        [
+          "rm",
+          "-f",
+          "~/.local/bin/grok",
+          "/opt/homebrew/bin/grok",
+          "/usr/local/bin/grok"
+        ]
+      ]
+    },
+    {
+      "key": "vibe",
+      "name": "Mistral Vibe",
+      "bin": "vibe",
+      "env": "vibe",
+      "tier": "subscription",
+      "needs_account": true,
+      "login": "Run `vibe` and sign in with your Mistral account.",
+      "docs": "https://docs.mistral.ai/vibe",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [
+        "auth.json"
+      ],
+      "hue": 18,
+      "homes": [
+        "~/.vibe",
+        "~/.config/vibe"
+      ],
+      "skills_dirs": [
+        [
+          "~/.vibe/skills",
+          "skill"
+        ],
+        [
+          "~/.vibe/agents",
+          "agent"
+        ],
+        [
+          "~/.vibe/commands",
+          "command"
+        ]
+      ],
+      "mcp_files": [
+        "~/.vibe/config.toml",
+        "~/.vibe/mcp.json"
+      ],
+      "npm": [],
+      "scripts": {
+        "Darwin": "uv tool install mistral-vibe",
+        "Linux": "uv tool install mistral-vibe",
+        "Windows": "uv tool install mistral-vibe"
+      },
+      "login_command": [
+        "vibe"
+      ],
+      "uninstall": [
+        [
+          "uv",
+          "tool",
+          "uninstall",
+          "mistral-vibe"
+        ]
+      ]
+    },
+    {
+      "key": "kimi",
+      "name": "Kimi Code",
+      "bin": "kimi",
+      "env": "kimi",
+      "tier": "subscription",
+      "needs_account": true,
+      "login": "Run `kimi` once and sign in with your Moonshot account.",
+      "docs": "https://code.kimi.ai/docs",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [
+        "credentials"
+      ],
+      "hue": 240,
+      "homes": [
+        "~/.kimi"
+      ],
+      "skills_dirs": [
+        [
+          "~/.kimi/skills",
+          "skill"
+        ],
+        [
+          "~/.kimi/agents",
+          "agent"
+        ],
+        [
+          "~/.kimi/commands",
+          "command"
+        ]
+      ],
+      "mcp_files": [
+        "~/.kimi/mcp.json"
+      ],
+      "npm": [
+        "npm",
+        "install",
+        "-g",
+        "@moonshot-ai/kimi-code"
+      ],
+      "scripts": {
+        "Darwin": "curl https://code.kimi.ai/kimi-code/install.sh | bash",
+        "Linux": "curl https://code.kimi.ai/kimi-code/install.sh | bash",
+        "Windows": "irm https://code.kimi.ai/kimi-code/install.ps1 | iex"
+      },
+      "login_command": [
+        "kimi"
+      ],
+      "uninstall": [
+        [
+          "npm",
+          "uninstall",
+          "-g",
+          "@moonshot-ai/kimi-code"
+        ],
+        [
+          "rm",
+          "-f",
+          "~/.local/bin/kimi",
+          "~/.kimi-code/bin/kimi"
+        ]
+      ]
+    },
+    {
+      "key": "kiro",
+      "name": "Kiro CLI",
+      "bin": "kiro-cli",
+      "env": "kiro",
+      "tier": "subscription",
+      "needs_account": true,
+      "login": "Run `kiro-cli login`",
+      "docs": "https://kiro.dev/docs/cli/",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [],
+      "hue": 265,
+      "homes": [
+        "~/.kiro"
+      ],
+      "skills_dirs": [
+        [
+          "~/.kiro/skills",
+          "skill"
+        ],
+        [
+          "~/.kiro/agents",
+          "agent"
+        ],
+        [
+          "~/.kiro/steering",
+          "rule"
+        ],
+        [
+          "~/.kiro/commands",
+          "command"
+        ]
+      ],
+      "mcp_files": [
+        "~/.kiro/settings/mcp.json",
+        "~/.kiro/mcp.json"
+      ],
+      "npm": [],
+      "scripts": {
+        "Darwin": "curl -fsSL https://cli.kiro.dev/install | bash",
+        "Linux": "curl -fsSL https://cli.kiro.dev/install | bash",
+        "Windows": "irm 'https://cli.kiro.dev/install.ps1' | iex"
+      },
+      "login_command": [
+        "kiro-cli",
+        "login"
+      ],
+      "uninstall": [
+        [
+          "brew",
+          "uninstall",
+          "--cask",
+          "kiro-cli"
+        ],
+        [
+          "rm",
+          "-f",
+          "~/.local/bin/kiro-cli",
+          "~/.kiro/bin/kiro-cli"
+        ]
+      ]
+    },
+    {
+      "key": "qwen",
+      "name": "Qwen Code",
+      "bin": "qwen",
+      "env": "qwen",
+      "tier": "subscription",
+      "needs_account": true,
+      "login": "Run `qwen` once and sign in with your Qwen account.",
+      "docs": "https://qwen-code.qwen.io/docs/",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [
+        "subscription_credentials.json"
+      ],
+      "hue": 252,
+      "homes": [
+        "~/.qwen"
+      ],
+      "skills_dirs": [
+        [
+          "~/.qwen/skills",
+          "skill"
+        ],
+        [
+          "~/.qwen/agents",
+          "agent"
+        ],
+        [
+          "~/.qwen/commands",
+          "command"
+        ]
+      ],
+      "mcp_files": [
+        "~/.qwen/settings.json",
+        "~/.qwen/mcp.json"
+      ],
+      "npm": [
+        "npm",
+        "install",
+        "-g",
+        "@qwen-code/qwen-code"
+      ],
+      "scripts": {},
+      "login_command": [
+        "qwen"
+      ],
+      "uninstall": [
+        [
+          "npm",
+          "uninstall",
+          "-g",
+          "@qwen-code/qwen-code"
+        ],
+        [
+          "rm",
+          "-f",
+          "~/.local/bin/qwen",
+          "~/.qwen/bin/qwen"
+        ]
+      ]
+    },
+    {
+      "key": "copilot",
+      "name": "GitHub Copilot",
+      "bin": "copilot",
+      "env": "copilot",
+      "tier": "subscription",
+      "installable": false,
+      "needs_account": true,
+      "login": "Sign in with your GitHub account.",
+      "docs": "https://docs.github.com/en/copilot",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [
+        "~/.copilot/config.json",
+        "~/.config/github-copilot/hosts.json",
+        "~/.config/github-copilot/apps.json"
+      ],
+      "hue": 210,
+      "homes": [
+        "~/.copilot",
+        "~/.config/github-copilot"
+      ],
+      "skills_dirs": [
+        [
+          "~/.copilot/skills",
+          "skill"
+        ],
+        [
+          "~/.copilot/agents",
+          "agent"
+        ],
+        [
+          "~/.copilot/installed-plugins",
+          "plugin"
+        ]
+      ],
+      "mcp_files": [
+        "~/.copilot/mcp-config.json"
+      ]
+    },
+    {
+      "key": "cursor",
+      "name": "Cursor",
+      "bin": "cursor",
+      "env": "cursor",
+      "tier": "subscription",
+      "installable": false,
+      "needs_account": true,
+      "login": "Open Cursor and sign in.",
+      "docs": "https://docs.cursor.com",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [
+        "~/.cursor/auth.json",
+        "~/.cursor/cli-config.json"
+      ],
+      "hue": 190,
+      "homes": [
+        "~/.cursor"
+      ],
+      "skills_dirs": [
+        [
+          "~/.cursor/skills",
+          "skill"
+        ],
+        [
+          "~/.cursor/skills-cursor",
+          "skill"
+        ],
+        [
+          "~/.cursor/rules",
+          "rule"
+        ],
+        [
+          "~/.cursor/commands",
+          "command"
+        ]
+      ],
+      "mcp_files": [
+        "~/.cursor/mcp.json"
+      ],
+      "apps": [
+        "Cursor.app"
+      ],
+      "app_dirs": [
+        "Cursor",
+        "cursor"
+      ]
+    },
+    {
+      "key": "devin",
+      "name": "Devin",
+      "bin": "devin",
+      "env": "devin",
+      "tier": "subscription",
+      "installable": false,
+      "needs_account": true,
+      "login": "Sign in with your Devin account.",
+      "docs": "https://docs.devin.ai",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [
+        "~/.devin/auth.json",
+        "~/.devin/credentials.json"
+      ],
+      "hue": 175,
+      "homes": [
+        "~/.devin"
+      ],
+      "skills_dirs": [
+        [
+          "~/.devin/skills",
+          "skill"
+        ],
+        [
+          "~/.devin/agents",
+          "agent"
+        ],
+        [
+          "~/.devin/commands",
+          "command"
+        ],
+        [
+          "~/.devin/plugins",
+          "plugin"
+        ]
+      ],
+      "mcp_files": [
+        "~/.devin/mcp.json"
+      ],
+      "apps": [
+        "Devin.app"
+      ],
+      "app_dirs": [
+        "Devin"
+      ]
+    },
+    {
+      "key": "deveco",
+      "name": "DevEco Code",
+      "bin": "deveco",
+      "env": "deveco",
+      "tier": "byok",
+      "needs_account": true,
+      "family": "opencode",
+      "login": "Add a model provider with deveco providers login (Huawei account or your own key).",
+      "docs": "https://gitcode.com/openharmony-sig/deveco-code",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [
+        "~/.local/share/deveco/auth.json"
+      ],
+      "hue": 12,
+      "homes": [
+        "~/.config/deveco",
+        "~/.local/share/deveco"
+      ],
+      "skills_dirs": [
+        [
+          "~/.config/deveco/skills",
+          "skill"
+        ],
+        [
+          "~/.config/deveco/agents",
+          "agent"
+        ],
+        [
+          "~/.config/deveco/commands",
+          "command"
+        ],
+        [
+          "~/.config/deveco/plugins",
+          "plugin"
+        ]
+      ],
+      "mcp_files": [
+        "~/.config/deveco/deveco.jsonc"
+      ],
+      "npm": [
+        "npm",
+        "install",
+        "-g",
+        "@deveco/deveco-code"
+      ],
+      "login_command": [
+        "deveco",
+        "providers",
+        "login"
+      ],
+      "uninstall": [
+        [
+          "npm",
+          "uninstall",
+          "-g",
+          "@deveco/deveco-code"
+        ]
+      ]
+    },
+    {
+      "key": "freemilk",
+      "name": "FreeMilk",
+      "bin": "",
+      "env": "freemilk",
+      "tier": "free",
+      "installable": false,
+      "needs_account": true,
+      "login": "Sign in inside the FreeMilk app (Google, Apple or email).",
+      "docs": "https://www.freemilk.ai",
+      "download": "https://www.freemilk.ai/download/mac",
+      "hue": 330,
+      "homes": [
+        "~/Library/Application Support/FreeMilk"
+      ],
+      "usage_reader": "freemilk",
+      "apps": [
+        "FreeMilk.app"
+      ],
+      "app_dirs": [
+        "FreeMilk"
+      ],
+      "skills_dirs": [
+        [
+          "~/Library/Application Support/FreeMilk/PCSkills",
+          "skill"
+        ]
+      ],
+      "mcp_files": []
+    },
+    {
+      "key": "local",
+      "name": "Local (Ollama)",
+      "bin": "ollama",
+      "env": "",
+      "tier": "local",
+      "needs_account": false,
+      "login": "Start Ollama, then pull a model: ollama pull llama3.2",
+      "docs": "https://ollama.com/download",
+      "note": "Needs 8 GB+ RAM; slow on older laptops.",
+      "version_args": [
+        "--version"
+      ],
+      "auth_paths": [],
+      "hue": 115,
+      "homes": [
+        "~/.ollama"
+      ],
+      "skills_dirs": [],
+      "mcp_files": [],
+      "npm": [],
+      "scripts": {}
+    }
+  ]
+}

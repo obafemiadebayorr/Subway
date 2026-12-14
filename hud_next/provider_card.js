@@ -68,6 +68,34 @@ function tokenTable(t) {
     row("5h", t["5h"] || {}), row("7d", t["7d"] || {}));
 }
 
+/* Accounts carry their own 5-hour and weekly readings; older payloads only have used_pct. */
+function accountWindow(w, key, label) {
+  const src = w && typeof w === "object" ? w : {};
+  let left = src.left_pct;
+  if (typeof left !== "number" && typeof src.used_pct === "number") left = 100 - src.used_pct;
+  return {
+    key, label,
+    left_pct: typeof left === "number" ? left : null,
+    resets_at: src.resets_at || null,
+    disabled: false,
+    tokens: src.tokens,
+  };
+}
+
+function accountBlock(accounts, now) {
+  return h("div", { class: "accounts" }, accounts.map((a) => {
+    const windows = [
+      accountWindow(a.five_hour, "5h", "5-hour"),
+      accountWindow(a.seven_day, "week", "Weekly"),
+    ];
+    return h("div", { class: "account" },
+      h("div", { class: "account-head" }, h("span", {}, a.name || a.id || "Account"),
+        a.signed_in === false ? h("span", { class: "tag bad" }, "Not signed in") : null),
+      h("div", { class: "pool" }, ring({ name: a.name || a.id || "Account", windows }, now),
+        h("div", { class: "legend" }, windows.map((w, i) => windowRow(w, i, now)))));
+  }));
+}
+
 function chips(c, isLocalCapable) {
   const out = [];
   if (c.signed_in === true) out.push(h("span", { class: "tag ok" }, "Signed in"));
@@ -149,13 +177,15 @@ export function providerCard(p, now) {
   const pools = (p.pools || []).map((pool) => h("div", { class: "pool" }, ring(pool, now),
     h("div", { class: "legend" }, (p.pools.length > 1 || p.manual) ? h("div", { class: "pool-name" }, pool.name) : null,
       pool.windows.map((w, i) => windowRow(w, i, now)))));
+  const accounts = Array.isArray(p.accounts) ? p.accounts.filter((a) => a && typeof a === "object") : [];
   const foot = [p.source, p.model].filter(Boolean).join(" · ");
   return h("article", { class: "card" },
     h("div", { class: "provider-top" },
       h("div", {}, h("div", { class: "provider-name" }, p.name, p.manual ? h("span", { class: "tag", style: "margin-left: 8px;" }, "set by hand") : null), p.plan ? h("div", { class: "card-sub" }, p.plan) : null),
       h("span", { class: `tag ${cls}`.trim() }, label)),
     h("div", { class: "tags" }, chips(c, !!(p.memory))),
-    p.id === "pi" ? theosBlock(p) : (pools.length ? h("div", { class: "pools" }, pools) : null),
+    (accounts.length && (!pools.length || accounts.some((a) => a.five_hour || a.seven_day || typeof a.used_pct === "number"))) ? accountBlock(accounts, now) : (pools.length ? h("div", { class: "pools" }, pools) : null),
+    p.id === "pi" ? theosBlock(p) : null,
     p.memory ? memoryBlock(p) : null,
     p.tokens ? tokenTable(p.tokens) : null,
     p.other_sessions ? h("div", { class: "row-sub" }, `Other sessions, last 5h: ${p.other_sessions.sessions ?? p.other_sessions.count ?? p.other_sessions.total ?? p.other_sessions} sessions, ${tokens(p.other_sessions.tokens ?? 0)} tokens`) : null,

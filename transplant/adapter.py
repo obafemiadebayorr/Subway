@@ -22,6 +22,7 @@ ALLOWED_KEYS = REQUIRED_KEYS | {
     "notes",
     "hook",
     "hook_context",  # how this agent's own hooks take injected context (events, gate, reply shape)
+    "warm_wake",  # optional {driver, method}: a warm IDE wake path to try before the cold CLI
 }
 STORE_KINDS = {"jsonl", "sqlite", "json", "protobuf", "dir"}
 
@@ -51,6 +52,10 @@ class Adapter:
     def __init__(self, data, origin="shipped"):
         self._data = copy.deepcopy(data)
         self._origin = origin
+        # Per-instance cache: two adapters can share an id (e.g. "claude") but
+        # carry different context_tokens, so a class-wide cache would leak one
+        # adapter's window into another's lookups.
+        self._ctx_cache: dict = {}
 
     @classmethod
     def from_dict(cls, d, origin="shipped"):
@@ -172,6 +177,41 @@ class Adapter:
             prefix = (resume or {}).get("model_prefix") or ""
             if prefix:
                 model = prefix + model
+        # If the provider's CLI registers effort-suffixed model IDs (e.g. agy's
+        # `gemini-4-neon-medium`, `gemini-4-carbon-medium`), fold effort into
+        # `model` and drop the separate effort_flag so the CLI doesn't reject it.
+        _eff_clean = str(effort or "").strip().lower()
+        if model and _eff_clean not in ("", "auto", "none", "default", "inherit"):
+            try:
+                from models import local as _lm
+                _known = {
+                    str(x).strip().lower()
+                    for x in (_lm._discovered_model_ids(self.id, block=False) or [])
+                    if x
+                }
+            except Exception:
+                _known = set()
+            _ml = str(model).strip().lower()
+            _comb = f"{_ml}-{_eff_clean}"
+            if _comb in _known or (_known and _ml not in _known and any(k.startswith(_ml + "-") for k in _known)):
+                model = _comb
+                effort = ""
+        elif model and _eff_clean in ("", "auto", "none", "default", "inherit"):
+            try:
+                from models import local as _lm
+                _known = {
+                    str(x).strip().lower()
+                    for x in (_lm._discovered_model_ids(self.id, block=False) or [])
+                    if x
+                }
+            except Exception:
+                _known = set()
+            _ml = str(model).strip().lower()
+            if _known and _ml not in _known:
+                for _fb in ("medium", "high", "low"):
+                    if f"{_ml}-{_fb}" in _known:
+                        model = f"{_ml}-{_fb}"
+                        break
         ctx = path_vars()
         ctx.update(
             {
@@ -198,8 +238,16 @@ class Adapter:
             )
         return argv
 
+    _ctx_cache: dict  # set per-instance in __init__
+
     def context_tokens(self, model=""):
         """Default context window from data, else 128000."""
+        import time as _t
+        cache_key = (self.id, str(model or ""))
+        now = _t.monotonic()
+        cached = self._ctx_cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < 60.0:
+            return cached[1]
         if model:
             try:
                 cat = []
@@ -224,6 +272,7 @@ class Adapter:
                         try:
                             ival = int(val)
                             if ival > 0:
+                                self._ctx_cache[cache_key] = (now, ival)
                                 return ival
                         except (TypeError, ValueError):
                             pass
@@ -234,15 +283,21 @@ class Adapter:
             per_model = ct.get("per_model")
             if model and isinstance(per_model, dict) and model in per_model:
                 try:
-                    return int(per_model[model])
+                    ival = int(per_model[model])
+                    self._ctx_cache[cache_key] = (now, ival)
+                    return ival
                 except (TypeError, ValueError):
                     pass
             try:
-                return int(ct.get("default", 128000))
+                ival = int(ct.get("default", 128000))
+                self._ctx_cache[cache_key] = (now, ival)
+                return ival
             except (TypeError, ValueError):
                 pass
         elif isinstance(ct, int):
+            self._ctx_cache[cache_key] = (now, ct)
             return ct
+        self._ctx_cache[cache_key] = (now, 128000)
         return 128000
 
     def fingerprint_ok(self, sample=None, tables=None):

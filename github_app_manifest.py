@@ -20,6 +20,7 @@ import html
 import http.server
 import json
 import secrets
+import socketserver
 import threading
 import urllib.parse
 import urllib.request
@@ -214,13 +215,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         srv.subway_event.set()
 
 
+class _LoopbackServer(http.server.ThreadingHTTPServer):
+    """Skips HTTPServer.server_bind's socket.getfqdn() reverse-DNS lookup, which can stall for seconds before the URL shows."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = int(self.server_address[1])
+
+
 def create(open_browser: bool = True, timeout: float = 600, out=print) -> dict:
     """Run the manifest flow and return ``{ok, slug, install_url}`` or ``{ok: False, error}``."""
     emit = out if callable(out) else (lambda *_a, **_k: None)
     state = secrets.token_urlsafe(24)
 
     try:
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        srv = _LoopbackServer(("127.0.0.1", 0), _Handler)
     except OSError as e:
         return {"ok": False, "error": f"could not start loopback listener: {type(e).__name__}"}
 

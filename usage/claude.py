@@ -112,18 +112,43 @@ def _fetch_claude_live() -> Dict[str, Any]:
     return parsed
 
 
-def _read_claude_json() -> Dict[str, Any]:
+def _claude_paths(home_dir: Optional[str] = None) -> Tuple[str, str]:
+    """(config dir, .claude.json) for an account home, or this machine's default account.
+
+    A profile's home may be the Claude config dir itself (~/.claude) or a whole
+    home containing one.  Claude Code keeps .claude.json beside the config dir,
+    but some setups put it inside; read whichever exists.
+    """
+    if not home_dir:
+        return _s.CLAUDE_DIR, _s.CLAUDE_JSON
+    hd = os.path.abspath(os.path.expanduser(str(home_dir)))
+    cfg = hd
+    if not (os.path.isdir(os.path.join(hd, "projects")) or os.path.basename(hd).startswith(".claude")):
+        nested = os.path.join(hd, ".claude")
+        if os.path.isdir(nested) or not os.path.isdir(hd):
+            cfg = nested
+    candidates = [os.path.join(hd, ".claude.json"), os.path.join(cfg, ".claude.json")]
+    if os.path.basename(cfg).startswith(".claude"):
+        candidates.append(os.path.join(os.path.dirname(cfg), ".claude.json"))
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return cfg, candidate
+    return cfg, candidates[0]
+
+
+def _read_claude_json(home_dir: Optional[str] = None) -> Dict[str, Any]:
     try:
-        with open(_s.CLAUDE_JSON, "r", encoding="utf-8") as f:
+        _cfg_dir, json_path = _claude_paths(home_dir)
+        with open(json_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def _fetch_claude_cached() -> Dict[str, Any]:
+def _fetch_claude_cached(home_dir: Optional[str] = None) -> Dict[str, Any]:
     """The usage snapshot Claude Code caches, which it may only rewrite every so often."""
-    cfg = _s._read_claude_json()
+    cfg = _s._read_claude_json(home_dir)
     oauth = cfg.get("oauthAccount") or {}
     cache = cfg.get("cachedUsageUtilization") or {}
     org = str(oauth.get("organizationType") or "")
@@ -358,8 +383,19 @@ def _parse_claude_usage(path: str) -> List[Tuple[float, int, int, int]]:
     return list(by_message.values())
 
 
-def _fetch_claude_tokens() -> Dict[str, Any]:
+def _claude_project_files(home_dir: str) -> List[str]:
+    cfg_dir, _json_path = _claude_paths(home_dir)
+    files = [p for p in glob.glob(os.path.join(cfg_dir, "projects", "*", "*.jsonl")) if os.path.isfile(p)]
+    files.extend(
+        p for p in glob.glob(os.path.join(cfg_dir, "projects", "*", "*", "subagents", "*.jsonl"))
+        if os.path.isfile(p)
+    )
+    return files
+
+
+def _fetch_claude_tokens(home_dir: Optional[str] = None) -> Dict[str, Any]:
     try:
-        return _s._scan_ledger(_s.claude_files(include_subagents=True), _s._parse_claude_usage)
+        paths = _s.claude_files(include_subagents=True) if not home_dir else _claude_project_files(str(home_dir))
+        return _s._scan_ledger(paths, _s._parse_claude_usage)
     finally:
         _save_tails()

@@ -507,6 +507,7 @@ AUDITED = frozenset({"/api/chatapps/mcp", "/api/acp_pump/close", "/api/peer/thre
     "/api/claim", "/api/release", "/api/landing/resolve", "/api/landing/drop", "/api/landing/merge", "/api/landing/discard", "/api/worker_archive", "/api/worker_unarchive", "/api/worker_remediate", "/api/clear_history",
     "/api/iteration/start", "/api/iteration/stop", "/api/thread/rewind", "/api/thread/fork",
     "/api/peer/prepare", "/api/peer/complete", "/api/peers/allowance", "/api/peers/grants", "/api/peers/controller", "/api/peers/rotate_keys", "/api/peer/unlink", "/api/peer/wake", "/api/peer/link", "/api/peer/screen/request", "/api/screen/answer", "/api/screen/control", "/api/ship/start", "/api/ship/advance", "/api/peer/thread/pen", "/api/vms/action",
+    "/api/git/switch", "/api/git/commit_push", "/api/project/scripts/add", "/api/project/scripts/remove", "/api/project/scripts/run",
     "/api/schedules/add", "/api/schedules/toggle", "/api/schedules/remove", "/api/schedules/prune_stale",
     "/api/auth/logout", "/api/accounts/switch"})
 
@@ -729,7 +730,7 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
         ade_frame_root = ade and parsed.path in ("/", "/index.html")
         frame_ancestors = ("frame-ancestors 'self' vscode-webview: vscode-file: "
                            "http://127.0.0.1:* http://localhost:* https://localhost:* https://*")
-        csp_parts = ["default-src 'none'", "connect-src 'self'", "manifest-src 'self'", "img-src 'self' data: blob:",
+        csp_parts = ["default-src 'none'", "connect-src 'self'", "manifest-src 'self'", "img-src 'self' data: blob:", "media-src 'self' blob:",
                      "base-uri 'none'", "form-action 'none'",
                      "font-src https://fonts.gstatic.com", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
                      "script-src 'self'" + (f" {repr('nonce-' + nonce)}" if nonce else ""), "frame-src 'self'"]
@@ -1134,6 +1135,36 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
             status, body = mcp_connect_api.handle_get(_mc_proj)
             self.send_json(body, status=status)
             return
+        if path == "/api/providers/setup":
+            if not self._gate(api=True):
+                return
+            try:
+                from install import detect_environments
+                from providers import setup as provider_setup
+                self.send_json(provider_setup.setup_payload(detect_environments()))
+            except Exception as e:
+                self.send_json({"error": str(e)}, status=500)
+            return
+        if path == "/api/providers/status":
+            if not self._gate(api=True):
+                return
+            try:
+                from providers import status as provider_status_mod
+                refresh = (query.get("refresh") or [""])[0] in ("1", "true")
+                self.send_json({"providers": provider_status_mod.all_status(refresh=refresh)})
+            except Exception as e:
+                self.send_json({"providers": [], "error": str(e)}, status=500)
+            return
+        if path == "/api/providers/login":
+            if not self._gate(api=True):
+                return
+            try:
+                from providers import login as provider_login
+                status, body = provider_login.login_status((query.get("key") or [""])[0])
+                self.send_json(body, status=status)
+            except Exception as e:
+                self.send_json({"error": str(e)}, status=500)
+            return
         if path == "/api/providers/discovered":
             if not self._gate(api=True):
                 return
@@ -1142,6 +1173,30 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
                 self.send_json({"providers": discover.discover_providers(force=(query.get("refresh") or [""])[0] in ("1", "true"))})
             except Exception as e:
                 self.send_json({"providers": [], "error": str(e)})
+            return
+        if path == "/api/providers/local_data":
+            if not self._gate(api=True):
+                return
+            try:
+                from providers import local_data
+                self.send_json({"providers": local_data.leftovers(
+                    force=(query.get("refresh") or [""])[0] in ("1", "true"))})
+            except Exception as e:
+                self.send_json({"providers": [], "error": str(e)}, status=500)
+            return
+        if path == "/api/providers/registry":
+            if not self._gate(api=True):
+                return
+            try:
+                from providers import registry as provider_registry
+                # Only ids and display names: the settings form must not hardcode providers.
+                self.send_json({"providers": [
+                    {"id": str(p.get("id") or ""), "name": str(p.get("name") or p.get("id") or "")}
+                    for p in provider_registry.providers()
+                    if isinstance(p, dict) and p.get("id")
+                ]})
+            except Exception as e:
+                self.send_json({"providers": [], "error": str(e)}, status=500)
             return
         if path == "/api/fork_targets":
             if not self._gate(api=True):
@@ -1518,7 +1573,11 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
         if path == "/api/compaction_split":
             import json as _json
             from cli_tools.chats import t_split_compaction
-            out = t_split_compaction(query.get("chat", [""])[0], "status")
+            cid = (query.get("chat_id") or query.get("chat") or [""])[0]
+            act = (query.get("action") or ["status"])[0].strip().lower()
+            if act not in ("status", "plan"):
+                self.send_json({"error": "GET action must be 'status' or 'plan'"}, status=400); return
+            out = t_split_compaction(cid, act)
             self.send_json(_json.loads(out) if out.startswith("{") else {"error": out}); return
 
         if path in ("/api/chats", "/api/threads"):
@@ -1701,6 +1760,16 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
                     for cm in claude_cfg["models"]
                     if isinstance(cm, dict) and cm.get("id")
                 ]
+            # Pickers list only providers on this machine: built-in default models must not
+            # surface a provider the registry knows but can't find installed.
+            try:
+                from providers import registry as _registry
+                _missing = {str(p.get("id") or "").lower() for p in _registry.providers()
+                            if p.get("kind") == "catalog" and not p.get("installed")}
+            except Exception:
+                _missing = set()
+            for _pid in [k for k in providers_map if str(k).lower() in _missing]:
+                del providers_map[_pid]
             providers_list = []
             for pid, group in providers_map.items():
                 models_out = []
@@ -1789,6 +1858,16 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
                 return
             from network import peers as peers
             self.send_json({"peers": peers.list_peers(), "grant_schema": peers.grant_schema()})
+            return
+
+        if path == "/api/devices/nearby":
+            if not self._gate(api=True):
+                return
+            if pairing._normalise_scope(getattr(self, "_scope", "full")) != pairing.SCOPE_FULL:
+                self._deny(403, "pairing needs a full-access device")
+                return
+            from network import lan_discovery
+            self.send_json({"stations": lan_discovery.nearby_stations()})
             return
 
 
@@ -2410,6 +2489,9 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
             self.send_json({"entries": page, "total": len(history)})
             return
 
+        from hud_server.routes.git_routes import handle_get_git_routes
+        if handle_get_git_routes(self, path, query):
+            return
         if path == "/api/terminals":
             with _s._state_lock("terminals"):
                 _s._tidy_terminals()
@@ -2561,6 +2643,53 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
 
     def _do_POST_routes(self):
         path = urllib.parse.urlparse(self.path).path
+        if path == "/api/providers/install":
+            if not self._gate(api=True):
+                return
+            payload = self._read_payload()
+            if payload is None:
+                return
+            from providers import setup as provider_setup
+            status, body = provider_setup.install_payload((payload or {}).get("key"))
+            self.send_json(body, status=status)
+            return
+        if path == "/api/providers/login":
+            if not self._gate(api=True):
+                return
+            payload = self._read_payload()
+            if payload is None:
+                return
+            from providers import login as provider_login
+            action = str((payload or {}).get("action") or "")
+            if action == "code":
+                status, body = provider_login.submit_code(
+                    (payload or {}).get("key"), (payload or {}).get("code"))
+            elif action == "cancel":
+                status, body = provider_login.cancel_login((payload or {}).get("key"))
+            else:
+                status, body = provider_login.login_payload((payload or {}).get("key"))
+            self.send_json(body, status=status)
+            return
+        if path == "/api/providers/uninstall":
+            if not self._gate(api=True):
+                return
+            payload = self._read_payload()
+            if payload is None:
+                return
+            from providers import setup as provider_setup
+            status, body = provider_setup.uninstall_payload((payload or {}).get("key"))
+            self.send_json(body, status=status)
+            return
+        if path == "/api/providers/delete_data":
+            if not self._gate(api=True):
+                return
+            payload = self._read_payload()
+            if payload is None:
+                return
+            from providers import local_data
+            status, body = local_data.delete((payload or {}).get("id"), (payload or {}).get("confirm"))
+            self.send_json(body, status=status)
+            return
         if path == "/api/artifacts/comments/resolve":
             from hud_server.routes.artifacts_routes import handle_post_artifact_comment_resolve
             payload = self._read_payload()
@@ -2660,7 +2789,13 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
             link = "subway://pair?" + urllib.parse.urlencode({
                 "sid": info.get("sid") or "", "pk": info.get("x25519_pub") or "",
                 "relay": info.get("url"), "code": minted["code"]})
-            self.send_json({"link": link, "expires_at": minted["expires_at"]})
+            short_code = ""
+            try:
+                from network import lan_discovery
+                short_code = lan_discovery.register_short_code(str(info.get("url") or ""), link, ttl_s=300)
+            except Exception:
+                short_code = ""
+            self.send_json({"link": link, "short_code": short_code, "expires_at": minted["expires_at"]})
             return
         if path.startswith("/api/mcp/proxy/"):
             # Workers authenticate with a capability token, not the HUD token (50c-5).
@@ -2696,6 +2831,25 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
                 self.send_json({"error": out}, status=400)
                 return
             self.send_json(_json.loads(out) if out.startswith("{") else {"result": out})
+            return
+
+        if path == "/api/handoff/prewarm":
+            payload = self._read_payload()
+            if payload is None:
+                return
+            chat_id = str(payload.get("chat_id") or payload.get("chat") or "").strip()
+            to_provider = str(payload.get("to_provider") or payload.get("provider") or "").strip()
+            if not chat_id or not to_provider:
+                self.send_json({"error": "chat_id and to_provider are required"}, status=400)
+                return
+            from chat import swap as _swap
+            try:
+                _swap.prewarm_swap(chat_id, to_provider,
+                                   model=str(payload.get("model") or ""),
+                                   effort=str(payload.get("effort") or ""))
+            except Exception:
+                pass
+            self.send_json({"ok": True, "warming": True})
             return
 
         if path == "/api/peer/approve/request":
@@ -2762,6 +2916,9 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
 
         from hud_server.routes.chat_routes import handle_post_chat_routes
         if handle_post_chat_routes(self, path, payload):
+            return
+        from hud_server.routes.git_routes import handle_post_git_routes
+        if handle_post_git_routes(self, path, payload):
             return
         from hud_server.routes.worker_routes import handle_post_worker_routes
         if handle_post_worker_routes(self, path, payload):
@@ -3088,12 +3245,19 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
             if pairing._normalise_scope(getattr(self, "_scope", "full")) != pairing.SCOPE_FULL:
                 self._deny(403, "pairing needs a full-access device")
                 return
-            from network import peers as peers
+            from network import peers as peers, lan_discovery
             relation = str(payload.get("relation") or "").strip().lower()
             if relation not in ("own", "partner"):
                 preset = str(payload.get("preset") or "personal")
                 relation = "own" if preset == "personal" else "partner"
-            res = peers.link_add(str(payload.get("link") or ""), payload.get("preset") or "personal", relation)
+            raw_link = str(payload.get("link") or "").strip()
+            if raw_link and not raw_link.startswith("subway://pair?") and lan_discovery.is_short_code(raw_link):
+                resolved_link, err = lan_discovery.resolve_short_code(raw_link, str(payload.get("relay") or ""))
+                if err:
+                    self.send_json({"error": err}, status=400)
+                    return
+                raw_link = resolved_link
+            res = peers.link_add(raw_link, payload.get("preset") or "personal", relation)
             self.send_json(res, status=400 if "error" in res else 200)
             return
 
@@ -3716,7 +3880,13 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
         elif path == "/api/chat_budget":
             res = _s.set_chat_budget(int(payload.get("tokens") or 0), session_id=str(payload.get("session_id") or "") or None)
         elif path == "/api/budget":
-            res = _s.set_budget(str(payload.get("scope", "")), int(payload.get("tokens") or 0))
+            res = _s.set_budget(
+                str(payload.get("scope", "")),
+                int(payload["tokens"]) if payload.get("tokens") is not None else None,
+                window=str(payload.get("window") or "5h"),
+                switch_at_pct=payload.get("switch_at_pct"),
+                account_order=payload.get("account_order"),
+            )
         elif path == "/api/settings":
             from hud_server.routes.settings_routes import handle_post_settings
             handle_post_settings(self, payload)
@@ -4473,11 +4643,7 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
             )
             return
         elif path == "/api/accounts/switch":
-            if not self._gate(api=True):
-                return
-            payload = self._read_payload()
-            if payload is None:
-                return
+            # The body was already read above; reading it again blocks until the client gives up.
             ok, info = _apply_account_switch(payload)
             if not ok:
                 self.send_json(info, status=400)

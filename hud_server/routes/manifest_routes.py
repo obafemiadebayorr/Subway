@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 from typing import Any, Dict, List
 
 import server as _s
@@ -169,6 +170,7 @@ def handle_get_manifest(self, query: Dict[str, List[str]]) -> None:
             raise ValueError("Invalid integer for 'limit'")
         if limit <= 0:
             raise ValueError("Invalid integer for 'limit'")
+        skip_meta = (query.get("skip_meta") or [""])[0] in ("1", "true")
 
         cursor_specs = []
         for canon, aliases in (("before", ("before", "before_seq")),
@@ -209,11 +211,15 @@ def handle_get_manifest(self, query: Dict[str, List[str]]) -> None:
         try:
             _manifest_path = os.path.join(str(_s.SUBWAY_DIR), "threads", thread, "manifest.jsonl")
             _manifest_exists = os.path.exists(_manifest_path)
-            _opened = SubwayHUDHandler.__dict__.get("_mf_opened") or set()
-            SubwayHUDHandler._mf_opened = _opened
+            _opened_at = SubwayHUDHandler.__dict__.get("_mf_opened_at")
+            if not isinstance(_opened_at, dict):
+                _opened_at = {}
+                SubwayHUDHandler._mf_opened_at = _opened_at
             _initial_tail_open = before is None and after is None and around is None
-            _first_open = thread not in _opened
-            _opened.add(thread)
+            _now_t = time.time()
+            _needs_catchup = (_now_t - float(_opened_at.get(thread, 0.0))) >= 5.0
+            if _needs_catchup:
+                _opened_at[thread] = _now_t
 
             if not _manifest_exists:
                 # Nothing on disk to serve yet: ingest synchronously.
@@ -224,8 +230,8 @@ def handle_get_manifest(self, query: Dict[str, List[str]]) -> None:
                     logging.getLogger(__name__).exception(
                         "Manifest first-open ingest failed for thread %s", thread
                     )
-            elif _initial_tail_open and _first_open:
-                # Serve existing tail now; catch up in background.
+            elif _initial_tail_open and _needs_catchup:
+                # Serve existing tail now; catch up any new IDE/disk rows in background.
                 threading.Thread(target=_first_open_ingest, args=(thread,), daemon=True).start()
         except Exception:
             pass
@@ -233,25 +239,37 @@ def handle_get_manifest(self, query: Dict[str, List[str]]) -> None:
         from manifest import index as manifest_index
         from manifest import state as manifest_state
 
-        events = manifest_index.page_events(
+        events, lowest_scanned = manifest_index.page_events_scanned(
             thread,
             before=before,
             after=after,
             around=around,
             limit=limit,
             base_dir=str(_s.SUBWAY_DIR),
+            skip_meta=skip_meta,
         )
         st = manifest_state.load_state(thread, base_dir=str(_s.SUBWAY_DIR))
         event_dicts = [ev.to_dict() for ev in events]
         oldest_seq = event_dicts[0]["seq"] if event_dicts else None
         newest_seq = event_dicts[-1]["seq"] if event_dicts else None
         head_seq = st.get("head_seq", 0)
+        try:
+            _seqs, _ = manifest_index._get_arrays(thread, base_dir=str(_s.SUBWAY_DIR))
+            if _seqs and _seqs[-1] > head_seq:
+                head_seq = _seqs[-1]
+        except Exception:
+            pass
+        if isinstance(newest_seq, int) and newest_seq > head_seq:
+            head_seq = newest_seq
         if not event_dicts:
             has_more = False
         elif after is not None:
             has_more = len(event_dicts) >= limit
         elif before is not None:
-            has_more = isinstance(oldest_seq, int) and oldest_seq > 1
+            if skip_meta:
+                has_more = isinstance(lowest_scanned, int) and lowest_scanned > 1
+            else:
+                has_more = isinstance(oldest_seq, int) and oldest_seq > 1
         elif around is not None:
             has_more = (isinstance(oldest_seq, int) and oldest_seq > 1) or (
                 isinstance(newest_seq, int) and isinstance(head_seq, int) and newest_seq < head_seq
@@ -264,6 +282,8 @@ def handle_get_manifest(self, query: Dict[str, List[str]]) -> None:
             event_dicts = [e for e in event_dicts if _peer_event_ok(e, pm == "decisions")]
         page_seqs = [e["seq"] for e in event_dicts if isinstance(e.get("seq"), int)]
         min_seq = min(page_seqs) if page_seqs else None
+        if skip_meta and isinstance(lowest_scanned, int):
+            min_seq = lowest_scanned
         max_seq = max(page_seqs) if page_seqs else None
         cut_pub = None
         try:

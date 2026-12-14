@@ -51,7 +51,9 @@ def get_stall_timeout(meta: Dict[str, Any]) -> float:
     """Configurable provider stall timeout (default 300s for Copilot/Antigravity, 120s otherwise)."""
     cfg = _s._load_json("config.json")
     # pi's json mode prints nothing between message_start and message_end, so a long first turn looks idle.
-    default_timeout = 300.0 if meta.get("provider") in ("copilot", "antigravity", "pi") else _s.DEFAULT_STALL_TIMEOUT
+    # pi's own request timeout is 300 s; stalling at the same moment killed workers right as pi retried.
+    default_timeout = 360.0 if meta.get("provider") == "pi" else (
+        300.0 if meta.get("provider") in ("copilot", "antigravity") else _s.DEFAULT_STALL_TIMEOUT)
     val = (
         meta.get("stall_timeout")
         or os.environ.get("SUBWAY_STALL_TIMEOUT")

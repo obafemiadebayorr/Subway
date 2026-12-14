@@ -78,7 +78,14 @@ DETECTED_CHAT_SOURCES: Tuple[str, ...] = (
     "copilot",
     "pi",
     "cursor",
+    "grok",
+    "vibe",
+    "kimi",
+    "qwen",
+    "kiro",
+    "codex",
     "devin",
+    "freemilk",
     "siri",
 )
 
@@ -101,6 +108,13 @@ _CHAT_LISTERS: Dict[str, Callable[[bool], List[Dict[str, Any]]]] = {
     "copilot": lambda include_subagents=False: _s.copilot_list(include_subagents),
     "pi": lambda include_subagents=False: getattr(_s, "pi_list", lambda _inc=False: [])(include_subagents),
     "cursor": lambda include_subagents=False: getattr(_s, "cursor_list", lambda _inc=False: [])(include_subagents),
+    "grok": lambda include_subagents=False: getattr(_s, "grok_list", lambda _inc=False: __import__("chat_readers.grok", fromlist=["grok_list"]).grok_list(_inc))(include_subagents),
+    "vibe": lambda include_subagents=False: getattr(_s, "vibe_list", lambda _inc=False: __import__("chat_readers.vibe", fromlist=["vibe_list"]).vibe_list(_inc))(include_subagents),
+    "kimi": lambda include_subagents=False: getattr(_s, "kimi_list", lambda _inc=False: __import__("chat_readers.kimi", fromlist=["kimi_list"]).kimi_list(_inc))(include_subagents),
+    "qwen": lambda include_subagents=False: getattr(_s, "qwen_list", lambda _inc=False: __import__("chat_readers.qwen", fromlist=["qwen_list"]).qwen_list(_inc))(include_subagents),
+    "freemilk": lambda include_subagents=False: __import__("chat_readers.freemilk", fromlist=["freemilk_list"]).freemilk_list(include_subagents),
+    "kiro": lambda include_subagents=False: getattr(_s, "kiro_list", lambda _inc=False: __import__("chat_readers.kiro", fromlist=["kiro_list"]).kiro_list(_inc))(include_subagents),
+    "codex": lambda include_subagents=False: getattr(_s, "codex_list", lambda _inc=False: [])(include_subagents),
     "devin": lambda include_subagents=False: getattr(_s, "devin_list", lambda _inc=False: [])(include_subagents),
     # server does not re-export the Siri lister; call the reader module itself
     "siri": lambda include_subagents=False: __import__("chat_readers.siri", fromlist=["list_siri_chats"]).list_siri_chats(include_subagents),
@@ -133,6 +147,16 @@ def all_chats(source: str = "all", include_subagents: bool = False) -> List[Dict
             lister = _CHAT_LISTERS.get(src)
             if lister:
                 chats.extend(lister(include_subagents))
+    # cursor_list also surfaces grok sessions, so dedupe by (source, id).
+    _seen_chats: Set[Tuple[str, str]] = set()
+    _deduped: List[Dict[str, Any]] = []
+    for _c in chats:
+        _key = (str(_c.get("source") or ""), str(_c.get("id") or ""))
+        if _key in _seen_chats:
+            continue
+        _seen_chats.add(_key)
+        _deduped.append(_c)
+    chats = _deduped
     if not include_subagents:
         from chat_readers.antigravity import _thread_conversations  # Spun threads are chats, not hidden worker runs.
         worker_sessions = set(_s._worker_chat_session_ids()) - _thread_conversations()
@@ -235,19 +259,30 @@ def resolve(ident: str, source: str = "all", project: str = "", strict: bool = F
                   "deep-latest": "pi", "deep": "pi", "deepai-latest": "pi", "deepai": "pi",
                   "pi-latest": "pi", "pi": "pi",
                   "cursor-latest": "cursor", "cursor": "cursor",
-                  "devin-latest": "devin", "devin": "devin"}
+                  "grok-latest": "grok", "grok": "grok",
+                  "vibe-latest": "vibe", "vibe": "vibe",
+                  "kimi-latest": "kimi", "kimi": "kimi",
+                  "qwen-latest": "qwen", "qwen": "qwen",
+                  "kiro-latest": "kiro", "kiro": "kiro",
+                  "codex-latest": "codex", "codex": "codex",
+                  "devin-latest": "devin", "devin": "devin",
+                  "freemilk-latest": "freemilk", "freemilk": "freemilk"}
     if clean_alias in latest_for:
-        hit = _s._newest([c for c in boardable if c.get("source") == latest_for[clean_alias]])
+        _target_src = latest_for[clean_alias]
+        # @cursor also finds Grok Build chats (Cursor's successor, surfaced by cursor_list).
+        _pool_srcs = ("cursor", "grok") if _target_src == "cursor" else (_target_src,)
+        hit = _s._newest([c for c in boardable if c.get("source") in _pool_srcs])
         if hit:
             return hit
 
     # 3. Dynamic Workspace Heads & Topic Slugs (<agent>-<target>)
-    m = re.match(r"^(agy|gemini|claude|opencode|copilot|deep|deepai|pi|cursor|devin)-([a-z0-9_.-]+)$", clean_alias)
+    m = re.match(r"^(agy|gemini|claude|opencode|copilot|deep|deepai|pi|cursor|grok|vibe|kimi|qwen|kiro|devin|codex|freemilk)-([a-z0-9_.-]+)$", clean_alias)
     if m:
         agent_prefix, rest = m.group(1), m.group(2)
         src = {"agy": "antigravity", "gemini": "antigravity",
                "deep": "pi", "deepai": "pi"}.get(agent_prefix, agent_prefix)
-        agent_chats = [c for c in boardable if c.get("source") == src]
+        _pool_srcs = ("cursor", "grok") if src == "cursor" else (src,)
+        agent_chats = [c for c in boardable if c.get("source") in _pool_srcs]
 
         # 3a. Workspace head: exact folder name first, then a partial folder name.
         exact = [c for c in agent_chats if rest in _s._project_names(c.get("project"))]
@@ -301,6 +336,50 @@ def resolve(ident: str, source: str = "all", project: str = "", strict: bool = F
         listing = "\n".join(f"- {c['source']} {c['id'][:8]} {c.get('title')}" for c in hits[:10])
         raise ValueError(f"'{ident}' is ambiguous; specify more characters:\n{listing}")
     return hits[0]
+
+
+def _is_claude_app(path: str) -> bool:
+    """The Claude desktop app's main process (its chat hosts MCP servers itself), not the claude CLI."""
+    p = (path or "").replace("\\", "/")
+    return p.endswith("/Claude.app/Contents/MacOS/Claude") or "/anthropicclaude/" in p.lower()
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _claude_app_self(opens: Optional[Dict[int, Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """Who is calling through the Claude desktop app's shared MCP process.
+
+    The app runs one MCP process for all its chats and says nothing about which chat calls.
+    Its Code chats each run a claude CLI that writes ~/.claude/sessions/<pid>.json with
+    entrypoint "claude-desktop" and a busy/idle status: the chat making a tool call is mid-turn
+    (busy), so the busy one, then the most recently updated, is the caller. Plain app chats keep
+    no local record, so with no live Code chat the app as a whole stays the identity.
+    """
+    best = None
+    for pid, d in (opens or {}).items():
+        if not isinstance(d, dict) or d.get("entrypoint") != "claude-desktop" or not d.get("sessionId"):
+            continue
+        if not _pid_alive(int(pid or 0)):
+            continue
+        rank = (1 if str(d.get("status") or "") == "busy" else 0, float(d.get("updatedAt") or 0))
+        if best is None or rank > best[0]:
+            best = (rank, d)
+    if best:
+        d = best[1]
+        return {"source": "claude", "id": d.get("sessionId"), "tab_name": d.get("name"),
+                "cwd": d.get("cwd") or "", "via_app": True}
+    return {"source": "claude-app", "id": "claude-app", "tab_name": "Claude app", "synthetic": True,
+            "via_app": True}
 
 
 def _detect_self_uncached() -> Optional[Dict[str, Any]]:
@@ -368,6 +447,8 @@ def _detect_self_uncached() -> Optional[Dict[str, Any]]:
                 return {"source": "opencode", "id": f"opencode-{pid}", "tab_name": None, "synthetic": True}
             if name == "agy" or name.startswith("antigravity"):
                 return {"source": "antigravity", "id": f"agy-{pid}", "tab_name": None, "synthetic": True}
+            if _is_claude_app(cl.split('" ')[0].replace('"', '')):
+                return _claude_app_self(opens)
             if name.startswith("copilot"):
                 session_id = _s._copilot_current_session()
                 return {"source": "copilot", "id": session_id or f"copilot-{pid}",
@@ -399,6 +480,8 @@ def _detect_self_uncached() -> Optional[Dict[str, Any]]:
             if best_cid:
                 return {"source": "antigravity", "id": best_cid, "tab_name": None}
             return {"source": "antigravity", "id": f"agy-{pid}", "tab_name": None, "synthetic": True}
+        if _is_claude_app(comm.strip()):
+            return _claude_app_self(opens)
         if name.startswith("copilot"):
             session_id = _s._copilot_current_session()
             return {"source": "copilot", "id": session_id or f"copilot-{pid}",
@@ -523,7 +606,7 @@ def detect_self() -> Optional[Dict[str, Any]]:
         key = (_ppid(), tuple(sorted((c.get("env") or {}).items())))
         now = time.time()
         hit = _caller_self_cache.get(key)
-        if hit is None or now - hit[0] > _s._SELF_TTL:
+        if hit is None or now - hit[0] > _s._SELF_TTL or (hit[1] or {}).get("via_app"):
             if len(_caller_self_cache) > 256:
                 _caller_self_cache.clear()
             hit = (now, _s._detect_self_uncached())
@@ -542,7 +625,8 @@ def detect_self() -> Optional[Dict[str, Any]]:
         _s._self_cache = (now, _s._detect_self_uncached())
     elif not worker and _s._self_cache[1] and _s._self_cache[1].get("source") == "worker":
         _s._self_cache = (now, _s._detect_self_uncached())
-    elif now - _s._self_cache[0] > _s._SELF_TTL:
+    elif now - _s._self_cache[0] > _s._SELF_TTL or (_s._self_cache[1] or {}).get("via_app"):
+        # One Claude app process serves all its chats: who is calling changes from call to call.
         _s._self_cache = (now, _s._detect_self_uncached())
     return _s._self_cache[1]
 
@@ -622,6 +706,27 @@ def _get_last_entry_preview(chat: Dict[str, Any]) -> str:
         elif src == "cursor":
             import chat_readers.cursor as _cr_cursor
             data = _cr_cursor.cursor_read(cid)
+        elif src == "grok":
+            import chat_readers.grok as _cr_grok
+            data = _cr_grok.grok_read(cid)
+        elif src == "vibe":
+            import chat_readers.vibe as _cr_vibe
+            data = _cr_vibe.vibe_read(cid)
+        elif src == "kimi":
+            import chat_readers.kimi as _cr_kimi
+            data = _cr_kimi.kimi_read(cid)
+        elif src == "qwen":
+            import chat_readers.qwen as _cr_qwen
+            data = _cr_qwen.qwen_read(cid)
+        elif src == "kiro":
+            import chat_readers.kiro as _cr_kiro
+            data = _cr_kiro.kiro_read(cid)
+        elif src == "freemilk":
+            import chat_readers.freemilk as _cr_freemilk
+            data = _cr_freemilk.freemilk_read(cid)
+        elif src == "codex":
+            import chat_readers.codex as _cr_codex
+            data = _cr_codex.codex_read(cid)
         elif src == "devin":
             import chat_readers.devin as _cr_devin
             data = _cr_devin.devin_read(cid)

@@ -53,6 +53,20 @@ def _persist_acp_capabilities(provider: Any, capabilities: Dict[str, Any]) -> st
     return path
 
 
+def _is_plan_meta(meta: Dict[str, Any]) -> bool:
+    return str(meta.get("work_mode") or "").strip().lower() in ("plan", "explore")
+
+
+def first_prompt_text(meta: Dict[str, Any]) -> str:
+    """The worker's first ACP prompt. Plan/explore workers get the plan-only prefix: an ACP agent
+    takes no CLI mode flag (`opencode acp` rejects --agent), so the brief itself says read-only."""
+    from core.mode_flags import PLAN_PREFIX
+    text = str(meta.get("prompt") or "")
+    if _is_plan_meta(meta) and not text.startswith(PLAN_PREFIX):
+        text = PLAN_PREFIX + text
+    return text
+
+
 def set_acp_mode(
     send_rpc: Callable[[Dict[str, Any]], None],
     session_id: str,
@@ -525,7 +539,12 @@ def _pump_opencode(
                 with contextlib.suppress(Exception):
                     _persist_acp_capabilities(meta.get("provider"), acp_caps)
 
-                requested_mode = meta.get("mode") or meta.get("acp_mode")
+                requested_mode = meta.get("acp_mode")
+                if not requested_mode and str(meta.get("mode") or "") not in ("", "standard", "god"):
+                    requested_mode = meta.get("mode")  # "standard"/"god" are Subway's own modes, not ACP modes
+                if (not requested_mode and _is_plan_meta(meta)
+                        and "plan" in {str(m.get("id") or m.get("modeId") or "") for m in (acp_caps.get("availableModes") or []) if isinstance(m, dict)}):
+                    requested_mode = "plan"  # use the agent's native plan mode when it advertises one
                 if requested_mode and session_id:
                     mode_res = set_acp_mode(
                         send_rpc,
@@ -561,7 +580,7 @@ def _pump_opencode(
                     msg_counter += 1
                     prompt_id = msg_counter
                     send_rpc({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
-                              "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": meta.get("prompt", "")}]}})
+                              "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": first_prompt_text(meta)}]}})
                 continue
 
             if is_reply and msg_id == curr_config_id and curr_config_id is not None:
@@ -591,7 +610,7 @@ def _pump_opencode(
                     msg_counter += 1
                     prompt_id = msg_counter
                     send_rpc({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
-                              "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": meta.get("prompt", "")}]}})
+                              "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": first_prompt_text(meta)}]}})
                 continue
 
             if is_reply and prompt_id is not None and msg_id == prompt_id:

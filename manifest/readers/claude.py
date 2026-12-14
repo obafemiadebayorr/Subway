@@ -10,10 +10,24 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from manifest.blobs import put_blob
 from manifest.envelope import make_envelope, ManifestEvent
+from manifest.readers import is_transplanted
 
 
 PROVIDER_ID = Path(__file__).stem
 READER_VERSION = 1
+
+# Claude Code transcript bookkeeping lines. They carry no conversation content
+# and used to arrive as hidden meta events (a large slice of every thread).
+_BOOKKEEPING_TYPES = frozenset({
+    "attachment",
+    "data-flow-records",
+    "api-request",
+    "api-request-route",
+    "api-request-blob",
+    "last-prompt",
+    "pr-link",
+    "frame-link",
+})
 
 
 def _parse_ts(ts: Any) -> float | None:
@@ -88,8 +102,21 @@ def record_to_events(
     line_index: int = 0,
 ) -> list[ManifestEvent]:
     events: list[ManifestEvent] = []
+    if is_transplanted(record):
+        return events
     rec = dict(record)
     rec_type = rec.get("type")
+    # Resolve a real attachment (base64/bytes) before dropping bookkeeping: an
+    # attachment record that carries payload must still surface as an attachment.
+    att_blk: dict[str, Any] | None = None
+    if rec_type == "attachment" and isinstance(rec.get("attachment"), Mapping):
+        _a = rec["attachment"]
+        att_blk = _attachment_from_source(
+            thread, str(_a.get("type") or "file"),
+            _a.get("source") or _a, _a.get("name") or _a.get("filename"),
+        )
+    if str(record.get("type") or "") in _BOOKKEEPING_TYPES and att_blk is None:
+        return events
     uuid_val = rec.get("uuid") or f"line-{line_index}"
     msg = rec.get("message") or {}
     if not isinstance(msg, Mapping):
@@ -210,10 +237,7 @@ def record_to_events(
         ))
         return events
 
-    blk = None
-    if rec_type == "attachment" and isinstance(rec.get("attachment"), Mapping):
-        a = rec["attachment"]
-        blk = _attachment_from_source(thread, str(a.get("type") or "file"), a.get("source") or a, a.get("name") or a.get("filename"))
+    blk = att_blk
     if blk is None:
         # bookkeeping / non-message record: hidden meta, never inline raw payload
         blk = _meta_block(rec)

@@ -20,6 +20,7 @@ import time
 from typing import Callable, List, Optional
 
 from core import subway_home
+from system.binary_discovery import node_bin
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(_REPO, "bin", "subway-tunnel.mjs")
@@ -108,7 +109,7 @@ def start(port: int, cfg: dict, log: Callable[[str], None]) -> bool:
     with _lock:
         if _started or not enabled(cfg):
             return False
-        node = shutil.which("node")
+        node = node_bin()
         if not node or not os.path.exists(SCRIPT) or not relay_url():
             return False
         _started = True

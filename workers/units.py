@@ -161,16 +161,16 @@ def summary(manifest: Dict[str, Any]) -> str:
     return text if len(text) <= SUMMARY_CHARS else text[:SUMMARY_CHARS - 1] + "…"
 
 
-def unit_meta(clean: List[Dict[str, Any]], index: int, cwd: str) -> Dict[str, Any]:
+def unit_meta(clean: List[Dict[str, Any]], index: int, cwd: str, context: str = "") -> Dict[str, Any]:
     return {"index": index, "cwd": cwd, "title": clean[index]["title"], "verify": clean[index]["verify"],
-            "brief": clean[index]["prompt"],
+            "brief": clean[index]["prompt"], "context": context,
             "total": len(clean), "after": clean[index].get("after", "success"),
             "chain_id": units_hash(clean)[:12]}
 
 
 def unit_prompt(cwd: str, index: int, clean: Optional[List[Dict[str, Any]]] = None,
                 pinned_verify: Optional[str] = None, pinned_brief: Optional[str] = None,
-                chain_id: str = "") -> str:
+                chain_id: str = "", context: Optional[str] = None) -> str:
     """Manifest summary + this unit's brief. Built when the unit starts so the statuses are current.
 
     F6: verify/brief pinned at spin time (unit_meta/chain_steps) override the manifest file when
@@ -189,8 +189,14 @@ def unit_prompt(cwd: str, index: int, clean: Optional[List[Dict[str, Any]]] = No
     verify = (clean[index]["verify"] if clean else
               (pinned_verify if pinned_verify is not None else (manifest.get("verifies") or [""] * (index + 1))[index]))
     n = len(manifest["units"])
+    # The spin's own prompt is the brief every unit shares (API facts, standing rules): without it a
+    # unit only sees its own paragraph and has to rediscover the rest by reading.
+    shared = str(context if context is not None else (manifest.get("context") or "")).strip()
     lines = [f"UNITS (you are unit {index + 1} of {n}; earlier units are finished and committed):",
-             summary(manifest), "",
+             summary(manifest), ""]
+    if shared:
+        lines += ["SHARED BRIEF (applies to every unit):", shared, ""]
+    lines += [
              f"Do ONLY unit {index + 1}: {entry['title']}", brief]
     if verify:
         lines += ["", f"Verify (must exit 0): {verify}"]
@@ -200,7 +206,7 @@ def unit_prompt(cwd: str, index: int, clean: Optional[List[Dict[str, Any]]] = No
     return "\n".join(lines)
 
 
-def chain_steps(clean: List[Dict[str, Any]], start: int, cwd: str) -> List[Dict[str, Any]]:
+def chain_steps(clean: List[Dict[str, Any]], start: int, cwd: str, context: str = "") -> List[Dict[str, Any]]:
     """Nested follow-up steps for units start+1 .. end, for the `then` machinery."""
     nested: List[Dict[str, Any]] = []
     for i in range(len(clean) - 1, start, -1):
@@ -210,12 +216,12 @@ def chain_steps(clean: List[Dict[str, Any]], start: int, cwd: str) -> List[Dict[
             "provider": "auto", "model": "", "include": "report",
             "when": "always" if clean[i].get("after") == "any" else "completed",
             "other_provider": False, "max_tokens": 0, "verdict": False,
-            "unit": unit_meta(clean, i, cwd), "code": list(clean[i]["code"]), "then": nested,
+            "unit": unit_meta(clean, i, cwd, context), "code": list(clean[i]["code"]), "then": nested,
         }]
     return nested
 
 
-def plan(units: Any, cwd: str, max_tool_calls: int = 0) -> Tuple[Optional[Dict[str, Any]], str]:
+def plan(units: Any, cwd: str, max_tool_calls: int = 0, context: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
     """Validate, write or resume the manifest. Returns (plan, error).
     plan = {"done_all": bool, "start": int, "role": str, "prompt": str, "code": [...], "steps": [...], "unit": {...}}"""
     clean, err = validate_units(units)
@@ -245,13 +251,14 @@ def plan(units: Any, cwd: str, max_tool_calls: int = 0) -> Tuple[Optional[Dict[s
         manifest["chain_id"] = chain_id
         manifest["briefs"] = [u["prompt"] for u in clean]
         manifest["verifies"] = [u["verify"] for u in clean]
+        manifest["context"] = str(context or "").strip()
         save_manifest(cwd, manifest, chain_id)
     start = next((i for i, e in enumerate(manifest["units"]) if e["status"] != DONE), None)
     if start is None:
         return {"done_all": True, "start": len(clean), "summary": summary(manifest)}, ""
     return {"done_all": False, "start": start, "role": f"Unit {start + 1}: {clean[start]['title']}"[:60],
-            "prompt": unit_prompt(cwd, start, clean, chain_id=chain_id), "code": list(clean[start]["code"]),
-            "steps": chain_steps(clean, start, cwd), "unit": unit_meta(clean, start, cwd)}, ""
+            "prompt": unit_prompt(cwd, start, clean, chain_id=chain_id, context=context), "code": list(clean[start]["code"]),
+            "steps": chain_steps(clean, start, cwd, context), "unit": unit_meta(clean, start, cwd, context)}, ""
 
 
 def call_pool_remaining(manifest: Optional[Dict[str, Any]]) -> int:

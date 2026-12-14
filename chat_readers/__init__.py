@@ -169,6 +169,42 @@ from .cursor import (
     cursor_read_segments,
 )
 
+from .grok import (
+    grok_list,
+    grok_read,
+    grok_read_segments,
+)
+
+from .vibe import (
+    vibe_list,
+    vibe_read,
+    vibe_read_segments,
+)
+
+from .kimi import (
+    kimi_list,
+    kimi_read,
+    kimi_read_segments,
+)
+
+from .qwen import (
+    qwen_list,
+    qwen_read,
+    qwen_read_segments,
+)
+
+from .kiro import (
+    kiro_list,
+    kiro_read,
+    kiro_read_segments,
+)
+
+from .codex import (
+    codex_list,
+    codex_read,
+    codex_read_segments,
+)
+
 from .devin import (
     _devin_dir,
     devin_list,
@@ -285,6 +321,24 @@ __all__ = [
     'cursor_list',
     'cursor_read',
     'cursor_read_segments',
+    'grok_list',
+    'grok_read',
+    'grok_read_segments',
+    'vibe_list',
+    'vibe_read',
+    'vibe_read_segments',
+    'kimi_list',
+    'kimi_read',
+    'kimi_read_segments',
+    'qwen_list',
+    'qwen_read',
+    'qwen_read_segments',
+    'kiro_list',
+    'kiro_read',
+    'kiro_read_segments',
+    'codex_list',
+    'codex_read',
+    'codex_read_segments',
     '_devin_dir',
     'devin_list',
     'devin_read',

@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from typing import Any
 
 MARKER_NAME = "live-fed.json"
+LIVE_TTL_S = 15.0
 
 _RUN_STARTED = time.time()
 _LOCK = threading.Lock()
@@ -104,11 +105,10 @@ def is_live_fed(thread: str, *, base_dir: str | None = None, since: float | None
             ts = os.path.getmtime(path)
         except OSError:
             return False
-    threshold = _RUN_STARTED if since is None else since
-    try:
-        return ts >= float(threshold)
-    except (TypeError, ValueError):
-        return False
+    if since is not None:
+        return ts >= float(since)
+    now = time.time()
+    return ts >= float(_RUN_STARTED) and (now - ts) <= LIVE_TTL_S
 
 
 __all__ = ["MARKER_NAME", "mark_live_fed", "is_live_fed", "marker_path"]
