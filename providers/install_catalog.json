@@ -256,6 +256,17 @@
       "app_dirs": [
         "Claude",
         "AnthropicClaude"
+      ],
+      "bundles": [
+        "~/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude",
+        "~/.vscode-insiders/extensions/anthropic.claude-code-*/resources/native-binary/claude",
+        "~/.antigravity-ide/extensions/anthropic.claude-code-*/resources/native-binary/claude",
+        "~/.cursor/extensions/anthropic.claude-code-*/resources/native-binary/claude",
+        "~/.windsurf/extensions/anthropic.claude-code-*/resources/native-binary/claude",
+        "~/.vscode-server/extensions/anthropic.claude-code-*/resources/native-binary/claude",
+        "~/.vscode-server-insiders/extensions/anthropic.claude-code-*/resources/native-binary/claude",
+        "~/.cursor-server/extensions/anthropic.claude-code-*/resources/native-binary/claude",
+        "~/.windsurf-server/extensions/anthropic.claude-code-*/resources/native-binary/claude"
       ]
     },
     {

@@ -303,9 +303,9 @@ function renderGit(){const i=git.info;gitBar.hidden=!git.dir;if(!git.dir)return;
   gitBranchBtn.replaceChildren(ico("git-branch"),h("span",{},i.branch),i.ahead?h("span",{class:"cmp-git-ahead",title:`${i.ahead} commit${i.ahead===1?"":"s"} not pushed`},`↑${i.ahead}`):null);
   const c=i.changes||{};gitChanges.replaceChildren(...(c.files?[h("span",{class:"cmp-git-add"},`+${c.added}`),h("span",{class:"cmp-git-del"},`−${c.removed}`)]:[h("span",{},"No changes")]));}
 function gitSwitch(ref){git.busy=true;gitPost("/api/git/switch",{ref}).then(r=>{git.busy=false;if(r.moved_to){toast(`${ref} is open in a worktree at ${r.moved_to}`);return;}git.info=r;renderGit();toast(`Switched to ${r.branch}`);}).catch(e=>{git.busy=false;toast(`Couldn't switch: ${e.message}`);});}
-function gitCommit(){const msg=(window.prompt("Commit message for every change in this folder:")||"").trim();if(!msg)return;git.busy=true;
+async function gitCommit(){const msg=((await uiPrompt("Commit message for every change in this folder:",{ok:"Commit and push"}))||"").trim();if(!msg)return;git.busy=true;
   gitPost("/api/git/commit_push",{message:msg,push:true}).then(r=>{git.busy=false;git.info=r;renderGit();toast(r.pushed?`Committed ${r.commit} and pushed`:`Committed ${r.commit}; push failed: ${r.push_error}`);}).catch(e=>{git.busy=false;toast(`Couldn't commit: ${e.message}`);});}
-function gitAddScript(){const name=(window.prompt("Script name (e.g. Test):")||"").trim();if(!name)return;const command=(window.prompt(`Command for "${name}":`)||"").trim();if(!command)return;
+async function gitAddScript(){const name=((await uiPrompt("Script name (e.g. Test):",{ok:"Next"}))||"").trim();if(!name)return;const command=((await uiPrompt(`Command for "${name}":`,{ok:"Add"}))||"").trim();if(!command)return;
   gitPost("/api/project/scripts/add",{name,command}).then(r=>{git.scripts=r.scripts||[];toast(`Added ${name}`);}).catch(e=>toast(`Couldn't add: ${e.message}`));}
 function gitRun(sc){gitPost("/api/project/scripts/run",{id:sc.id}).then(r=>{git.lastRun={run:r.run,name:sc.name};toast(`Running ${sc.name}`);}).catch(e=>toast(`Couldn't run: ${e.message}`));}
 function gitShowLog(){if(!git.lastRun)return;gitJ("/api/project/script_log?run="+encodeURIComponent(git.lastRun.run)).then(r=>{resSum.textContent=`${git.lastRun.name} output`;resBody.textContent=r.log||"(no output yet)";resultEl.hidden=false;resultEl.open=true;}).catch(e=>toast(e.message));}
@@ -897,7 +897,10 @@ function renderAll(){if(state!=="closed"){pillIn.value=ta.value;const askSend=do
 function size(b){return b<1024?`${b} B`:b<1048576?`${Math.round(b/1024)} KB`:`${(b/1048576).toFixed(1)} MB`;}
 let _taCapH=0;
 function taCap(){if(!_taCapH){const cs=getComputedStyle(ta);const lh=parseFloat(cs.lineHeight)||23;const pad=parseFloat(cs.paddingTop)+parseFloat(cs.paddingBottom)||18;_taCapH=Math.ceil(pad+lh*4);}return _taCapH;}
-function autosize(){ta.style.height="56px";ta.style.height=Math.max(56,Math.min(ta.scrollHeight,taCap()))+"px";}
+/* The box grows to four lines, but never past ~22% of the window, so a short screen keeps its chat. */
+function taMin(){return parseFloat(getComputedStyle(ta).minHeight)||56;}
+function autosize(){const lo=taMin();ta.style.height=lo+"px";ta.style.height=Math.max(lo,Math.min(ta.scrollHeight,taCap(),Math.max(lo,Math.round(innerHeight*.22))))+"px";}
+addEventListener("resize",()=>{_taCapH=0;autosize();});
 function showResult(t){resSum.textContent=t.split("\n")[0];resBody.textContent=t;resultEl.hidden=false;}
 
 /* ---------- send (demo) ---------- */

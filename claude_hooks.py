@@ -7,7 +7,7 @@ import os
 import shlex
 import sys
 import tempfile
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def _settings_path(settings_path: Optional[str] = None) -> str:
@@ -20,10 +20,22 @@ def _wake_wait_path() -> str:
     return os.path.abspath(os.path.join(os.path.dirname(__file__), "wake_wait.py"))
 
 
+def hook_command(argv: List[str], windows: Optional[bool] = None) -> Dict[str, Any]:
+    """The command part of a Claude Code hook entry.
+
+    POSIX: one shell string. Windows: the program in "command" and its arguments in "args", so no
+    shell parses it. Claude Code runs string hooks through Git Bash and falls back to PowerShell
+    without it; PowerShell can't run a quoted path as a command, so a POSIX-quoted string fails
+    there and every tool call gets blocked."""
+    if (os.name == "nt") if windows is None else windows:
+        return {"command": argv[0], "args": list(argv[1:])}
+    return {"command": " ".join(shlex.quote(a) for a in argv)}
+
+
 def _hook_entry() -> Dict[str, Any]:
     return {
         "type": "command",
-        "command": f"{shlex.quote(sys.executable)} {shlex.quote(_wake_wait_path())}",
+        **hook_command([sys.executable, _wake_wait_path()]),
         "asyncRewake": True,
         "timeout": 86400,
         "rewakeSummary": "Subway event",
@@ -47,7 +59,7 @@ def _hook_push_entry() -> Dict[str, Any]:
     ) % root
     return {
         "type": "command",
-        "command": f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}",
+        **hook_command([sys.executable, "-c", code]),
         "timeout": 10,
     }
 
@@ -56,7 +68,38 @@ def _command_of(entry: Any) -> str:
     if not isinstance(entry, dict):
         return ""
     cmd = entry.get("command", "")
-    return cmd if isinstance(cmd, str) else ""
+    cmd = cmd if isinstance(cmd, str) else ""
+    args = entry.get("args")
+    if isinstance(args, list) and args:
+        cmd = " ".join([cmd] + [str(a) for a in args])
+    return cmd
+
+
+_SUBWAY_MARKERS = ("wake_wait.py", "manifest.hook_push", "hook_push.py", "hook-guard", "hook-prompt",
+                   "hook-precompact", "hook-session")
+
+
+def windows_hooks_broken(settings_path: Optional[str] = None, windows: Optional[bool] = None) -> bool:
+    """True on Windows when ~/.claude/settings.json still has Subway hooks in the old shell-string
+    form (see hook_command): they fail without Git Bash, so the installer must rewrite them."""
+    if not ((os.name == "nt") if windows is None else windows):
+        return False
+    try:
+        with open(_settings_path(settings_path), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return False
+    for groups in hooks.values():
+        for g in groups if isinstance(groups, list) else []:
+            inner = g.get("hooks") if isinstance(g, dict) and isinstance(g.get("hooks"), list) else [g]
+            for h in inner:
+                if (isinstance(h, dict) and "args" not in h
+                        and any(m in _command_of(h) for m in _SUBWAY_MARKERS)):
+                    return True
+    return False
 
 
 def _is_wake(entry: Any) -> bool:

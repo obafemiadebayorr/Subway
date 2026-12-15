@@ -318,7 +318,7 @@ function onClick(e) {
   if (act === "resolve") { runAction("/api/landing/resolve", { id: b.dataset.id }, "Resolver queued"); return; }
   if (act === "drop") { runAction("/api/landing/drop", { id: b.dataset.id }, "Dropped overlap"); return; }
   if (act === "merge-worker") { runAction("/api/landing/merge", { worker_id: b.dataset.wid }, "Branch merged"); return; }
-  if (act === "discard-worker") { if (confirm(`Discard unmerged branch ${b.dataset.branch || b.dataset.wid}?`)) runAction("/api/landing/discard", { worker_id: b.dataset.wid }, "Branch discarded"); return; }
+  if (act === "discard-worker") { uiConfirm(`Discard unmerged branch ${b.dataset.branch || b.dataset.wid}?`, { ok: "Discard", danger: true }).then((y) => { if (y) runAction("/api/landing/discard", { worker_id: b.dataset.wid }, "Branch discarded"); }); return; }
   if (act === "diff-working") { openDiff("working", "Working tree (uncommitted)", { working: "1" }); return; }
   if (act === "diff-conflict") { openDiff(`conflict:${b.dataset.id}`, b.dataset.label || b.dataset.id, { id: b.dataset.id }); return; }
   if (act === "diff-queue") {

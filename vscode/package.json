@@ -2,7 +2,7 @@
   "name": "usesubway",
   "displayName": "The Subway",
   "description": "Subway's HUD inside your editor: one thread across Claude Code, Codex, Cursor, Devin, Antigravity, OpenCode, Copilot, Grok and Pi, with workers, tasks and live limits.",
-  "version": "0.1.12",
+  "version": "0.1.15",
   "publisher": "singularity-robotics",
   "repository": {
     "type": "git",

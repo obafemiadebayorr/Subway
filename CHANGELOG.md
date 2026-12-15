@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.4.3 - 2026-12-15
+
+### Added
+- **Start tunnel button**: When a station isn't on the tunnel yet, Devices → Show my link and the pairing QR offer a Start tunnel button that sets up the tunnel identity and starts the connector, so nobody has to run `subway tunnel --url …` in a terminal. Missing Node.js or `tunnel_autostart: false` are explained in plain words.
+
+### Fixed
+- **"SessionStart hook could not open wake_wait.py"**: npm and editor-extension installs left `wake_wait.py` out of the package, so the Claude wake hook pointed at a missing file. It ships now, and a test checks that every top-level module is in the package.
+- **Devices card listed providers that aren't installed**: the Providers row came from the model catalog; it now lists the providers installed on that station.
+- **Crash on Python 3.13 and older**: `transplant/engine.py` used `Optional` without importing it. Python 3.14 never evaluates that annotation, so only Windows and Linux machines on older Pythons failed, with `NameError: name 'Optional' is not defined`. A new test checks every module for typing names used without an import.
+- **Claude Code on Windows without Git Bash blocked every tool after `subway install`**: Subway's Claude hooks were shell strings with POSIX quotes; Claude falls back to PowerShell when Git Bash is missing, PowerShell can't run them, and each failed hook blocked the tool. On Windows the hooks are now written as a program plus arguments (no shell), and the HUD rewrites old ones when it starts. The Antigravity guard hook uses Windows quoting too.
+- **Agents weren't connected after an editor-extension install**: the extension only starts the HUD, so Claude Code (and any agent installed later, including from Settings → Providers) never got the Subway MCP server unless `subway install` was run in a terminal. The HUD now connects agents it finds at start and after a provider install. Anything you disconnect stays disconnected, and paths left dead by an extension update are repaired. Opt out with `"auto_connect_agents": false` in config.json. Claude Code bundled inside an editor extension (or in `~/.local/bin`) is now detected, and `subway install` prints what it connected.
+- **Buttons that asked first did nothing inside the editor**: Install, Uninstall, Delete data, Stop/Reject worker, Discard branch, lane, ship and session actions, and the composer's Commit and Add script, used the browser's confirm and prompt boxes, which VS Code-style webviews block (it answers "no" at once). They now ask in an in-page dialog.
+- **Tunnel connectors no longer fight**: Only one connector runs per station identity (`tunnel/connector.json`). A second one, such as `subway tunnel` in a terminal while the HUD already runs one, or two HUDs on different ports, exits instead of knocking the first off the relay every 60 seconds ("replaced by another connector").
+- **HUD 501 "Unsupported method ('{}GET')"**: A request whose route answered without reading its body left that body on the keep-alive connection, where it was glued to the next request. Unread bodies are now drained.
+- **Fewer worker permission prompts**: Workers no longer ask once per read-only shell command when it chains steps (`ls; wc -l a | head`, `cd src && grep -n x f 2>/dev/null`, `dir /s & type a.txt`, `Get-ChildItem | Select-String x`, `bash -lc '…'`). Every step must be a plain reader, nothing may write to a file, and protected commands still ask, on macOS, Linux and Windows.
+- **Claude Code found on Windows**: Claude Code installed only as the editor extension (VS Code, Cursor, Windsurf, Antigravity), or by the native installer as `claude.exe`, now counts as installed, so it shows in the composer and can run workers. Before, a signed-in Windows machine showed only Copilot.
+- **Linked station wrongly shown offline on Windows**: Calls to a linked station read the reply in Windows' default codepage, so a reply holding a curly quote failed to decode and a live station showed as offline. Replies are read as UTF-8, and "offline" messages now say why the call failed (no Node.js, relay refused, timed out).
+- **Composer fits short screens**: On short windows (laptops, editor panes) the composer tightens its spacing, and the message box grows to at most about a fifth of the window, so the chat stays visible. The collapsed composer's restore pill no longer sits on top of the provider chips.
+- **No traceback when the browser drops a connection**: Client disconnects (WinError 10053/10054 on Windows, broken pipes elsewhere) are no longer printed as errors.
+
 ## 1.4.2 - 2026-12-14
 
 ### Added

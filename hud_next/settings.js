@@ -176,10 +176,10 @@ async function loadLeftovers(refresh){PROV.leftLoading=true;
   PROV.leftLoading=false;if(isOpen())render(false);}
 const fmtBytes=n=>{n=Number(n)||0;return n>=1e9?(n/1e9).toFixed(1)+" GB":n>=1e6?(n/1e6).toFixed(1)+" MB":n>=1e3?Math.round(n/1e3)+" KB":n+" B";};
 const tildePath=p=>String(p||"").replace(/^\/(Users|home)\/[^/]+/,"~").replace(/^[A-Za-z]:\\Users\\[^\\]+/,"~");
-function provDeleteData(id){const d=(PROV.left||[]).find(x=>x.id===id);if(!d)return;
+async function provDeleteData(id){const d=(PROV.left||[]).find(x=>x.id===id);if(!d)return;
   const ok=d.paths.filter(p=>!p.blocked);if(!ok.length)return;
   const size=fmtBytes(d.bytes)+(d.exact?"":"+");
-  if(!confirm(`Delete ${d.name}'s local data (${size})?\n\n${ok.map(p=>tildePath(p.path)).join("\n")}\n\nIts old chats will no longer be readable in Subway. This can't be undone.`))return;
+  if(!await uiConfirm(`Delete ${d.name}'s local data (${size})?\n\n${ok.map(p=>tildePath(p.path)).join("\n")}\n\nIts old chats will no longer be readable in Subway. This can't be undone.`,{ok:"Delete",danger:true}))return;
   toast.loading(`Deleting ${d.name} data…`,{id:"st-prov-deldata"});
   fetch("/api/providers/delete_data",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id,confirm:id})})
     .then(r=>r.json().catch(()=>({}))).then(b=>{
@@ -232,8 +232,8 @@ function provLoginCode(key,code){fetch("/api/providers/login",{method:"POST",hea
   .then(r=>r.json().catch(()=>({}))).then(b=>{if(!(b&&b.ok))toast.error("Code not accepted",{id:"st-prov-login",description:String((b&&(b.error||b.message))||"Try again.")});})
   .catch(()=>toast.error("Code not accepted",{id:"st-prov-login",description:"Couldn't reach the HUD."}));}
 function provLoginCancel(key){fetch("/api/providers/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"cancel",key})}).finally(()=>{if(PROV.loginSess)delete PROV.loginSess[key];render(false);});}
-function provUninstall(key,name){if(!key)return;
-  if(!confirm(`Uninstall ${name||key}? This removes the program only — settings and sign-ins are kept.`))return;
+async function provUninstall(key,name){if(!key)return;
+  if(!await uiConfirm(`Uninstall ${name||key}? This removes the program only — settings and sign-ins are kept.`,{ok:"Uninstall",danger:true}))return;
   toast.loading(`Uninstalling ${name||key}…`,{id:"st-prov-uninstall"});
   fetch("/api/providers/uninstall",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key})})
     .then(r=>r.json().catch(()=>({})).then(b=>({ok:r.ok,b}))).then(({b})=>{
@@ -722,14 +722,14 @@ function render(animate){const page=document.getElementById("page");if(state!=="
     if(e.target.closest("[data-disc-rescan]")){PROV.disc=null;loadDiscovered(true);render(false);return;}
     if(e.target.closest("[data-prov-status-refresh]")){loadProvidersPage(true);return;}
     const pinst=e.target.closest("[data-prov-install]");if(pinst){const key=pinst.dataset.provInstall||"",shown=pinst.dataset.shown||"";
-      if(!confirm(shown?`Run this command?\n\n${shown}`:`Install ${key}?`))return;
+      uiConfirm(shown?`Run this command?\n\n${shown}`:`Install ${key}?`,{ok:"Install"}).then(yes=>{if(!yes)return;
       pinst.disabled=true;const oldLabel=pinst.textContent;pinst.textContent="Installing…";
       fetch("/api/providers/install",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key})})
         .then(r=>r.json().catch(()=>({})).then(b=>({ok:r.ok,b}))).then(({b})=>{
           if(b&&b.ok===true){toast.success("Installed",{id:"st-prov-install",description:String(b.message||b.login||`${key} installed`)});loadProvidersPage(true);
-            if(Array.isArray(b.login_command)&&b.login_command.length&&confirm(`Sign in to ${key} now?`))provLogin(key,(b.login_command||[]).join(" "));}
+            if(Array.isArray(b.login_command)&&b.login_command.length)uiConfirm(`Sign in to ${key} now?`,{ok:"Sign in"}).then(y=>{if(y)provLogin(key,(b.login_command||[]).join(" "));});}
           else{toast.error("Install failed",{id:"st-prov-install",description:String((b&&(b.message||b.error))||"Install failed.")});pinst.disabled=false;pinst.textContent=oldLabel;render(false);}})
-        .catch(()=>{toast.error("Install failed",{id:"st-prov-install",description:"Couldn't reach the HUD."});pinst.disabled=false;pinst.textContent=oldLabel;});return;}
+        .catch(()=>{toast.error("Install failed",{id:"st-prov-install",description:"Couldn't reach the HUD."});pinst.disabled=false;pinst.textContent=oldLabel;});});return;}
     const plogin=e.target.closest("[data-prov-login]");if(plogin){provLogin(plogin.dataset.provLogin||"",plogin.dataset.cmd||"");return;}
     const pcode=e.target.closest("[data-prov-code-go]");if(pcode){const inp=host.querySelector(`[data-prov-code="${pcode.dataset.provCodeGo}"]`);provLoginCode(pcode.dataset.provCodeGo||"",inp?inp.value:"");return;}
     const pcancel=e.target.closest("[data-prov-login-cancel]");if(pcancel){provLoginCancel(pcancel.dataset.provLoginCancel||"");return;}

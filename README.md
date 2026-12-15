@@ -172,9 +172,9 @@ After updating Subway, reconnect it in your chat (`/mcp`).
 
 ---
 
-## What's new in 1.4.2
+## What's new in 1.4.3
 
-A catalog-driven provider registry (install, uninstall and sign in from the HUD), new providers (Grok Build, the Antigravity CLI, DevEco Code and read-only FreeMilk), a Claude desktop app install target, a git bar and voice notes in the composer, short pairing codes, and a 100x faster provider swap. See the [changelog](CHANGELOG.md).
+Windows and editor-extension fixes: Claude Code gets the Subway MCP server without a terminal, Claude hooks no longer need Git Bash, ask-first buttons work inside the editor, a Start tunnel button, one tunnel connector per station, and fewer worker permission prompts. See the [changelog](CHANGELOG.md).
 
 ---
 

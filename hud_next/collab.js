@@ -737,17 +737,17 @@ function onClick(e) {
   if (b.dataset.pane) { ui.pane = b.dataset.pane; render(); return; }
   const act = b.dataset.act;
   if (act === "copy") { try { navigator.clipboard?.writeText(S.session?.code || ""); toast("Code copied"); } catch (_) {} }
-  else if (act === "end") { if (confirm("End this session for everyone?")) post("/api/collab/end", {}, "Session ended"); }
-  else if (act === "uncouple") { if (confirm("Leave this session?")) post("/api/collab/leave", {}, "Left the session"); }
-  else if (act === "master") { if (confirm("Hand the master role to this station?")) post("/api/collab/master", { master_device: b.dataset.dev }, "Master changed"); }
+  else if (act === "end") { uiConfirm("End this session for everyone?").then((y) => { if (y) post("/api/collab/end", {}, "Session ended"); }); }
+  else if (act === "uncouple") { uiConfirm("Leave this session?").then((y) => { if (y) post("/api/collab/leave", {}, "Left the session"); }); }
+  else if (act === "master") { uiConfirm("Hand the master role to this station?").then((y) => { if (y) post("/api/collab/master", { master_device: b.dataset.dev }, "Master changed"); }); }
   else if (act === "pen-handover") { document.dispatchEvent(new CustomEvent("pen:state", { detail: { heldElsewhere: true, holder: b.dataset.dev || null } })); post("/api/collab/pen", { holder: b.dataset.dev }, "Pen handed over"); }
   else if (act === "pen-acquire") { document.dispatchEvent(new CustomEvent("pen:acquired")); }
   else if (act === "approve") post("/api/remote_workers/approve", { ref: b.dataset.id }, "Approved");
-  else if (act === "reject") { if (confirm("Reject this request?")) post("/api/remote_workers/reject", { ref: b.dataset.id }, "Rejected"); }
-  else if (act === "land") { if (confirm("Land this patch into your checkout?")) post("/api/remote_workers/land", { id: b.dataset.id }, "Landed"); }
+  else if (act === "reject") { uiConfirm("Reject this request?").then((y) => { if (y) post("/api/remote_workers/reject", { ref: b.dataset.id }, "Rejected"); }); }
+  else if (act === "land") { uiConfirm("Land this patch into your checkout?").then((y) => { if (y) post("/api/remote_workers/land", { id: b.dataset.id }, "Landed"); }); }
   else if (act === "lapprove") post("/api/approve_worker", { id: b.dataset.id }, "Approved");
-  else if (act === "lreject" && REJ) { if (confirm("Reject this request?")) post(REJ, { id: b.dataset.id }, "Rejected"); }
-  else if (act === "remove") { if (confirm("Remove this station from the session?")) post("/api/collab/remove", { device_id: b.dataset.dev }, "Removed"); }
+  else if (act === "lreject" && REJ) { uiConfirm("Reject this request?").then((y) => { if (y) post(REJ, { id: b.dataset.id }, "Rejected"); }); }
+  else if (act === "remove") { uiConfirm("Remove this station from the session?").then((y) => { if (y) post("/api/collab/remove", { device_id: b.dataset.dev }, "Removed"); }); }
   else if (b.dataset.preset) post("/api/peers/grants", { peer_id: b.dataset.gpeer, grants: b.dataset.preset }, "Preset: " + b.dataset.preset);
   else if (b.dataset.unlink) {
     if (b.dataset.armed === "1") { post("/api/peer/unlink", { peer_id: b.dataset.unlink }, "Unlinked"); }

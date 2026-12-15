@@ -733,7 +733,7 @@ async function act(slot, a, id) {
     return;
   }
   const call = { stop: ["/api/stop_worker", `Stop ${w.role || id}?`, "Stopped"], approve: ["/api/approve_worker", "", "Approved"], reject: ["/api/reject_worker", `Reject ${w.role || id}?`, "Rejected"], remediate: ["/api/worker_remediate", "", "Fix queued"], verify: ["/api/verify", "", "Verification requested"] }[a];
-  if (!call || (call[1] && !confirm(call[1]))) return;
+  if (!call || (call[1] && !(await uiConfirm(call[1], { danger: true })))) return;
   // Optimistic: the ticket and toast change on click; the server result reconciles (or reverts) after.
   const prev = { status: w.status, archived: w.archived };
   const next = { approve: { status: "running" }, stop: { status: "stopped" }, reject: { status: "rejected" }, archive: { archived: true }, unarchive: { archived: false } }[a];

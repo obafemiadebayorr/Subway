@@ -405,6 +405,24 @@ def _remove_toml_subway(config_path: str, label: str) -> bool:
     return True
 
 
+def _claude_bundled_binary() -> str:
+    """Claude Code that is not on PATH: the copy inside an editor's Claude Code extension, or the
+    native installer's ~/.local/bin/claude(.exe)."""
+    home = _user_home()
+    native = [os.path.join(home, ".local", "bin", n) for n in ("claude.exe", "claude")]
+    for p in native:
+        if os.path.isfile(p):
+            return p
+    found = []
+    for ide in (".vscode", ".vscode-insiders", ".antigravity-ide", ".cursor", ".windsurf",
+                        ".vscode-server", ".vscode-server-insiders", ".cursor-server", ".windsurf-server"):
+        for p in glob.glob(os.path.join(home, ide, "extensions", "anthropic.claude-code-*",
+                                        "resources", "native-binary", "claude*")):
+            if os.path.basename(p).lower() in ("claude", "claude.exe") and os.path.isfile(p):
+                found.append(p)
+    return max(found, key=os.path.getmtime) if found else ""
+
+
 def detect_environments() -> Dict[str, Dict[str, Any]]:
     """Probes system to see which supported coding agent environments exist."""
     c_config = os.path.expanduser("~/.claude.json")
@@ -412,9 +430,13 @@ def detect_environments() -> Dict[str, Dict[str, Any]]:
     c_projects = os.path.expanduser("~/.claude/projects")
     claude_detected = False
     claude_evidence = ""
+    c_bundled = "" if c_bin else _claude_bundled_binary()
     if c_bin:
         claude_detected = True
         claude_evidence = f"claude binary on PATH ({c_bin})"
+    elif c_bundled:
+        claude_detected = True
+        claude_evidence = f"claude bundled with an editor or installed natively ({c_bundled})"
     elif os.path.exists(c_projects):
         claude_detected = True
         claude_evidence = f"projects folder exists ({c_projects})"
@@ -1083,15 +1105,14 @@ def install_claude(server_py: str, py_bin: str) -> Tuple[bool, str]:
     if isinstance(hooks, dict):
         if "/_npx/" in server_py.replace("\\", "/"):
             npx = "npx.cmd" if sys.platform == "win32" else "npx"
-            hook_cmd = f"{shlex.quote(npx)} -y @obafemi_adebayorr/subway hook-guard"
-            hook_prompt_cmd = f"{shlex.quote(npx)} -y @obafemi_adebayorr/subway hook-prompt"
-            hook_precompact_cmd = f"{shlex.quote(npx)} -y @obafemi_adebayorr/subway hook-precompact"
-            hook_session_cmd = f"{shlex.quote(npx)} -y @obafemi_adebayorr/subway hook-session"
+            base = [npx, "-y", "@obafemi_adebayorr/subway"]
         else:
-            hook_cmd = f"{shlex.quote(py_bin)} {shlex.quote(server_py)} hook-guard"
-            hook_prompt_cmd = f"{shlex.quote(py_bin)} {shlex.quote(server_py)} hook-prompt"
-            hook_precompact_cmd = f"{shlex.quote(py_bin)} {shlex.quote(server_py)} hook-precompact"
-            hook_session_cmd = f"{shlex.quote(py_bin)} {shlex.quote(server_py)} hook-session"
+            base = [py_bin, server_py]
+        # Windows gets command + args (no shell); see claude_hooks.hook_command.
+        hook_cmd, hook_prompt_cmd, hook_precompact_cmd, hook_session_cmd = (
+            claude_hooks.hook_command(base + [verb])
+            for verb in ("hook-guard", "hook-prompt", "hook-precompact", "hook-session"))
+        _cmd_of = claude_hooks._command_of
 
         # Remove existing subway hooks and drop entries left empty
         for event, entries in list(hooks.items()):
@@ -1103,7 +1124,7 @@ def install_claude(server_py: str, py_bin: str) -> Tuple[bool, str]:
                     remaining_hooks = [
                         h for h in entry["hooks"]
                         if isinstance(h, dict) and not (
-                            "hook-guard" in h.get("command", "") or "hook-prompt" in h.get("command", "") or "hook-precompact" in h.get("command", "") or "hook-session" in h.get("command", "")
+                            "hook-guard" in _cmd_of(h) or "hook-prompt" in _cmd_of(h) or "hook-precompact" in _cmd_of(h) or "hook-session" in _cmd_of(h)
                         )
                     ]
                     if remaining_hooks:
@@ -1111,7 +1132,7 @@ def install_claude(server_py: str, py_bin: str) -> Tuple[bool, str]:
                         entry_copy["hooks"] = remaining_hooks
                         cleaned.append(entry_copy)
                 elif isinstance(entry, dict):
-                    cmd = entry.get("command", "")
+                    cmd = _cmd_of(entry)
                     if not ("hook-guard" in cmd or "hook-prompt" in cmd or "hook-precompact" in cmd or "hook-session" in cmd):
                         cleaned.append(entry)
                 else:
@@ -1122,25 +1143,25 @@ def install_claude(server_py: str, py_bin: str) -> Tuple[bool, str]:
         if isinstance(pre_tool, list):
             pre_tool.append({
                 "matcher": "*",
-                "hooks": [{"type": "command", "command": hook_cmd}],
+                "hooks": [{"type": "command", **hook_cmd}],
             })
 
         user_prompt = hooks.setdefault("UserPromptSubmit", [])
         if isinstance(user_prompt, list):
             user_prompt.append({
-                "hooks": [{"type": "command", "command": hook_prompt_cmd}],
+                "hooks": [{"type": "command", **hook_prompt_cmd}],
             })
 
         pre_compact = hooks.setdefault("PreCompact", [])
         if isinstance(pre_compact, list):
             pre_compact.append({
-                "hooks": [{"type": "command", "command": hook_precompact_cmd}],
+                "hooks": [{"type": "command", **hook_precompact_cmd}],
             })
 
         session_start = hooks.setdefault("SessionStart", [])
         if isinstance(session_start, list):
             session_start.append({
-                "hooks": [{"type": "command", "command": hook_session_cmd}],
+                "hooks": [{"type": "command", **hook_session_cmd}],
             })
 
         _atomic_write_json(settings_path, settings_data)
@@ -1260,9 +1281,11 @@ def install_antigravity(server_py: str, py_bin: str) -> Tuple[bool, str]:
     # Lifecycle hook: guard & read-budget gate
     if "/_npx/" in server_py.replace("\\", "/"):
         npx = "npx.cmd" if sys.platform == "win32" else "npx"
-        hook_cmd = f"{shlex.quote(npx)} -y @obafemi_adebayorr/subway hook-guard"
+        argv = [npx, "-y", "@obafemi_adebayorr/subway", "hook-guard"]
     else:
-        hook_cmd = f"{shlex.quote(py_bin)} {shlex.quote(server_py)} hook-guard"
+        argv = [py_bin, server_py, "hook-guard"]
+    # Windows: cmd.exe-style quoting (as the governor hook above), not POSIX single quotes.
+    hook_cmd = subprocess.list2cmdline(argv) if os.name == "nt" else " ".join(shlex.quote(a) for a in argv)
 
     hooks_path = os.path.expanduser("~/.gemini/config/hooks.json")
     try:
@@ -1899,13 +1922,125 @@ def install_all() -> int:
         "devin": install_devin,
     }
     all_ok = True
+    connected = []
     for k in detected_keys:
         installer = installers.get(k)
         if installer:
-            success, _ = installer(server_py, py_bin)
-            if not success:
+            success, msg = installer(server_py, py_bin)
+            print(f"  {'✓' if success else '✗'} {envs[k]['name']}: {msg}")
+            if success:
+                connected.append(k)
+            else:
                 all_ok = False
+    _record_connected(connected, server_py)
+    if connected:
+        print("\nRestart (or reload) those agents so they pick up the Subway MCP server.")
     return 0 if all_ok else 1
+
+
+# Agents whose config this file can read back (key -> path, container). Others are written by
+# their installer but can't be checked afterwards.
+def _known_configs() -> Dict[str, Tuple[str, str]]:
+    return {
+        "claude": (os.path.expanduser("~/.claude.json"), "mcpServers"),
+        "claude-desktop": (_claude_desktop_config_path(), "mcpServers"),
+        "antigravity": (os.path.expanduser("~/.gemini/config/mcp_config.json"), "mcpServers"),
+        "pi": (os.path.expanduser("~/.pi/agent/mcp.json"), "mcpServers"),
+    }
+
+
+def _registered_command(key: str) -> Optional[List[str]]:
+    """The command the agent's config runs for Subway, [] when Subway isn't registered there,
+    None when this agent's config format can't be read back."""
+    conf = _known_configs().get(key)
+    if not conf:
+        return None
+    try:
+        data = _load_json(conf[0])
+    except ValueError:
+        return None
+    servers = data.get(conf[1], {}) if isinstance(data, dict) else {}
+    entry = (servers.get("subway") or servers.get("subway-context")) if isinstance(servers, dict) else None
+    if not isinstance(entry, dict):
+        return []
+    cmd, args = entry.get("command"), entry.get("args", [])
+    cmd = list(cmd) if isinstance(cmd, list) else ([cmd] if isinstance(cmd, str) and cmd else [])
+    return cmd + (list(args) if isinstance(args, list) else [])
+
+
+def _connected_record_path() -> str:
+    return os.path.join(subway_home.subway_dir(), "connected_agents.json")
+
+
+def _load_connected() -> Dict[str, str]:
+    try:
+        data = _load_json(_connected_record_path())
+    except ValueError:
+        return {}
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def _record_connected(keys: List[str], server_py: str) -> None:
+    if not keys:
+        return
+    rec = _load_connected()
+    for k in keys:
+        rec[k] = server_py
+    try:
+        os.makedirs(os.path.dirname(_connected_record_path()), exist_ok=True)
+        _atomic_write_json(_connected_record_path(), rec)
+    except OSError:
+        pass
+
+
+def auto_connect(log: Any = None, detect: Any = None, installers: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Connect Subway to agents found since the last run, without a terminal.
+
+    The editor extension only starts the HUD, so `subway install` never ran for people who
+    installed that way, and an agent installed later (e.g. from Settings -> Providers) was never
+    told about Subway. Runs at HUD start and after a provider install. Rules:
+    - an agent seen for the first time is connected (or just recorded if Subway is already there);
+    - an agent the user disconnected afterwards stays disconnected;
+    - an entry whose command is gone (an editor-extension update moves the bundled server) is
+      rewritten to the current one.
+    Returns the agent keys it (re)connected."""
+    say = log or (lambda _m: None)
+    server_py, py_bin = get_default_paths()
+    installers = installers if installers is not None else {
+        "claude": install_claude, "claude-desktop": install_claude_desktop,
+        "antigravity": install_antigravity, "opencode": install_opencode, "pi": install_pi,
+        "copilot-cli": install_copilot_cli, "cursor": install_cursor, "grok": install_grok,
+        "codex": install_codex, "vibe": install_vibe, "kimi": install_kimi, "kiro": install_kiro,
+        "qwen": install_qwen, "devin": install_devin,
+    }
+    envs = (detect or detect_environments)()
+    rec = _load_connected()
+    done, seen = [], []
+    for key, env in envs.items():
+        installer = installers.get(key)
+        if not installer or not env.get("detected"):
+            continue
+        cmd = _registered_command(key)
+        if key == "claude" and cmd != [] and claude_hooks.windows_hooks_broken():
+            pass  # old shell-string hooks block every tool without Git Bash: rewrite them
+        elif key in rec:
+            if cmd == []:
+                continue  # the user disconnected it; leave it that way
+            stale = (not _check_command_exists(cmd)) if cmd else not os.path.exists(rec[key])
+            if not stale:
+                continue
+        elif cmd and _check_command_exists(cmd):
+            seen.append(key)  # already connected (e.g. by `subway install`)
+            continue
+        try:
+            ok, msg = installer(server_py, py_bin)
+        except Exception as e:  # one broken agent config must not stop the rest
+            ok, msg = False, str(e)
+        say(f"auto-connect {env.get('name', key)}: {'connected' if ok else 'failed'} ({msg})")
+        if ok:
+            done.append(key)
+    _record_connected(seen + done, server_py)
+    return done
 
 
 def remove_all() -> bool:
@@ -1941,7 +2076,7 @@ def remove_target(target: str) -> bool:
                     for entry in pre_tool:
                         if isinstance(entry, dict) and entry.get("matcher") in ("Edit|Write|MultiEdit|NotebookEdit", "*"):
                             sub_hooks = entry.get("hooks", [])
-                            filtered = [h for h in sub_hooks if isinstance(h, dict) and "hook-guard" not in h.get("command", "")]
+                            filtered = [h for h in sub_hooks if isinstance(h, dict) and "hook-guard" not in claude_hooks._command_of(h)]
                             if len(filtered) != len(sub_hooks):
                                 hook_found = True
                             if filtered:
@@ -1964,7 +2099,7 @@ def remove_target(target: str) -> bool:
                     for entry in user_prompt:
                         if isinstance(entry, dict):
                             sub_hooks = entry.get("hooks", [])
-                            filtered = [h for h in sub_hooks if isinstance(h, dict) and "hook-prompt" not in h.get("command", "")]
+                            filtered = [h for h in sub_hooks if isinstance(h, dict) and "hook-prompt" not in claude_hooks._command_of(h)]
                             if len(filtered) != len(sub_hooks):
                                 up_found = True
                             if filtered:
@@ -1986,7 +2121,7 @@ def remove_target(target: str) -> bool:
                     for entry in pre_compact:
                         if isinstance(entry, dict):
                             sub_hooks = entry.get("hooks", [])
-                            filtered = [h for h in sub_hooks if isinstance(h, dict) and "hook-precompact" not in h.get("command", "")]
+                            filtered = [h for h in sub_hooks if isinstance(h, dict) and "hook-precompact" not in claude_hooks._command_of(h)]
                             if len(filtered) != len(sub_hooks):
                                 pc_found = True
                             if filtered:
@@ -2008,7 +2143,7 @@ def remove_target(target: str) -> bool:
                     for entry in session_start:
                         if isinstance(entry, dict):
                             sub_hooks = entry.get("hooks", [])
-                            filtered = [h for h in sub_hooks if isinstance(h, dict) and "hook-session" not in h.get("command", "")]
+                            filtered = [h for h in sub_hooks if isinstance(h, dict) and "hook-session" not in claude_hooks._command_of(h)]
                             if len(filtered) != len(sub_hooks):
                                 ss_found = True
                             if filtered:

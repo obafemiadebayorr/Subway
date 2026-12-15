@@ -13,6 +13,7 @@ function renderLinkBox(info, noteText, onNew, onClose) {
     const closeBtn = el("button", "dv-btn", "Close");
     closeBtn.addEventListener("click", onClose);
     const row = el("div", "dv-btns");
+    if (info.tunnelOff) row.append(startTunnelButton(box, onNew));
     row.append(closeBtn);
     box.append(row);
     return box;
@@ -249,6 +250,33 @@ function scopeLabel(s) {
   return s === "full" ? "Full" : s === "read" ? "Read only" : "Device";
 }
 
+const TUNNEL_OFF = "This station isn't on the tunnel yet.";
+const isTunnelOff = (e) => /not set up/.test(String(e?.message || e));
+
+// Start tunnel: writes the tunnel identity and starts the connector from the HUD, so nobody
+// has to open a terminal. onReady runs once it's up (e.g. to make the pairing code).
+function startTunnelButton(statusHost, onReady) {
+  const btn = el("button", "dv-btn primary", "Start tunnel");
+  btn.type = "button";
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    btn.textContent = "Starting…";
+    try {
+      await post("/api/tunnel/start", {});
+      // The connector needs a moment to reach the relay before a pairing code is useful.
+      await new Promise((r) => setTimeout(r, 1500));
+      await onReady();
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = "Start tunnel";
+      const note = statusHost.querySelector(".dv-tunnel-err") || el("div", "dv-empty dv-tunnel-err");
+      note.textContent = String(e?.message || e);
+      statusHost.append(note);
+    }
+  });
+  return btn;
+}
+
 async function post(path, body) {
   const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
@@ -297,8 +325,13 @@ async function showQr() {
   try {
     res = await post("/api/pair/qr", {});
   } catch (e) {
-    const msg = /not set up/.test(String(e.message || e)) ? "Start the tunnel first: subway tunnel --url wss://…" : (e.message || String(e));
-    box.replaceChildren(el("div", "dv-note", msg));
+    if (isTunnelOff(e)) {
+      const row = el("div", "dv-btns");
+      row.append(startTunnelButton(box, showQr));
+      box.replaceChildren(el("div", "dv-note", TUNNEL_OFF), row);
+    } else {
+      box.replaceChildren(el("div", "dv-note", e.message || String(e)));
+    }
     return;
   }
   const code = qrcode(0, "M");
@@ -1005,9 +1038,7 @@ function renderLinkedStations() {
       myLinkInfo = await post("/api/pair/qr", {});
       linkFormOpen = false;
     } catch (e) {
-      myLinkInfo = { error: /not set up/.test(String(e.message || e))
-        ? "Start the tunnel first: subway tunnel --url wss://…"
-        : String(e.message || e) };
+      myLinkInfo = isTunnelOff(e) ? { error: TUNNEL_OFF, tunnelOff: true } : { error: String(e.message || e) };
       linkFormOpen = false;
     }
     renderAll();
@@ -1024,7 +1055,7 @@ function renderLinkedStations() {
       "Paste it into the other station: Devices → Link a station. It works once and expires in a few minutes.",
       async () => {
         try { myLinkInfo = await post("/api/pair/qr", {}); }
-        catch (e) { myLinkInfo = { error: String(e?.message || e) }; }
+        catch (e) { myLinkInfo = isTunnelOff(e) ? { error: TUNNEL_OFF, tunnelOff: true } : { error: String(e?.message || e) }; }
         renderAll();
       },
       () => { myLinkInfo = null; renderAll(); }

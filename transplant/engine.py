@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Optional
 from typing import Any
 
 from transplant import ir, probe, registry, writer

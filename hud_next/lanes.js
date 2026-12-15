@@ -459,8 +459,8 @@ export function fillSettingsSlot(page, settingsObj) {
                     class: "ld-btn danger",
                     disabled: settingsBusy,
                     on: {
-                      click: () => {
-                        if (!window.confirm(`Remove lane "${lane.name}"?`)) return;
+                      click: async () => {
+                        if (!(await uiConfirm(`Remove lane "${lane.name}"?`, { ok: "Remove", danger: true }))) return;
                         run(() => postLaneAction({ action: "remove", name: lane.name }));
                       },
                     },
@@ -571,9 +571,9 @@ export function fillSettingsSlot(page, settingsObj) {
       "aria-label": "Unlock lane limit",
       disabled: settingsBusy,
       on: {
-        click: () => {
+        click: async () => {
           const next = !unlocked;
-          if (next && !window.confirm(LANES_UNLOCK_WARNING)) return;
+          if (next && !(await uiConfirm(LANES_UNLOCK_WARNING, { danger: true }))) return;
           run(async () => {
             const patch = { lanes_unlocked: next };
             if (!next && currentMax > maxAllowed) {

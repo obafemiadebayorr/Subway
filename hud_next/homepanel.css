@@ -113,6 +113,8 @@ body.hp-on .cmp .cmp-card > textarea { padding-right: 34px; }
 /* when body.hp-on.hp-cmp-collapsed: hide composer, show pill */
 body.hp-on.hp-cmp-collapsed .cmp { display: none; }
 body.hp-on.hp-cmp-collapsed .hp-cmp-show { display: inline-flex; }
+/* the restore pill sits above the provider chips, never on top of them */
+body.hp-on .hp-cmp-show { bottom: calc(14px + var(--hp-sb, 0px)); }
 
 /* reduce thread bottom padding when composer is collapsed (SWE + Knowledge) */
 body.hp-cmp-collapsed .hp-chat { padding-bottom: 56px; }

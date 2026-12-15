@@ -50,10 +50,19 @@ def find_claude_binary() -> Optional[str]:
         "/usr/bin/claude",
         *glob.glob(os.path.join(HOME, ".nvm", "versions", "node", "*", "bin", "claude")),
         *glob.glob(os.path.join(HOME, ".npm-global", "bin", "claude")),
-        *sorted(glob.glob(os.path.join(HOME, ".vscode", "extensions", "anthropic.claude-code-*", "resources", "native-binary", "claude")), key=os.path.getmtime, reverse=True),
-        *sorted(glob.glob(os.path.join(HOME, ".antigravity-ide", "extensions", "anthropic.claude-code-*", "resources", "native-binary", "claude")), key=os.path.getmtime, reverse=True),
+        # The Claude Code editor extension bundles the CLI (claude.exe on Windows): signed in there
+        # counts even with no separate install.
+        *sorted((p for ide in (".vscode", ".vscode-insiders", ".antigravity-ide", ".cursor", ".windsurf",
+                        ".vscode-server", ".vscode-server-insiders", ".cursor-server", ".windsurf-server")
+                 for p in glob.glob(os.path.join(HOME, ide, "extensions", "anthropic.claude-code-*",
+                                                 "resources", "native-binary", "claude*"))
+                 if os.path.basename(p).lower() in ("claude", "claude.exe")),
+                key=os.path.getmtime, reverse=True),
         os.path.join(HOME, "Library", "Application Support", "Claude", "claude"),
     ]
+    if _is_windows():
+        # The native installer puts claude.exe in %USERPROFILE%\.local\bin.
+        candidates.insert(0, os.path.join(HOME, ".local", "bin", "claude.exe"))
     if _is_windows():
         appdata = os.environ.get("APPDATA", "")
         localappdata = os.environ.get("LOCALAPPDATA", "")

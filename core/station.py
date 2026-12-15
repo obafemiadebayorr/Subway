@@ -400,7 +400,13 @@ def get_station_card() -> Dict[str, Any]:
             catalog = _s._model_catalog(_s._catalog_stamp()) or []
         except Exception:
             catalog = []
-    providers = sorted(list({m.get("provider") for m in catalog if isinstance(m, dict) and m.get("provider")}))
+    # Providers installed on this station (registry: binaries, apps, editor bundles), not every
+    # provider the model catalog knows about.
+    try:
+        from providers import registry as _registry
+        providers = sorted({str(p["id"]) for p in _registry.providers() if p.get("installed") and p.get("id")})
+    except Exception:
+        providers = sorted(list({m.get("provider") for m in catalog if isinstance(m, dict) and m.get("provider")}))
 
     # Capacity and quotas
     try:

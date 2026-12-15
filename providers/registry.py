@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import glob
 import os
 from pathlib import Path
 import re
@@ -384,6 +385,20 @@ def _binary_installed(bin_name: str, home: Path, effective_path: str) -> bool:
     if local_bin.is_dir():
         if shutil.which(b, path=str(local_bin)) is not None:
             return True
+    return False
+
+
+def _bundle_installed(patterns: Any, home: Path) -> bool:
+    """A CLI bundled inside another program (the Claude Code editor extension ships `claude`, or
+    `claude.exe` on Windows) counts as installed. Patterns are globs under ~ (the given home)."""
+    for raw in patterns or []:
+        pat = str(raw or "").strip()
+        if not pat:
+            continue
+        pat = str(home) + pat[1:] if pat.startswith("~") else pat
+        for cand in (pat, pat + ".exe"):
+            if any(os.path.isfile(p) for p in glob.glob(cand)):
+                return True
     return False
 
 
@@ -779,8 +794,9 @@ def _build_registry(
 
         has_auth_file = any(os.path.isfile(p) for p in auth_candidates)
         has_home_dir = any(os.path.isdir(h) for h in entry["homes"])
-        has_bin = _binary_installed(entry["bin"], home, effective_path) or _app_installed(
-            raw.get("apps"), raw.get("app_dirs"), home)
+        has_bin = (_binary_installed(entry["bin"], home, effective_path)
+                   or _app_installed(raw.get("apps"), raw.get("app_dirs"), home)
+                   or _bundle_installed(raw.get("bundles"), home))
         ev = discovered_evidence.get(pid) or {}
         has_prof_inst = profile_installed_by_provider.get(pid, False)
         has_prof_auth = profile_signed_in_by_provider.get(pid, False)

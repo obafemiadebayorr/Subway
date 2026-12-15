@@ -67,13 +67,13 @@ function providerCard(heroEl){
       <p class="prov-note">Subway runs your agents through a provider's app. Pick one to install; free ones are first.</p>
       <div class="prov-list">${missing.map(provRow).join("")}</div>`;
     heroEl.after(card);
-    card.addEventListener("click",e=>{
+    card.addEventListener("click",async e=>{
       const btn=e.target.closest(".prov-install");if(!btn||btn.disabled)return;
       const key=btn.dataset.prov||"",shown=btn.dataset.shown||"";
       const row=btn.closest(".prov-row"),msg=row&&row.querySelector(".prov-msg");
       if(btn.dataset.mode==="login"){
         const cmd=btn.dataset.loginCmd||"";
-        if(!confirm(cmd?`Open a terminal window and run:\n\n${cmd}\n\nContinue?`:`Sign in to ${key}?`))return;
+        if(!(await uiConfirm(cmd?`Open a terminal window and run:\n\n${cmd}\n\nContinue?`:`Sign in to ${key}?`,{ok:"Continue"})))return;
         btn.disabled=true;btn.textContent="Opening…";
         fetch("/api/providers/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key})})
           .then(r=>r.json().catch(()=>({})).then(b=>({ok:r.ok,b}))).then(({b})=>{
@@ -86,7 +86,7 @@ function providerCard(heroEl){
             if(!ok){btn.disabled=false;btn.textContent="Sign in";}
           }).catch(()=>{if(msg){msg.hidden=false;msg.textContent="Sign-in failed: network error.";}btn.disabled=false;btn.textContent="Sign in";});
         return;}
-      if(!confirm(`Run this command?\n\n${shown}`))return;
+      if(!(await uiConfirm(`Run this command?\n\n${shown}`,{ok:"Install"})))return;
       btn.disabled=true;btn.textContent="Installing…";
       fetch("/api/providers/install",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key})})
         .then(r=>r.json().catch(()=>({})).then(b=>({ok:r.ok,b}))).then(({b})=>{

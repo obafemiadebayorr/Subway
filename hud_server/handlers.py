@@ -603,6 +603,37 @@ def _peer_frame_ok(frame: str, decisions: bool) -> bool:
 from hud_server.streaming import StreamingMixin
 
 
+class _BodyReader:
+    """The request's body only: reads stop at Content-Length, and `left` says what wasn't read."""
+
+    def __init__(self, raw, length: int):
+        self._raw = raw
+        self.left = int(length)
+
+    def read(self, n: int = -1) -> bytes:
+        if self.left <= 0:
+            return b""
+        n = self.left if n is None or n < 0 else min(int(n), self.left)
+        data = self._raw.read(n)
+        self.left -= len(data)
+        if not data:
+            self.left = 0
+        return data
+
+    def readline(self, limit: int = -1) -> bytes:
+        if self.left <= 0:
+            return b""
+        limit = self.left if limit is None or limit < 0 else min(int(limit), self.left)
+        data = self._raw.readline(limit)
+        self.left -= len(data)
+        if not data:
+            self.left = 0
+        return data
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
 class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "SubwayHUD"
@@ -2569,6 +2600,10 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
         return payload
 
     def do_DELETE(self):
+        with self._request_body():
+            self._do_DELETE_routes()
+
+    def _do_DELETE_routes(self):
         pr = urllib.parse.urlparse(self.path)
         path = pr.path
         if path == "/api/artifacts/comments":
@@ -2610,12 +2645,42 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
         self._deny(502, res.get("error") or "fork failed")
         return None
 
+    @contextlib.contextmanager
+    def _request_body(self):
+        """Hand routes a reader capped at this request's Content-Length, and drain what they leave.
+        A route that answers without reading its body (a denial, a 404, a route that needs no
+        payload) would otherwise leave those bytes on a keep-alive connection, where they get glued
+        to the next request line: the browser then sees 501 "Unsupported method ('{}GET')"."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length <= 0:
+            yield
+            return
+        raw = self.rfile
+        body = _BodyReader(raw, length)
+        self.rfile = body
+        try:
+            yield
+        finally:
+            self.rfile = raw
+            if body.left > 0:
+                if body.left <= max(int(getattr(_s, "MAX_BODY_BYTES", 0) or 0), 1 << 20):
+                    try:
+                        body.read(body.left)
+                    except OSError:
+                        self.close_connection = True
+                if body.left > 0:
+                    self.close_connection = True
+
     def do_POST(self):
         self._idem = None
         self._audited = False
         self._audit_payload = None
         try:
-            self._do_POST_routes()
+            with self._request_body():
+                self._do_POST_routes()
         finally:
             idem = getattr(self, "_idem", None)
             if idem:
@@ -2651,6 +2716,9 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
                 return
             from providers import setup as provider_setup
             status, body = provider_setup.install_payload((payload or {}).get("key"))
+            if isinstance(body, dict) and body.get("ok") is True:
+                from hud_server import lifecycle as _lc
+                _lc.start_auto_connect()  # the new agent gets the Subway MCP server too
             self.send_json(body, status=status)
             return
         if path == "/api/providers/login":
@@ -3222,6 +3290,17 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
             self.send_json(res)
+            return
+
+        if path == "/api/tunnel/start":
+            if pairing._normalise_scope(getattr(self, "_scope", "full")) != pairing.SCOPE_FULL:
+                self._deny(403, "starting the tunnel needs a full-access device")
+                return
+            from hud_server import tunnel_supervisor
+            port = int(getattr(self.server, "server_port", 0) or os.environ.get("SUBWAY_HUD_PORT") or 7890)
+            res = tunnel_supervisor.setup(port, _s._load_json("config.json") or {}, _s.log,
+                                          url=str(payload.get("url") or ""))
+            self.send_json(res, 200 if res.get("ok") else 409)
             return
 
         if path == "/api/peer/prepare":
@@ -4742,6 +4821,8 @@ class SubwayHUDServer(http.server.ThreadingHTTPServer):
 
     def handle_error(self, request, client_address):
         _cls, val, _tb = sys.exc_info()
-        if isinstance(val, (BrokenPipeError, ConnectionResetError)):
+        # The client went away mid-response (tab closed, reload, Windows' WinError 10053/10054):
+        # nothing to report.
+        if isinstance(val, (ConnectionError, TimeoutError)):
             return
         super().handle_error(request, client_address)

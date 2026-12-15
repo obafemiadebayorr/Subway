@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Subway Tunnel connector CLI: one outbound WebSocket to the relay, forwarding to the local HUD.
+import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +30,33 @@ if (args.includes('--identity')) {
 if (!url && !listen) {
   console.error('usage: subway-tunnel --url wss://... [--listen host:port] [--port 7890] (or SUBWAY_TUNNEL_URL / SUBWAY_LAN_LISTEN)');
   process.exit(2);
+}
+// One connector per station identity: the relay keeps only the newest, so a second one (say
+// `subway tunnel` in a terminal while the HUD already runs one) would knock the first off in a loop.
+// connector.json names the live one; a newcomer exits instead of fighting it.
+const pidFile = path.join(dir, 'connector.json');
+function otherConnector() {
+  try {
+    const j = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+    const pid = Number(j && j.pid);
+    if (!pid || pid === process.pid) return null;
+    process.kill(pid, 0);
+    return j;
+  } catch (e) {
+    return e && e.code === 'EPERM' ? { pid: '?' } : null;
+  }
+}
+if (url) {
+  const other = otherConnector();
+  if (other) {
+    log(`another connector for this station is already running (pid ${other.pid}, HUD port ${other.port ?? '?'}); exiting`);
+    process.exit(0);
+  }
+  try { fs.writeFileSync(pidFile, JSON.stringify({ pid: process.pid, port, started: Date.now() })); } catch { /* best effort */ }
+  process.on('exit', () => {
+    try { if (JSON.parse(fs.readFileSync(pidFile, 'utf8')).pid === process.pid) fs.unlinkSync(pidFile); } catch { /* gone */ }
+  });
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => process.exit(0));
 }
 if (process.argv.includes("--exit-with-parent")) {
   const parent0 = process.ppid;
@@ -150,6 +178,11 @@ function connect() {
     log('disconnect', code ?? '');
     if (code === 4000) {
       // Replaced: another connector for this station took over. Don't knock it off in a loop.
+      const other = otherConnector();
+      if (other) {
+        log(`replaced by another connector for this station (pid ${other.pid}); exiting`);
+        process.exit(0);
+      }
       log('replaced by another connector for this station; retrying in 60s');
       setTimeout(connect, 60000);
       return;

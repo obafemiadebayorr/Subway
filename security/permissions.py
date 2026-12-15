@@ -458,6 +458,39 @@ def _readonly_terminal_denial(meta: Dict[str, Any], tool: str, detail: Any, kind
     return None
 
 
+# Tools that carry a shell command (OpenCode "Bash", Claude "Bash", terminal MCP, ...).
+_TERMINAL_TOOLS = {
+    "bash", "shell", "terminal", "runterminal", "exec", "execute",
+    "command", "runcommand", "execcommand", "shellcommand",
+    "run_in_terminal", "runinterminal",
+}
+
+
+def _is_terminal_tool(tool: str) -> bool:
+    return re.sub(r"[\s_-]+", "", str(tool or "").lower()) in _TERMINAL_TOOLS
+
+
+def _auto_approve_terminal_denial(tool: str, detail: Any) -> Optional[str]:
+    """Refuse a shell command outright for an auto-approve worker when it is destructive
+    or touches a protected path. Read-only / in-worktree commands return None and just run.
+    The point is never to turn such a command into a question for the principal: an
+    auto-approve worker must never prompt, so unsafe work is declined with a clear reason."""
+    if not _is_terminal_tool(tool):
+        return None
+    command = _terminal_command(detail)
+    if command is None:
+        return None
+    try:
+        kind, reason = terminals.classify_command(
+            command, _s.AGY_SAFE_COMMANDS,
+            _s.get_protected_commands(), _s.get_protected_exceptions())
+    except Exception:
+        kind, reason = "protected", "could not read the command clearly"
+    if kind == "protected":
+        return f"auto-approve worker: command refused ({reason}): {_s.one_line(command, 180)}"
+    return None
+
+
 _PACKET_READS: Dict[str, set] = {}
 
 
@@ -593,10 +626,18 @@ def request_permission(meta: Dict[str, Any], tool: str, detail: str, rules: Opti
     wid = str(meta.get("id") or "")
     parent_id = str(meta.get("parent_id") or "")
     from core import settings_layers  # chat > project > device, the same resolver every reader uses
-    eff_mode = settings_layers.get_setting("permission_mode", wid, str(meta.get("project_dir") or ""),
-                                           default=meta.get("permission_mode") or "ask")
+    layered = settings_layers.effective("permission_mode", wid, str(meta.get("project_dir") or ""))
+    launched = meta.get("permission_mode")
+    # A mode chosen at launch beats the device default; a chat or project override still wins.
+    if launched and layered["source"] in ("device", "default"):
+        eff_mode = launched
+    else:
+        eff_mode = layered["value"] or launched or "ask"
 
-    if parent_id:
+    # A parent only constrains a genuine sub-worker (its parent is a worker). A worker the
+    # principal launched keeps the mode it was launched with, even if the principal chat is
+    # in `ask` mode; otherwise an auto_approve builder would silently be downgraded.
+    if parent_id and _s.WORKER_ID_RE.match(parent_id):
         parent_mode = get_permission_mode(parent_id)
         if _s._PERMISSION_RANK.get(eff_mode, 0) > _s._PERMISSION_RANK.get(parent_mode, 0):
             eff_mode = parent_mode
@@ -605,8 +646,16 @@ def request_permission(meta: Dict[str, Any], tool: str, detail: str, rules: Opti
     _s._write_json_atomic(_s._perm_file(rid), rec)
     _emit_permission_manifest(rec, "request", mode=eff_mode)
 
+    # run_terminal keeps the user's separate terminal mode (Settings), which may still say ask.
     if tool != "run_terminal" and eff_mode == "auto_approve" and not publish_delete:
-        # The user chose to auto-approve everything: keep the record, but never ask or alert them.
+        # An auto-approve worker never waits on the user, for ANY tool including shell
+        # commands. For a shell command, destructive ones and ones touching protected
+        # paths are refused outright with a clear reason instead of being asked about;
+        # read-only and in-worktree commands simply run.
+        refusal = _auto_approve_terminal_denial(tool, raw_input or detail)
+        if refusal:
+            _s._answer_permission(rid, "deny", "auto-approve safety guard", denial_reason=refusal)
+            return rid
         _s._answer_permission(rid, "allow", "your auto-approve setting")
         return rid
     launcher = str(meta.get("launched_by") or "")

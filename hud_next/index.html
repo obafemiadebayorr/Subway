@@ -265,6 +265,20 @@ kbd{font-family:"JetBrains Mono",monospace;font-size:10.5px;padding:1px 5px;bord
 .cmp-foot-budget{white-space:nowrap}.cmp-foot-budget.warn{color:#8A6510}
 @media (max-width:760px){.cmp-chipbtn .cmp-lbl{display:none}.cmp-chipbtn{padding:0 8px}.cmp-foot-budget{display:none}}
 @media (max-width:1180px){.cmp{bottom:calc(24px + var(--h) + 12px + var(--h) + 12px)}}
+/* Short screens (laptops, editor panes): the composer tightens so it doesn't take a third of the
+   window. Every control stays; only spacing, the empty-box height and the type size shrink. */
+@media (max-height:860px){
+  .cmp-head{min-height:30px;padding:2px 6px 4px 10px}
+  .cmp-card textarea{min-height:44px;padding:10px 14px 2px;font-size:14px;line-height:1.5}
+  .cmp-bar{padding:4px 8px 6px}
+  .cmp-icon,.cmp-chipbtn,.cmp-send{height:30px}.cmp-icon,.cmp-send{width:30px}
+  .cmp-foot{padding:5px 14px 2px;font-size:12px}
+  .cmp-git{min-height:30px}
+  .cmp-tray{padding-top:8px}}
+@media (max-height:640px){
+  .cmp-card textarea{min-height:38px;padding-top:8px}
+  .cmp-bar{gap:2px;padding:2px 6px 4px}
+  .cmp-foot{padding-top:3px}}
 .cmp-bars.dense{gap:1.5px}.cmp-bars.dense i{width:2.5px}
 .cmp-chipbtn.muted{color:color-mix(in srgb,var(--ink) 42%,transparent);font-weight:450}
 .cmp-mfoot{margin-top:4px;padding:8px 10px 6px;border-top:1px solid var(--hair);font-size:11px;color:var(--muted)}
@@ -499,6 +513,7 @@ html.low-power *, html.low-power *::before, html.low-power *::after { animation-
 <link rel="stylesheet" href="generic_block.css">
 <link rel="stylesheet" href="blocks_semantic.css">
 <script src="embed.js"></script>
+<script src="dialog.js"></script>
 <script src="sw-register.js"></script>
 </head>
 <body>

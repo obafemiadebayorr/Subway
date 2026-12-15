@@ -827,9 +827,10 @@ def _pump_opencode(
                                 cmd_text = val.strip()
                                 break
                     if cmd_text:
-                        cmd_kind, _why = terminals.classify_command(
+                        # Chains of read-only steps (`ls; wc -l a | head`, `dir & type a.txt`,
+                        # `Get-ChildItem | Select-String x`) count too: each used to be its own prompt.
+                        auto_safe = terminals.read_only_chain(
                             cmd_text, AGY_SAFE_COMMANDS, get_protected_commands(), get_protected_exceptions())
-                        auto_safe = (cmd_kind == "safe")
                 if auto_approve or auto_safe:
                     denial = _packet_reread_denial(meta, str(title), raw, kind=str(kind or ""), locations=places) or _large_file_read_denial(meta, str(title), raw, kind=str(kind or ""), locations=places)
                     if denial:

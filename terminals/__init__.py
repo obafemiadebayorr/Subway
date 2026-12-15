@@ -1134,6 +1134,112 @@ def _classify_command(command, safe_list, protected_list, exceptions, depth: int
     return "normal", "not on the safe list"
 
 
+# Read-only programs beyond the safe list, for read_only_chain: shell builtins and plain
+# readers on POSIX, cmd.exe and PowerShell. Nothing here writes files or runs other code.
+_READ_ONLY_PROGRAMS = {
+    "echo", "printf", "pwd", "cd", "chdir", "which", "where", "true", "false", "type", "test", "[",
+    "dirname", "basename", "realpath", "readlink", "stat", "file", "du", "df", "tree", "date",
+    "whoami", "uname", "nl", "cut", "tr", "less", "more", "ver", "findstr", "dir", "ls", "cat",
+    "head", "tail", "wc", "grep", "rg",
+    "get-childitem", "gci", "get-content", "gc", "select-string", "sls", "get-location", "gl",
+    "measure-object", "measure", "select-object", "select", "resolve-path", "rvpa", "test-path",
+    "get-item", "gi", "sort-object", "format-table", "ft", "format-list", "fl", "out-string",
+    "write-output", "write-host", "get-command", "gcm", "set-location", "sl",
+}
+_NULL_TARGETS = {"/dev/null", "nul", "$null"}
+_POWERSHELL_PROGRAMS = {"powershell", "pwsh"}
+
+
+def _program_name(program: str) -> str:
+    name = (program or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _strip_harmless_redirects(tokens: List[str]) -> Optional[List[str]]:
+    """Drop redirects that write nothing (2>/dev/null, 2>&1, >NUL, 2>$null) and input redirects.
+    None when a redirect writes to a file."""
+    out: List[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok and set(tok) <= set("<>&|") and ("<" in tok or ">" in tok):
+            target = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if out and out[-1].isdigit():
+                out.pop()  # the fd number in 2>
+            if ">" in tok and not (target.lower() in _NULL_TARGETS or (tok.endswith("&") and target.isdigit())):
+                return None
+            i += 2
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def read_only_chain(command, safe_list, protected_list, exceptions, depth: int = 0) -> bool:
+    """True when a command only reads, even if it chains steps: `ls; wc -l a | head`,
+    `cd src && grep -n x f 2>/dev/null`, `bash -lc 'sed ...'` aside, `dir /s & type a.txt`,
+    `Get-ChildItem | Select-String x`. Every step must be on the safe list or a plain reader,
+    nothing may write to a file, and classify_command must not call it protected.
+    Used where a worker would otherwise ask the user once per read-only command."""
+    if depth > 6:
+        return False
+    kind, _ = classify_command(command, safe_list, protected_list, exceptions)
+    if kind == "safe":
+        return True
+    if kind == "protected":
+        return False
+    text = command if isinstance(command, str) else str(command or "")
+    try:
+        masked, substitutions = _extract_substitutions(text)
+    except Exception:
+        return False
+    for inner in substitutions:
+        if not read_only_chain(inner, safe_list, protected_list, exceptions, depth + 1):
+            return False
+    segments: List[List[str]] = []
+    try:
+        for line in _split_lines_outside_quotes(masked):
+            current: List[str] = []
+            for token in _tokenize(line):
+                if token in _SEGMENT_SEPARATORS:
+                    if current:
+                        segments.append(current)
+                    current = []
+                else:
+                    current.append(token)
+            if current:
+                segments.append(current)
+    except ValueError:
+        return False
+    if not segments:
+        return False
+    for tokens in segments:
+        tokens = _strip_harmless_redirects(tokens)
+        if not tokens:
+            return False
+        program, args, _wrapped, bare_env = _peel(tokens)
+        if bare_env or not program:
+            return False
+        name = _program_name(program)
+        if name in _SHELL_PROGRAMS or name in _POWERSHELL_PROGRAMS or name == "cmd":
+            # bash -lc '...', powershell -Command '...', cmd /c '...': judge the inner command.
+            flags = {"-c", "-command", "/c", "/k"}
+            index = next((i for i, a in enumerate(args) if a.lower() in flags or (name in _SHELL_PROGRAMS and _is_c_flag(a))), None)
+            if index is None or index + 1 >= len(args):
+                return False
+            if not read_only_chain(" ".join(args[index + 1:]) if name != "cmd" and name not in _SHELL_PROGRAMS
+                                   else args[index + 1], safe_list, protected_list, exceptions, depth + 1):
+                return False
+            continue
+        if name not in _READ_ONLY_PROGRAMS and not is_safe_command(" ".join([program] + args), safe_list):
+            return False
+        # PowerShell script blocks ({ ... }) run code.
+        if name.startswith(("get-", "select", "sort-", "format-", "measure", "out-", "write-", "set-", "test-", "resolve-")) \
+                and any("{" in a for a in args):
+            return False
+    return True
+
+
 RUN_ID_RE = re.compile(r"^run_[0-9a-f]{8}$")
 
 

@@ -600,7 +600,7 @@ def rotate_keys() -> dict:
         return {"pk_rotated": False, "error": "node not found", "results": {}}
     try:
         proc = subprocess.run([node, script, "--rotate-keys"],
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         out_text = (proc.stdout or "").strip()
         out = json.loads(out_text.splitlines()[-1]) if out_text else {}
         new_pub = str(out.get("x25519_pub") or "") if isinstance(out, dict) else ""
@@ -761,7 +761,10 @@ def _lan_addr(station: Any) -> str:
 
 def _run_node_cmd(cmd: list[str], env: dict[str, str], timeout: int) -> tuple[int, dict]:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+        # node writes UTF-8; Windows' default codepage (cp1252) can't decode bytes like 0x9d (the
+        # tail of a curly quote), which raised here and made a live station look offline.
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              env=env, timeout=timeout)
         out_text = (proc.stdout or "").strip()
         if not out_text:
             # fall back to stderr for diagnostics
@@ -847,6 +850,17 @@ def _node_call_once(station: dict, token: str, method: str, path: str, body=None
                 os.unlink(body_path)
             except Exception:
                 pass
+
+
+def offline_text(st: str, res: dict) -> str:
+    """"<station> is offline", plus why when the call said (no node, relay refused, timed out ...),
+    so the HUD doesn't just say offline when the station is up and something on this side failed."""
+    why = str((res or {}).get("error") or "")
+    why = why[len("offline: "):] if why.startswith("offline: ") else why
+    why = why.strip()
+    if not why or why in ("offline", "unreachable", "unreachable (cached)"):
+        return f"{st} is offline"
+    return f"{st} is offline ({why[:200]})"
 
 
 def call(peer_id: str, method: str, path: str, body=None, timeout: int = 30, *, fresh: bool = False) -> dict:
@@ -1167,7 +1181,7 @@ def send_mail(chat_ref: str, text: str, sender: str, mode: str = "") -> str:
         return f"{st} has not granted mail to this station."
     if res.get("status"):
         return f"{st} refused the note: " + str((res.get("data") or {}).get("error") or res.get("status"))
-    return f"{st} is offline; the note was not sent."
+    return offline_text(st, res) + "; the note was not sent."
 
 
 # ---- P5: workers on linked stations ----
@@ -1637,7 +1651,7 @@ def remote_worker_status(ref: str) -> str:
         return f"{st} does not share this worker with this station."
     if res.get("status") == 404:
         return f"{st} has no worker {wid}."
-    return stub_status_text(ref) or f"{st} is offline."
+    return stub_status_text(ref) or offline_text(st, res) + "."
 
 
 def remote_approve(ref: str, approval_code: str = "", by_user: bool = False) -> str:
@@ -1657,7 +1671,7 @@ def remote_approve(ref: str, approval_code: str = "", by_user: bool = False) -> 
         return f"{st} has not granted approvals to this station."
     if res.get("status"):
         return f"{st} refused: " + str((res.get("data") or {}).get("error") or res.get("status"))
-    return f"{st} is offline."
+    return offline_text(st, res) + "."
 
 
 def remote_reject(ref: str, reason: str = "") -> str:
@@ -1671,7 +1685,7 @@ def remote_reject(ref: str, reason: str = "") -> str:
         return f"Rejected `{wid}` on {st}."
     if res.get("status") == 403:
         return f"{st} has not granted approvals to this station."
-    return f"{st} is offline." if not res.get("status") else f"{st} refused: {res.get('status')}"
+    return offline_text(st, res) + "." if not res.get("status") else f"{st} refused: {res.get('status')}"
 
 
 def resolve_project(project: str, known_dirs: List[str], default: str) -> Optional[str]:
@@ -1882,7 +1896,7 @@ def remote_models(station: str, fresh: bool = False) -> Dict[str, Any]:
     if res.get("status") == 403:
         return {"station": st, "error": f"{st} has not granted starting workers to this station"}
     if res.get("status") != 200:
-        return {"station": st, "error": f"{st} is offline" if not res.get("status") else f"{st} answered {res.get('status')}"}
+        return {"station": st, "error": offline_text(st, res) if not res.get("status") else f"{st} answered {res.get('status')}"}
     models = [m for m in ((res.get("data") or {}).get("models") or []) if isinstance(m, dict) and m.get("provider")]
     _MODELS_CACHE[peer["peer_id"]] = (time.time(), models)
     return {"station": st, "models": models}
@@ -1898,7 +1912,7 @@ def remote_apps(station: str) -> Dict[str, Any]:
     if res.get("status") == 403:
         return {"station": st, "error": f"{st} has not granted app discovery to this station"}
     if res.get("status") != 200:
-        return {"station": st, "error": f"{st} is offline" if not res.get("status") else f"{st} answered {res.get('status')}"}
+        return {"station": st, "error": offline_text(st, res) if not res.get("status") else f"{st} answered {res.get('status')}"}
     apps = [a for a in ((res.get("data") or {}).get("apps") or []) if isinstance(a, dict) and a.get("id")]
     return {"station": st, "apps": apps}
 
@@ -2023,7 +2037,7 @@ def fetch_patch(ref: str) -> Dict[str, Any]:
         return {"error": f"{st} has no patch for {wid} (it changed nothing, is still running, or landed there directly)"}
     if res.get("status") == 403:
         return {"error": f"{st} does not share this worker with this station"}
-    return {"error": f"{st} is offline" if not res.get("status") else f"{st} answered {res.get('status')}"}
+    return {"error": offline_text(st, res) if not res.get("status") else f"{st} answered {res.get('status')}"}
 
 
 def land_remote(ref: str, candidates: List[str]) -> str:
@@ -2268,7 +2282,7 @@ def station_files(station: str, path: str = "") -> str:
     if res.get("status") == 403:
         return f"{st} has not granted file access to this station, or that folder is outside what it shares."
     if res.get("status") != 200:
-        return f"Error: {st} " + ("is offline." if not res.get("status") else f"answered {res.get('status')}: {(res.get('data') or {}).get('error', '')}")
+        return f"Error: {st} " + (offline_text("", res).strip() + "." if not res.get("status") else f"answered {res.get('status')}: {(res.get('data') or {}).get('error', '')}")
     data = res.get("data") or {}
     if data.get("roots") is not None:
         return (f"Folders {st} shares:\n" + "\n".join(f"  {r}" for r in data["roots"])) if data["roots"] else f"{st} shares no folders."

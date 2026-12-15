@@ -193,10 +193,10 @@
         const btn = document.createElement("button");
         btn.className = "sc-btn primary";
         btn.textContent = ADVANCE_LABEL[stepName];
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", async () => {
           const label = ADVANCE_LABEL[stepName];
           if (stepName === "release" || stepName === "mirror") {
-            if (!window.confirm("Run " + label + "?")) return;
+            if (!(await uiConfirm("Run " + label + "?", { ok: label }))) return;
           }
           fetch("/api/ship/advance", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ lane, step: stepName, confirm: true }) })
             .then(() => refreshAll());

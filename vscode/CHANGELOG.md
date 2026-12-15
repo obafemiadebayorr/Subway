@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.15 - 2026-12-15
+
+- **Fix**: the bundled server now includes `wake_wait.py`, so Claude's SessionStart wake hook no longer fails with "could not open wake_wait.py"; the Devices card lists only installed providers.
+
+## 0.1.14 - 2026-12-14
+
+- **Fix**: the bundled server crashed loading session hand-off (transplant) on Python 3.13 and older, the usual Python on Windows and Linux.
+
+## 0.1.13 - 2026-12-14
+
+- **Bundled server 1.4.3**: Buttons that ask first (Install, Uninstall, Stop worker, Commit and others) work inside the editor, agents found on this machine (Claude Code included) get the Subway MCP server without running `subway install`, and Claude hooks on Windows no longer need Git Bash.
+
 ## 0.1.12 - 2026-12-14
 
 - **Bundled server**: Runs the Subway server packaged inside the extension with no npm or GitHub trip, keeping a local checkout or global install as fallbacks.

@@ -536,6 +536,24 @@ def _warm_caches() -> None:
         _s.log(f"cache warm-up (threads) failed: {e}")
 
 
+def start_auto_connect() -> None:
+    """Tell agents found since the last run about Subway (install.auto_connect), off the request
+    path. Off with config.json `"auto_connect_agents": false` or SUBWAY_NO_AUTOCONNECT=1."""
+    if os.environ.get("SUBWAY_WORKER") or os.environ.get("SUBWAY_NO_AUTOCONNECT"):
+        return
+    if (_s._load_json("config.json") or {}).get("auto_connect_agents") is False:
+        return
+
+    def _run() -> None:
+        try:
+            import install
+            install.auto_connect(_s.log)
+        except Exception as e:
+            _s.log(f"auto-connect skipped: {e}")
+
+    threading.Thread(target=_run, name="subway-auto-connect", daemon=True).start()
+
+
 def start_hud_server(port: int = _s.HUD_PORT, daemon: bool = True) -> Optional[http.server.HTTPServer]:
     """Serve the HUD on loopback only. There is deliberately no option to bind wider."""
     if _s._hud_server_instance is not None:
@@ -594,6 +612,7 @@ def start_hud_server(port: int = _s.HUD_PORT, daemon: bool = True) -> Optional[h
         tunnel_supervisor.start(port, _s._load_json("config.json"), _s.log)
     except Exception as e:  # the HUD must start even if the tunnel can't
         _s.log(f"Subway Tunnel supervisor not started: {e}")
+    start_auto_connect()
     try:
         from network import lan_discovery
         lan_discovery.start_beacon(port)
