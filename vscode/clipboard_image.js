@@ -12,7 +12,7 @@ const _deps = { execFile };
 
 function run(file, args, opts) {
   return new Promise((resolve, reject) => {
-    _deps.execFile(file, args, { timeout: TIMEOUT_MS, ...(opts || {}) }, (err, stdout, stderr) => {
+    _deps.execFile(file, args, { timeout: TIMEOUT_MS, windowsHide: true, ...(opts || {}) }, (err, stdout, stderr) => {
       if (err) {
         err.stdout = stdout;
         err.stderr = stderr;

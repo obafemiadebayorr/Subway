@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.16 - 2026-12-15
+
+- **Fix**: the tunnel works on extension installs (peer calls no longer fail with `ERR_MODULE_NOT_FOUND`), Windows no longer opens pop-up console windows, and the Windows OS sandbox lets remote commands and workers run there.
+
 ## 0.1.15 - 2026-12-15
 
 - **Fix**: the bundled server now includes `wake_wait.py`, so Claude's SessionStart wake hook no longer fails with "could not open wake_wait.py"; the Devices card lists only installed providers.

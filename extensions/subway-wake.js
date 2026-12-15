@@ -423,7 +423,7 @@ function checkBudget(stationId) {
     'print(json.dumps({"limit":limit,"scope":scope,"used":used,"reached":reached}))',
   ].join('\n');
   try {
-    const proc = spawnSync(py, ['-c', code, repoDir, sid, sdir], {
+    const proc = spawnSync(py, ['-c', code, repoDir, sid, sdir], { windowsHide: true,
       cwd: repoDir,
       env: Object.assign({}, process.env, { SUBWAY_DIR: sdir }),
       encoding: 'utf8',
@@ -463,7 +463,7 @@ function hookGuard(stationId, toolName, input, cwd) {
   const nodeBin = process.execPath || 'node';
   const ev = JSON.stringify({ tool_name: String(toolName||''), tool_input: input||{}, session_id: String(sid||''), cwd: cwd || process.cwd() });
   try {
-    const r = spawnSync(nodeBin, [cliPath, 'hook-guard'], { input: ev, encoding: 'utf8', timeout: 5000, stdio: ['pipe', 'pipe', 'ignore'] });
+    const r = spawnSync(nodeBin, [cliPath, 'hook-guard'], { windowsHide: true, input: ev, encoding: 'utf8', timeout: 5000, stdio: ['pipe', 'pipe', 'ignore'] });
     const o = JSON.parse(String(r.stdout||'{}'));
     const h = o.hookSpecificOutput||{};
     if (h.permissionDecision==='deny') return h.permissionDecisionReason||'Blocked by Subway guard';
@@ -490,7 +490,7 @@ function checkGovernor(stationId, toolName) {
     String(toolName || ''),
   ];
   try {
-    const stdout = execFileSync(nodeBin, args, {
+    const stdout = execFileSync(nodeBin, args, { windowsHide: true,
       encoding: 'utf8',
       timeout: 2000,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -542,7 +542,7 @@ function resetGovernorTurn(stationId) {
     sid,
   ];
   try {
-    execFileSync(nodeBin, args, {
+    execFileSync(nodeBin, args, { windowsHide: true,
       encoding: 'utf8',
       timeout: 2000,
       stdio: ['ignore', 'ignore', 'ignore'],

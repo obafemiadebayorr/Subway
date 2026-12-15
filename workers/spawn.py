@@ -2007,7 +2007,13 @@ def t_spin_worker(role: str = "", prompt: str = "", provider: str = "auto", trac
                         f"{', '.join(str(f) for f in _ufailed)}. "
                         "Use path:symbol, path:LINE, path:START-END, or an existing file path."
                     )
-        unit_plan, unit_err = _units.plan(units, cwd, max_tool_calls=int(max_tool_calls or 0), context=str(prompt or ""))
+        unit_plan, unit_err = _units.plan(units, cwd, max_tool_calls=int(max_tool_calls or 0), context=str(prompt or ""),
+                                          caps={"max_tokens": int(max_tokens or 0), "max_seconds": int(max_seconds or 0),
+                                                "max_tool_calls": int(max_tool_calls or 0),
+                                                "timeout_seconds": int(timeout_seconds or 0),
+                                                "budget_session_pct": budget_session_pct,
+                                                "budget_weekly_pct": budget_weekly_pct,
+                                                "permission_mode": permission_mode})
         if unit_err:
             return f"Error: {unit_err}"
         try:
@@ -2030,6 +2036,8 @@ def t_spin_worker(role: str = "", prompt: str = "", provider: str = "auto", trac
         original_prompt = prompt
         then = json.dumps(steps)
         unit_meta = unit_plan["unit"]
+    if _unit_step:
+        isolate = True  # Unit-chain follow-up steps always run isolated, like the first unit.
 
     file_hashes: Dict[str, str] = {}
     code_ranges: Dict[str, List[List[int]]] = {}
@@ -2829,7 +2837,10 @@ def t_spin_worker(role: str = "", prompt: str = "", provider: str = "auto", trac
             approval_mode = str(_settings.value("launch_approval_local") or "ask")
         except Exception:
             approval_mode = "ask"
-        auto_local, approval_why = approval_decision(approval_mode, isolate=isolate, caps=(max_tokens, max_seconds, max_tool_calls),
+        # Unit chains always run isolated, so the first unit (and any _unit_step follow-up)
+        # is treated as isolated for auto-launch even if the caller did not pass isolate=True.
+        _unit_isolated = bool(isolate or units is not None or unit_meta is not None or _unit_step)
+        auto_local, approval_why = approval_decision(approval_mode, isolate=_unit_isolated, caps=(max_tokens, max_seconds, max_tool_calls),
                                                      model=target_model)
         if not auto_local and approval_why:
             queued += f"\n\nAuto approval asked anyway: {approval_why}."
@@ -4028,6 +4039,8 @@ def _collect_worktree(meta: Dict[str, Any], partial: bool = False) -> str:
         else:
             applied = subprocess.run(["git", "-C", repo, "apply", "--whitespace=nowarn", patch], capture_output=True, text=True, timeout=60)
             note = "Patch applied to the working tree." if applied.returncode == 0 else f"Patch clashes, not applied: {patch}. {_s.one_line(applied.stderr, 160)}"
+            meta["patch_applied"] = applied.returncode == 0
+            meta["land_note"] = note
     with contextlib.suppress(Exception):
         _s._git(repo, "worktree", "remove", "--force", path)
     with contextlib.suppress(Exception):

@@ -19,7 +19,7 @@ function getLatestUserMessageId(sessionId) {
         dbPath,
         `SELECT id FROM session_message WHERE session_id='${sessionId.replace(/'/g, "''")}' AND type='user' ORDER BY seq DESC LIMIT 1;`,
       ],
-      { encoding: 'utf8', timeout: 1000 }
+      { windowsHide: true, encoding: 'utf8', timeout: 1000 }
     );
     if (res.status === 0 && res.stdout) {
       const val = res.stdout.trim();
@@ -89,7 +89,7 @@ export const SubwayGovernor = async () => ({
         input: toolInput,
       });
 
-      const res = spawnSync(cmd, args, {
+      const res = spawnSync(cmd, args, { windowsHide: true,
         input: stdinData,
         encoding: 'utf8',
         timeout: 5000,

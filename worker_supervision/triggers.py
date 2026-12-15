@@ -123,6 +123,16 @@ def _parse_trigger_steps(raw: Any, label: str = "then") -> List[Dict[str, Any]]:
         if max_tokens is not None:
             if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 0:
                 raise ValueError(f"{label}[{i}] max_tokens must be a non-negative integer.")
+        for _cap_int in ("max_seconds", "max_tool_calls", "timeout_seconds"):
+            _cap_val = step.get(_cap_int)
+            if _cap_val is not None and (isinstance(_cap_val, bool) or not isinstance(_cap_val, int) or _cap_val < 0):
+                raise ValueError(f"{label}[{i}].{_cap_int} must be a non-negative integer.")
+        for _cap_pct in ("budget_session_pct", "budget_weekly_pct"):
+            _cap_val = step.get(_cap_pct)
+            if _cap_val is not None and (isinstance(_cap_val, bool) or not isinstance(_cap_val, (int, float))):
+                raise ValueError(f"{label}[{i}].{_cap_pct} must be a number.")
+        if step.get("permission_mode") is not None and not isinstance(step.get("permission_mode"), str):
+            raise ValueError(f"{label}[{i}].permission_mode must be a string.")
         step_prov = str(step.get("provider") or "auto").lower()
         step_prov = {"claude-code": "claude", "opencode2": "opencode", "agy": "antigravity", "ollama": "local", "github-copilot": "copilot"}.get(step_prov, step_prov)
         step_model = str(step.get("model") or "")
@@ -169,6 +179,10 @@ def _parse_trigger_steps(raw: Any, label: str = "then") -> List[Dict[str, Any]]:
             },
             "then": _s._parse_trigger_steps(step.get("then"), f"{label}[{i}].then"),
         }
+        for _cap_key in ("max_seconds", "max_tool_calls", "timeout_seconds", "budget_session_pct",
+                         "budget_weekly_pct", "permission_mode"):
+            if _cap_key in step:
+                step_dict[_cap_key] = step[_cap_key]
         if "capabilities" in step:
             step_dict["capabilities"] = list(step["capabilities"])
         if clean_context is not None:
@@ -180,7 +194,9 @@ def _parse_trigger_steps(raw: Any, label: str = "then") -> List[Dict[str, Any]]:
             if (not isinstance(unit, dict) or isinstance(unit.get("index"), bool)
                     or not isinstance(unit.get("index"), int) or not isinstance(unit.get("cwd"), str) or not unit["cwd"]):
                 raise ValueError(f"{label}[{i}].unit must be an object with an integer index and a cwd.")
-            step_dict["unit"] = {k: unit[k] for k in ("index", "cwd", "title", "verify", "brief", "total", "after", "chain_id")
+            step_dict["unit"] = {k: unit[k] for k in ("index", "cwd", "title", "verify", "brief", "context", "total", "after", "chain_id", "caps",
+                                                       "max_tokens", "max_seconds", "max_tool_calls", "timeout_seconds",
+                                                       "budget_session_pct", "budget_weekly_pct", "permission_mode")
                                  if k in unit}  # chain_id + brief: the unit's own manifest and pinned brief
         if "code" in step:
             code_list = step["code"]
@@ -459,7 +475,8 @@ def _run_triggers(worker_id: str, result: Dict[str, Any]) -> None:
                 _note_step_failed(worker_id, meta, step, f"no unit prompt: {exc}")
                 continue
             provider, model = str(meta.get("provider") or "auto"), str(meta.get("model") or "")
-            step_max_tokens = int(sa.get("max_tokens") or 0)
+            _step_caps = dict(unit_step.get("caps") or {})
+            step_max_tokens = int(step.get("max_tokens") or _step_caps.get("max_tokens") or sa.get("max_tokens") or 0)
         else:
             child_prompt += f"\n\nPREVIOUS WORKER {worker_id} ({meta.get('role') or 'worker'}, {status}):\n{included}"
             provider, model = _s._resolve_review_step(step, meta, child_prompt)
@@ -499,6 +516,14 @@ def _run_triggers(worker_id: str, result: Dict[str, Any]) -> None:
                                 "budget_weekly_pct", "max_budget_usd", "private", "timeout_seconds", "doctor"):
                         if sa.get(key) not in (None, ""):
                             spin_kwargs[key] = sa[key]
+                    # Chain caps pinned on the step/unit at spin time win over the parent's spin_args.
+                    for key in ("max_seconds", "max_tool_calls", "timeout_seconds", "budget_session_pct",
+                                "budget_weekly_pct", "permission_mode"):
+                        _cap_val = step.get(key, _step_caps.get(key))
+                        if _cap_val not in (None, ""):
+                            spin_kwargs[key] = _cap_val
+                    if step.get("max_tokens"):
+                        spin_kwargs["max_tokens"] = int(step["max_tokens"])
                 if step.get("capabilities") is not None:
                     spin_kwargs["capabilities"] = step["capabilities"]
                 if step.get("effort") is not None:

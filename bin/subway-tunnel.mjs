@@ -89,8 +89,10 @@ function runRouteProbe(sock) {
   probeRunning = true;
   const args = [peerScript, 'call', '--sid', info.sid, '--pk', info.x25519_pub, '--relay', info.url,
     '--method', 'GET', '--path', '/api/peer/ping', '--timeout-ms', '10000'];
-  execFile(process.execPath, args, { timeout: 15000 }, (err, stdout) => {
+  execFile(process.execPath, args, { timeout: 15000, windowsHide: true }, (err, stdout) => {
     probeRunning = false;
+    // A probe that outlived its socket says nothing about the new one: don't log it or reset its counters.
+    if (sock !== ws) return;
     let routed = false;
     if (!err && stdout) {
       const line = stdout.split('\n').find((l) => l.trim());

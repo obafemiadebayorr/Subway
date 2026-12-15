@@ -489,7 +489,7 @@ function playNotificationChime() {
     if (process.platform === 'darwin') {
       cp.exec('afplay /System/Library/Sounds/Glass.aiff', () => {});
     } else if (process.platform === 'win32') {
-      cp.exec('powershell -NoProfile -Command "(New-Object Media.SoundPlayer \'C:\\Windows\\Media\\notify.wav\').PlaySync()"', () => {});
+      cp.exec('powershell -NoProfile -Command "(New-Object Media.SoundPlayer \'C:\\Windows\\Media\\notify.wav\').PlaySync()"', { windowsHide: true }, () => {});
     } else if (process.platform === 'linux') {
       cp.exec('paplay /usr/share/sounds/freedesktop/stereo/complete.oga || aplay /usr/share/sounds/alsa/Front_Center.wav', () => {});
     }
@@ -726,6 +726,7 @@ function hasCommand(cmd, args = ['--version']) {
   try {
     const r = cp.spawnSync(cmd, args, {
       stdio: 'ignore',
+      windowsHide: true,
       shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd)
     });
     return Boolean(r && r.status === 0);
@@ -740,6 +741,7 @@ function pythonCommand() {
     try {
       const r = cp.spawnSync(cmd, ['--version'], {
         encoding: 'utf8',
+        windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
         shell: process.platform === 'win32' && cmd === 'py'
       });
@@ -819,7 +821,7 @@ function writeNodeShim(contextOrDir) {
 
 function resolveSubwayNode(contextOrDir) {
   try {
-    const r = cp.spawnSync('node', ['--version'], { stdio: 'ignore' });
+    const r = cp.spawnSync('node', ['--version'], { stdio: 'ignore', windowsHide: true });
     if (r && r.status === 0) {
       return resolveCommandOnPath('node') || 'node';
     }
@@ -974,6 +976,7 @@ function spawnDetached(candidate, env) {
       child = cp.spawn(candidate.cmd, candidate.args, {
         detached: true,
         stdio: 'ignore',
+        windowsHide: true,
         env,
         shell: !!candidate.shell
       });

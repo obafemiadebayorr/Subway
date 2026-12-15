@@ -161,11 +161,36 @@ def summary(manifest: Dict[str, Any]) -> str:
     return text if len(text) <= SUMMARY_CHARS else text[:SUMMARY_CHARS - 1] + "…"
 
 
-def unit_meta(clean: List[Dict[str, Any]], index: int, cwd: str, context: str = "") -> Dict[str, Any]:
+CAP_FIELDS = ("max_tokens", "max_seconds", "max_tool_calls", "timeout_seconds",
+              "budget_session_pct", "budget_weekly_pct", "permission_mode")
+
+
+def normalize_caps(caps: Optional[Dict[str, Any]] = None, **overrides: Any) -> Dict[str, Any]:
+    """Chain caps carried to every unit, with defaults for absent fields."""
+    out: Dict[str, Any] = dict(caps or {})
+    for k, v in overrides.items():
+        if v not in (None, ""):
+            out[k] = v
+    for k in ("max_tokens", "max_seconds", "max_tool_calls", "timeout_seconds"):
+        try:
+            out[k] = int(out.get(k) or 0)
+        except (TypeError, ValueError):
+            out[k] = 0
+    for k in ("budget_session_pct", "budget_weekly_pct"):
+        if out.get(k) in (None, ""):
+            out[k] = None
+    if not out.get("permission_mode"):
+        out["permission_mode"] = None
+    return {k: out.get(k) for k in CAP_FIELDS}
+
+
+def unit_meta(clean: List[Dict[str, Any]], index: int, cwd: str, context: str = "",
+              caps: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    caps = normalize_caps(caps)
     return {"index": index, "cwd": cwd, "title": clean[index]["title"], "verify": clean[index]["verify"],
             "brief": clean[index]["prompt"], "context": context,
             "total": len(clean), "after": clean[index].get("after", "success"),
-            "chain_id": units_hash(clean)[:12]}
+            "chain_id": units_hash(clean)[:12], "caps": caps, **caps}
 
 
 def unit_prompt(cwd: str, index: int, clean: Optional[List[Dict[str, Any]]] = None,
@@ -206,8 +231,9 @@ def unit_prompt(cwd: str, index: int, clean: Optional[List[Dict[str, Any]]] = No
     return "\n".join(lines)
 
 
-def chain_steps(clean: List[Dict[str, Any]], start: int, cwd: str, context: str = "") -> List[Dict[str, Any]]:
+def chain_steps(clean: List[Dict[str, Any]], start: int, cwd: str, context: str = "", caps: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """Nested follow-up steps for units start+1 .. end, for the `then` machinery."""
+    caps = normalize_caps(caps)
     nested: List[Dict[str, Any]] = []
     for i in range(len(clean) - 1, start, -1):
         nested = [{
@@ -215,15 +241,35 @@ def chain_steps(clean: List[Dict[str, Any]], start: int, cwd: str, context: str 
             "prompt": "(built from .subway-units.json when this step fires)",
             "provider": "auto", "model": "", "include": "report",
             "when": "always" if clean[i].get("after") == "any" else "completed",
-            "other_provider": False, "max_tokens": 0, "verdict": False,
-            "unit": unit_meta(clean, i, cwd, context), "code": list(clean[i]["code"]), "then": nested,
+            "other_provider": False, "max_tokens": caps.get("max_tokens") or 0, "verdict": False,
+            "max_seconds": caps.get("max_seconds") or 0,
+            "max_tool_calls": caps.get("max_tool_calls") or 0,
+            "timeout_seconds": caps.get("timeout_seconds") or 0,
+            "budget_session_pct": caps.get("budget_session_pct"),
+            "budget_weekly_pct": caps.get("budget_weekly_pct"),
+            "permission_mode": caps.get("permission_mode"),
+            "unit": unit_meta(clean, i, cwd, context, caps=caps), "code": list(clean[i]["code"]), "then": nested,
         }]
     return nested
 
 
-def plan(units: Any, cwd: str, max_tool_calls: int = 0, context: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
+def plan(units: Any, cwd: str, max_tool_calls: int = 0, context: str = "",
+         caps: Optional[Dict[str, Any]] = None, max_tokens: int = 0, max_seconds: int = 0,
+         timeout_seconds: int = 0, budget_session_pct: Any = None, budget_weekly_pct: Any = None,
+         permission_mode: Any = None, **extra_caps: Any) -> Tuple[Optional[Dict[str, Any]], str]:
     """Validate, write or resume the manifest. Returns (plan, error).
     plan = {"done_all": bool, "start": int, "role": str, "prompt": str, "code": [...], "steps": [...], "unit": {...}}"""
+    merged_caps = dict(caps or {})
+    merged_caps.update({k: v for k, v in extra_caps.items() if k in CAP_FIELDS})
+    if max_tool_calls:
+        merged_caps.setdefault("max_tool_calls", max_tool_calls)
+    eff_caps = normalize_caps(merged_caps, max_tokens=max_tokens or None, max_seconds=max_seconds or None,
+                              timeout_seconds=timeout_seconds or None,
+                              budget_session_pct=budget_session_pct, budget_weekly_pct=budget_weekly_pct,
+                              permission_mode=permission_mode)
+    # max_tool_calls positional arg wins over a caps dict when explicitly given to plan()
+    if max_tool_calls:
+        eff_caps["max_tool_calls"] = int(max_tool_calls or 0)
     clean, err = validate_units(units)
     if err:
         return None, err
@@ -258,7 +304,8 @@ def plan(units: Any, cwd: str, max_tool_calls: int = 0, context: str = "") -> Tu
         return {"done_all": True, "start": len(clean), "summary": summary(manifest)}, ""
     return {"done_all": False, "start": start, "role": f"Unit {start + 1}: {clean[start]['title']}"[:60],
             "prompt": unit_prompt(cwd, start, clean, chain_id=chain_id, context=context), "code": list(clean[start]["code"]),
-            "steps": chain_steps(clean, start, cwd, context), "unit": unit_meta(clean, start, cwd, context)}, ""
+            "steps": chain_steps(clean, start, cwd, context, caps=eff_caps),
+            "unit": unit_meta(clean, start, cwd, context, caps=eff_caps), "caps": eff_caps}, ""
 
 
 def call_pool_remaining(manifest: Optional[Dict[str, Any]]) -> int:
@@ -316,7 +363,11 @@ def on_unit_done(worker_id: str, meta: Dict[str, Any], status: str,
     if status != "completed":
         _mark(cwd, index, FAILED, note=f"worker {worker_id} ended {status}", chain_id=chain_id)
         return False
-    if meta.get("isolate") and not meta.get("merged"):
+    # A patch applied to the main working tree (not merged on a branch) still landed the
+    # unit's work in the tree the next unit starts from, so it is not a failed merge.
+    land_text = " ".join(str(meta.get(k) or "") for k in ("land_note", "reason", "report", "response"))
+    patch_applied = bool(meta.get("patch_applied")) or "patch applied to the working tree" in land_text.lower()
+    if meta.get("isolate") and not meta.get("merged") and not patch_applied:
         note = meta.get("land_note") or "clash or no changes"
         _mark(cwd, index, FAILED, note=f"worker {worker_id} branch not merged: {note}", chain_id=chain_id)
         return False
@@ -324,9 +375,11 @@ def on_unit_done(worker_id: str, meta: Dict[str, Any], status: str,
     # Compare against the last unit that actually landed: with after="any" the one just before may have failed.
     prior = next((str(e.get("sha") or "") for e in reversed(manifest["units"][:index])
                   if e.get("status") == DONE and e.get("sha")), manifest["base"])
-    if not sha or sha == prior:
+    if not patch_applied and (not sha or sha == prior):
         _mark(cwd, index, FAILED, note=f"worker {worker_id} made no commit", chain_id=chain_id)
         return False
+    if patch_applied and not sha:
+        sha = str(prior or "")
     verify = str(unit.get("verify") or "").strip()
     if verify:
         try:
@@ -336,9 +389,15 @@ def on_unit_done(worker_id: str, meta: Dict[str, Any], status: str,
         except (OSError, subprocess.SubprocessError) as exc:
             code, tail = 1, str(exc)
         if code != 0:
-            _mark(cwd, index, FAILED, note=f"verify exited {code}: {tail}".strip(), chain_id=chain_id)
+            note = f"verify exited {code}: {tail}".strip()
+            if patch_applied and not meta.get("merged"):
+                note = f"patch applied to working tree but verify failed, chain stopped: {note}"
+            _mark(cwd, index, FAILED, note=note, chain_id=chain_id)
             return False
-    _mark(cwd, index, DONE, sha=sha, chain_id=chain_id)
+    if patch_applied and not meta.get("merged"):
+        _mark(cwd, index, DONE, sha=sha, note="patch applied to working tree (not merged)", chain_id=chain_id)
+    else:
+        _mark(cwd, index, DONE, sha=sha, chain_id=chain_id)
     return True
 
 

@@ -30,6 +30,11 @@ _lock = threading.Lock()
 _proc: Optional[subprocess.Popen] = None
 
 
+# Windows: the connector and its PowerShell process scan must never open a console window
+# (each restart or scan used to pop a Windows Terminal window). 0 elsewhere.
+_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+
 def _tunnel_dir() -> str:
     return os.path.join(subway_home.subway_dir(), "tunnel")
 
@@ -72,7 +77,7 @@ def _find_tunnel_pids() -> List[tuple]:
                      "Get-CimInstance Win32_Process | "
                      "Where-Object { $_.CommandLine -like '*subway-tunnel.mjs*' } | "
                      "Select-Object -ExpandProperty CommandLine"],
-                    capture_output=True, text=True, timeout=10).stdout
+                    capture_output=True, text=True, timeout=10, creationflags=_NO_WINDOW).stdout
             except (OSError, subprocess.SubprocessError):
                 return []
             for line in out.splitlines():
@@ -260,7 +265,8 @@ def _loop(node: str, port: int, log: Callable[[str], None]) -> None:
         try:
             with open(os.path.join(_tunnel_dir(), "connector.log"), "ab") as out:
                 _proc = subprocess.Popen([node, SCRIPT, "--url", url, "--port", str(port), "--exit-with-parent"],
-                                         stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+                                         stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                         creationflags=_NO_WINDOW)
                 log(f"Subway Tunnel connector started (pid {_proc.pid})")
                 code = _proc.wait()
         except OSError as e:

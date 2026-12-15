@@ -36,6 +36,9 @@ if __name__ == "__main__" and _relay_sys.argv[1:2] in ([], ["--stdio"]):
     if _mcp_relay.enabled():
         _relay_sys.exit(_mcp_relay.main())
 
+from system import win_console as _win_console
+_win_console.install()  # Windows without a console: children start hidden, no pop-up windows
+
 import atexit
 import importlib
 from core import subway_home
@@ -84,7 +87,7 @@ try:
 except ImportError:  # Windows: state stays atomic per write, but not serialized across processes.
     fcntl = None  # type: ignore[assignment]
 
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 if os.environ.get("_SUBWAY_SANDBOX_INITIALIZED") == "1":
     os.environ.pop("SUBWAY_HUD_NO_OPEN", None)
 HOME = os.path.expanduser("~")
@@ -599,7 +602,7 @@ from core.store import _file_sha256
 
 
 
-_TRIGGER_STEP_FIELDS = {"role", "prompt", "provider", "model", "when", "include", "other_provider", "max_tokens", "verdict", "then", "capabilities", "effort", "unit", "code"}
+_TRIGGER_STEP_FIELDS = {"role", "prompt", "provider", "model", "when", "include", "other_provider", "max_tokens", "verdict", "then", "capabilities", "effort", "unit", "code", "max_seconds", "max_tool_calls", "timeout_seconds", "budget_session_pct", "budget_weekly_pct", "permission_mode"}
 _TRIGGER_WHEN = ("completed", "failed", "always", "approved", "rejected")
 _TRIGGER_EFFORTS = ("auto",) + tuple(LADDER)
 _TRIGGER_INCLUDE = ("patch", "report", "both", "none")

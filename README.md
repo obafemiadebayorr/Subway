@@ -172,9 +172,9 @@ After updating Subway, reconnect it in your chat (`/mcp`).
 
 ---
 
-## What's new in 1.4.3
+## What's new in 1.4.4
 
-Windows and editor-extension fixes: Claude Code gets the Subway MCP server without a terminal, Claude hooks no longer need Git Bash, ask-first buttons work inside the editor, a Start tunnel button, one tunnel connector per station, and fewer worker permission prompts. See the [changelog](CHANGELOG.md).
+The tunnel now works on npm and extension installs, Windows gets an OS sandbox (remote commands and workers run there) and no more pop-up windows, `station_term` works on linked stations, and disk hygiene cleans up after itself. See the [changelog](CHANGELOG.md).
 
 ---
 

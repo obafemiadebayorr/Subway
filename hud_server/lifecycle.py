@@ -554,6 +554,27 @@ def start_auto_connect() -> None:
     threading.Thread(target=_run, name="subway-auto-connect", daemon=True).start()
 
 
+def start_disk_hygiene() -> None:
+    """Free disk space (orphan temp files, stale worker records/branches) once at HUD start,
+    off the request path. Off with config.json `"disk_hygiene": false`, SUBWAY_NO_HYGIENE=1,
+    or in a worker (SUBWAY_WORKER)."""
+    if os.environ.get("SUBWAY_WORKER") or os.environ.get("SUBWAY_NO_HYGIENE"):
+        return
+    cfg = _s._load_json("config.json") or {}
+    if cfg.get("disk_hygiene") is False:
+        return
+
+    def _run() -> None:
+        try:
+            from system import disk_hygiene
+            repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            disk_hygiene.run(_s.SUBWAY_DIR, repo=repo, config=cfg, log=_s.log)
+        except Exception as e:
+            _s.log(f"disk hygiene skipped: {e}")
+
+    threading.Thread(target=_run, name="subway-disk-hygiene", daemon=True).start()
+
+
 def start_hud_server(port: int = _s.HUD_PORT, daemon: bool = True) -> Optional[http.server.HTTPServer]:
     """Serve the HUD on loopback only. There is deliberately no option to bind wider."""
     if _s._hud_server_instance is not None:
@@ -613,6 +634,7 @@ def start_hud_server(port: int = _s.HUD_PORT, daemon: bool = True) -> Optional[h
     except Exception as e:  # the HUD must start even if the tunnel can't
         _s.log(f"Subway Tunnel supervisor not started: {e}")
     start_auto_connect()
+    start_disk_hygiene()
     try:
         from network import lan_discovery
         lan_discovery.start_beacon(port)

@@ -1,6 +1,6 @@
 {
   "name": "@obafemi_adebayorr/subway",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "description": "Connect your AI coding agents (Claude Code, Codex, Cursor, Devin, Antigravity, OpenCode, Copilot, Grok, Pi and more): shared threads, workers and a live HUD on your own machine",
   "repository": {
     "type": "git",
@@ -106,6 +106,7 @@
     "tools/mirror/subway_mirror.swift",
     "tunnel/connector",
     "tunnel/noise",
+    "tunnel/initiator/client.mjs",
     "vscode/subway.vsix",
     "!**/__pycache__",
     "!**/tests/fixtures"

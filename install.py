@@ -858,6 +858,7 @@ def _manifest_push_command(repo_dir: str, provider: str = "", event: str = "", s
     *provider* names the reader store to push from, for agents whose hook payload
     does not identify them (Cursor, Codex).  *event* is for payloads that carry no
     event name.  *shell* "powershell" quotes for PowerShell instead of cmd.exe."""
+    repo_dir = os.path.abspath(repo_dir)  # a relative dir breaks when the agent runs hooks from another cwd
     args = ["hook_push"] + (["--provider", provider] if provider else []) + (["--event", event] if event else [])
     argv = "sys.argv = %r; " % args if len(args) > 1 else ""
     code = ("import sys, runpy; sys.path.insert(0, %r); " % repo_dir + argv +

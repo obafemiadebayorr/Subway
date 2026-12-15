@@ -711,10 +711,14 @@ def unconfined_launch_refusal(
                 "unconfined. Install bwrap, or turn on security.sandbox.unsandboxed_fallback.")
     if plat != "win32":
         return ""
+    from security import win_sandbox
+
+    if platform_name is not None or win_sandbox.available():
+        return ""  # AppContainer sandbox (security/win_sandbox.py)
     if not getattr(policy, "unsandboxed_fallback", False):
-        return ("The OS sandbox is not available on Windows yet, so this worker would run "
-                "unconfined. Turn on security.sandbox.unsandboxed_fallback to allow it in a worktree, "
-                "or set the sandbox to off for this worker.")
+        return ("This Windows version can't create AppContainers (Windows 8 or newer is needed), "
+                "so this worker would run unconfined. Turn on security.sandbox.unsandboxed_fallback "
+                "to allow it in a worktree, or set the sandbox to off for this worker.")
     if not os.path.isfile(os.path.join(workdir or "", ".git")):
         return ("On Windows an unsandboxed worker must run in its own git worktree; "
                 f"{workdir or 'its working folder'} is not one.")
@@ -794,11 +798,22 @@ def wrap_command(
         )
 
     if plat == "win32":
-        # No OS sandbox on Windows yet: fail closed unless the user allowed an
-        # unsandboxed run (the worker launcher also requires a worktree).
-        if not policy.unsandboxed_fallback:
-            raise SandboxUnavailableError("OS sandbox unsupported on win32")
-        return cmd_list, env_overrides
+        # AppContainer: writes only to the roots, no profile reads beyond read_roots and the
+        # command's toolchain, network per policy (security/win_sandbox.py).
+        from security import win_sandbox
+
+        if platform_name is None and not win_sandbox.available():
+            if not policy.unsandboxed_fallback:
+                raise SandboxUnavailableError("AppContainers need Windows 8 or newer")
+            return cmd_list, env_overrides
+        spec = win_sandbox.build_spec(
+            roots,
+            net_policy=policy.net_policy,
+            read_roots=read_roots,
+            proxy_port=proxy_port,
+            local_allow_ports=policy.local_allow_ports,
+        )
+        return win_sandbox.launcher_argv(cmd_list, spec), env_overrides
 
     if not policy.unsandboxed_fallback:
         raise SandboxUnavailableError(f"OS sandbox unsupported on {plat}")

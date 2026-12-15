@@ -69,7 +69,12 @@ def run(cmd: str, cwd: Optional[str] = None, timeout: float = 60.0,
     env: Optional[Dict[str, str]] = None
     if sandbox_policy is not None:
         import security.sandbox as sandbox
-        args, env_overrides = sandbox.wrap_command(args, sandbox_policy, work_cwd or os.getcwd())
+        try:
+            args, env_overrides = sandbox.wrap_command(args, sandbox_policy, work_cwd or os.getcwd())
+        except sandbox.SandboxUnavailableError as exc:
+            # Windows has no OS sandbox yet; say so instead of failing with a server error.
+            return {"error": f"this station can't sandbox remote commands ({exc}). "
+                             "Remote commands need the OS sandbox, which this station's OS doesn't have yet."}
         env = sandbox.scrub_env(dict(os.environ))
         env.update(env_overrides)
 
@@ -236,10 +241,26 @@ def station_term(station: str, cmd: str, cwd: str = "", timeout: float = 60.0) -
                 return str(res[key])
         return ""
 
+    # Tools pass the station's name (slug); peers.call wants its peer_id.
+    by_slug = getattr(peers, "by_slug", None)
+    rec = by_slug(str(station or "").strip().lstrip("@")) if callable(by_slug) else None
+    if isinstance(rec, dict) and rec.get("peer_id"):
+        if str(rec.get("relation") or "partner") != "own":
+            return _fail(f"terminal request failed (status 403): '{station}' is not an own station link")
+        station = rec["peer_id"]
+
+    def _unwrap(res: Any) -> Any:
+        """peers.call returns {"status": n, "data": {...}}; read the station's reply from data."""
+        if isinstance(res, dict) and isinstance(res.get("data"), dict) and "status" in res:
+            body = dict(res["data"])
+            body.setdefault("status", res.get("status"))
+            return body
+        return res
+
     try:
-        start = peers.call(station, "POST", "/api/peer/term/run", {
+        start = _unwrap(peers.call(station, "POST", "/api/peer/term/run", {
             "cmd": cmd, "cwd": cwd, "timeout": timeout,
-        })
+        }))
     except Exception as exc:
         code = getattr(exc, "status", None)
         suffix = f" (status {code})" if code else ""
@@ -253,6 +274,8 @@ def station_term(station: str, cmd: str, cwd: str = "", timeout: float = 60.0) -
         return _fail(f"terminal request failed (status {status}): {_err_text(start) or 'forbidden'}")
 
     jid = start.get("id") or start.get("job_id")
+    if not jid and start.get("error"):
+        return _fail(f"terminal request failed: {start['error']}")  # offline, unknown peer ...
     if not jid:
         return _fail("terminal request failed: missing job id")
     jid = str(jid)
@@ -268,10 +291,10 @@ def station_term(station: str, cmd: str, cwd: str = "", timeout: float = 60.0) -
 
     while True:
         try:
-            chunk = peers.call(
+            chunk = _unwrap(peers.call(
                 station, "GET",
                 "/api/peer/term/read?id=%s&offset=%d" % (urllib.parse.quote(jid), offset),
-            )
+            ))
         except Exception as exc:
             code = getattr(exc, "status", None)
             suffix = f" (status {code})" if code else ""
@@ -289,11 +312,11 @@ def station_term(station: str, cmd: str, cwd: str = "", timeout: float = 60.0) -
             result["output"] = "".join(output) + ("\n" if output else "") + tail
             return result
 
-        data = chunk.get("data", "")
+        data = chunk.get("output", chunk.get("chunk", chunk.get("data", "")))
         if data:
             output.append(str(data))
         try:
-            new_off = int(chunk.get("offset", offset))
+            new_off = int(chunk.get("next_offset", chunk.get("offset", offset)))
         except (TypeError, ValueError):
             new_off = offset
         if new_off > offset:

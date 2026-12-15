@@ -5,7 +5,7 @@
  */
 import fs from 'node:fs';
 import net from 'node:net';
-import { TunnelClient } from '../tunnel/initiator/client.ts';
+import { TunnelClient } from '../tunnel/initiator/client.mjs';
 
 const te = new TextEncoder();
 const td = new TextDecoder();

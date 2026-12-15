@@ -61,7 +61,7 @@ function resolvePython() {
     : [{ bin: 'python3', prefix: [] }, { bin: 'python', prefix: [] }];
   for (const c of candidates) {
     try {
-      if (spawnSync(c.bin, [...c.prefix, '--version'], { stdio: 'ignore' }).status === 0) return c;
+      if (spawnSync(c.bin, [...c.prefix, '--version'], { windowsHide: true, stdio: 'ignore' }).status === 0) return c;
     } catch { /* try next */ }
   }
   return candidates[0];
@@ -124,7 +124,7 @@ function ensureIdentity(dir) {
 function checkRuntime() {
   log('node', process.version);
   const py = resolvePython();
-  const version = spawnSync(py.bin, [...py.prefix, '--version'], { encoding: 'utf8' });
+  const version = spawnSync(py.bin, [...py.prefix, '--version'], { windowsHide: true, encoding: 'utf8' });
   if (version.status !== 0) fail('Python 3 not found. Install python3 and re-run `subway setup --headless`.');
   log('python', (version.stdout || version.stderr || '').trim() || py.bin);
   return py;
@@ -155,7 +155,7 @@ function reboot() {
     log('dry run:', cmd.join(' '));
     return;
   }
-  const r = spawnSync(cmd[0], cmd.slice(1), { stdio: 'inherit' });
+  const r = spawnSync(cmd[0], cmd.slice(1), { windowsHide: true, stdio: 'inherit' });
   if (r.error) fail('reboot failed: ' + r.error.message);
   process.exit(r.status || 0);
 }
@@ -191,7 +191,7 @@ function main() {
 
   // Step 4: start-on-login (dry run unless --apply).
   log('step 4: ' + (has('--apply') ? 'installing' : 'previewing') + ' start-on-login');
-  const result = spawnSync(py.bin, serviceArgs(py, dir), { stdio: 'inherit', env: process.env });
+  const result = spawnSync(py.bin, serviceArgs(py, dir), { windowsHide: true, stdio: 'inherit', env: process.env });
   if (result.error) fail('could not run service_install.py: ' + result.error.message);
   if (result.status !== 0) process.exit(result.status || 1);
 
