@@ -48,6 +48,10 @@ const state = {
   logFor: "",
   logText: "",
   logLoading: false,
+  peerChats: [],
+  peerChatOpen: "",
+  peerChatText: "",
+  peerChatLoading: false,
 };
 
 const CSS = `
@@ -137,6 +141,20 @@ const CSS = `
 .tl-title{font-size:14px;font-weight:600;color:var(--ink);overflow-wrap:anywhere}
 .tl-sub{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
 .empty-box{padding:32px;border:1px dashed var(--hair);border-radius:var(--radius);color:var(--muted);text-align:center;background:var(--surface)}
+.stations-card{background:var(--surface);border:1px solid var(--hair);border-radius:var(--radius);padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+.stations-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.stations-head h3{margin:0;font-size:13.5px;font-weight:600}
+.stations-head span{font-size:11.5px;color:var(--muted)}
+.stations-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
+.station-col{border:1px solid var(--hair);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.station-col h4{margin:0;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+.station-col .st-note{font-size:11.5px;color:var(--muted)}
+.peer-chat{border:0;background:none;padding:6px 8px;border-radius:8px;text-align:left;font:inherit;cursor:pointer;display:flex;flex-direction:column;gap:2px;min-width:0}
+.peer-chat:hover{background:var(--ground)}
+.peer-chat .pc-title{font-size:12.5px;font-weight:600;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.peer-chat .pc-meta{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.peer-chat.open{background:var(--ground)}
+.peer-chat-preview{margin:2px 0 4px;padding:8px 10px;border-radius:8px;background:var(--ground);border:1px solid var(--hair);font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;color:var(--ink);max-height:220px;overflow:auto}
 .err{padding:8px 12px;border-radius:8px;background:color-mix(in srgb,var(--ochre) 14%,var(--surface));border:1px solid var(--ochre);color:var(--ink);font-size:13px}
 @media (max-width:47.99rem){
   .atlas-controls{margin-left:0;width:100%}
@@ -408,11 +426,12 @@ async function loadData(force = false) {
   state.loading = true;
   try {
     const scope = state.scope || "subway";
-    const [tRes, hRes, sRes, dRes] = await Promise.allSettled([
+    const [tRes, hRes, sRes, dRes, pRes] = await Promise.allSettled([
       api(`/api/threads?scope=${encodeURIComponent(scope)}&limit=200`),
       api("/api/history?limit=100"),
       api("/api/status"),
       api("/api/dags").catch(() => []),
+      api("/api/peers/chats?limit=15").catch(() => null),
     ]);
     if (tRes.status === "fulfilled" && tRes.value) {
       const d = tRes.value;
@@ -432,6 +451,11 @@ async function loadData(force = false) {
       state.dags = dRes.value;
     } else {
       state.dags = [];
+    }
+    if (pRes && pRes.status === "fulfilled" && pRes.value) {
+      state.peerChats = pRes.value.stations || [];
+    } else {
+      state.peerChats = [];
     }
   } finally {
     state.loading = false;
@@ -699,6 +723,64 @@ function renderCanvas(graph) {
   return stage;
 }
 
+async function togglePeerChat(station, chat) {
+  const head = chat.alias || chat.id || "";
+  const ref = `${head}@${station}`;
+  if (state.peerChatOpen === ref) {
+    state.peerChatOpen = "";
+    state.peerChatText = "";
+    paint();
+    return;
+  }
+  state.peerChatOpen = ref;
+  state.peerChatText = "";
+  state.peerChatLoading = true;
+  paint();
+  try {
+    const d = await api(`/api/peers/read_chat?id=${encodeURIComponent(ref)}&mode=decisions`);
+    state.peerChatText = d.text || "(empty)";
+  } catch (e) {
+    state.peerChatText = `Failed to read: ${e.message || e}`;
+  } finally {
+    state.peerChatLoading = false;
+    paint();
+  }
+}
+
+function renderStations() {
+  const groups = (state.peerChats || []).filter((g) => g && (g.chats || []).length || g && (g.offline || g.denied));
+  if (!groups.length) return null;
+  const cols = groups.map((g) => {
+    const name = g.station || g.peer_id || "station";
+    let inner;
+    if (g.denied) inner = h("div", { class: "st-note" }, "Chats not shared with this station.");
+    else if (g.offline) inner = h("div", { class: "st-note" }, "Station offline.");
+    else inner = (g.chats || []).map((c) => {
+      const head = c.alias || c.id || "";
+      const ref = `${head}@${name}`;
+      const open = state.peerChatOpen === ref;
+      return h("div", null,
+        h("button", { class: `peer-chat${open ? " open" : ""}`, type: "button", onclick: () => togglePeerChat(name, c) },
+          h("span", { class: "pc-title" }, c.title || c.alias || c.id || "untitled"),
+          h("span", { class: "pc-meta" }, `${c.source || "?"} · ${fmtTime(c.updated)}`)
+        ),
+        open ? h("pre", { class: "peer-chat-preview" }, state.peerChatLoading ? "Reading…" : (state.peerChatText || "(empty)")) : null
+      );
+    });
+    return h("div", { class: "station-col" },
+      h("h4", null, `@${name}`),
+      ...(Array.isArray(inner) ? inner : [inner])
+    );
+  });
+  return h("section", { class: "stations-card", "aria-label": "Linked station threads" },
+    h("div", { class: "stations-head" },
+      h("h3", null, "Linked stations"),
+      h("span", null, "threads on paired devices")
+    ),
+    h("div", { class: "stations-grid" }, ...cols)
+  );
+}
+
 function renderTimeline(graph) {
   const { nodes, edges } = graph;
   if (!nodes.length) return h("div", { class: "empty-box" }, "No timeline events in this scope.");
@@ -773,11 +855,13 @@ function paint() {
   );
 
   const parts = [toolbar, legend];
+  const stationsEl = renderStations();
+  if (stationsEl) parts.push(stationsEl);
   if (state.exclOpen) parts.push(renderExclusionsPanel());
   if (state.error) parts.push(h("div", { class: "err" }, state.error));
   parts.push(stageEl);
   box.replaceChildren(...parts);
-  lastSig = JSON.stringify({ t: state.threads.length, h: state.history.length, w: state.workers.length, s: state.scope, e: state.error });
+  lastSig = JSON.stringify({ t: state.threads.length, h: state.history.length, w: state.workers.length, s: state.scope, e: state.error, p: state.peerChats.length });
   syncThreadsProxRail();
 }
 
@@ -811,7 +895,7 @@ async function tick() {
   if (!wrap) return;
   const fresh = await loadData(false);
   if (!wrap) return;
-  const sig = JSON.stringify({ t: state.threads.length, h: state.history.length, w: state.workers.length, s: state.scope, e: state.error });
+  const sig = JSON.stringify({ t: state.threads.length, h: state.history.length, w: state.workers.length, s: state.scope, e: state.error, p: state.peerChats.length });
   if (fresh && sig !== lastSig) paint();
   timer = setTimeout(tick, REFRESH_MS);
 }

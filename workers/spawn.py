@@ -1052,7 +1052,7 @@ def resolve_worker_sandbox_policy(
         host_floor,
         req_policy,
         relation=peer_relation,
-        is_remote=from_link,
+        is_remote=from_link and peer_relation != "own",
     )
 
 

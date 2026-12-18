@@ -57,6 +57,7 @@ GRANT_CHOICES = {
     "screen": ("off", "snapshot", "live"),
     "control": ("off", "on"),
     "terminal": ("off", "on"),
+    "ide": ("off", "read"),
     "threads": ("off", "read", "pen"),
     "usage": ("off", "read"),
     "sandbox": ("off", "worktree", "os", "vm"),
@@ -107,6 +108,7 @@ _GET_ROUTES = {
     "/api/peer/skill": ("skills", ("read",)),
     "/api/peer/screen": ("screen", ("snapshot", "live")),
     "/api/peer/screen/session": ("screen", ("live",)),
+    "/api/peer/screen/stream": ("screen", ("live",)),
     "/api/peer/patch": ("events", ("own", "all")),
     "/api/peer/files": ("files", ("read", "send")),
     "/api/peer/file": ("files", ("read", "send")),
@@ -1716,7 +1718,7 @@ def stub_status_text(ref: str) -> str:
 GRANT_LABELS = {
     "chats": "Read chats", "mail": "Send mail", "spawn": "Start workers", "approve": "Approve workers and permissions",
     "land": "Change files", "claims": "File claims", "events": "See workers", "files": "Files", "apps": "Apps", "swarm": "Run its agents on my checkout", "skills": "Borrow my skills", "screen": "See my screen", "mcp": "Use my MCP tools",
-    "control": "Control my screen",
+    "control": "Control my screen", "terminal": "Run terminal commands", "ide": "See my IDE",
 }
 CHOICE_LABELS = {
     "none": "No", "titles": "Titles only", "decisions": "Decisions", "full": "Everything",

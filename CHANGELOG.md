@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.4.5 - 2026-12-18
+
+### Added
+- **Remote IDE view**: linked stations can see what your editor is doing — open windows, tabs, the active file and selection, and terminals — through the new "See my IDE" permission on the station's People card. The Devices page shows the station's IDE state and can preview files inside its shared folders. The editor extension reports state every 20 seconds and on editor events. (The `ide` grant existed in presets but was silently dropped before it could be set, so this also fixes that.)
+- **Linked-station chats in the Thread Atlas**: chats running on your other devices now appear under "Linked stations", grouped per station with offline and denied states; clicking one opens an inline decisions-mode transcript. The backend aggregation existed but nothing in the HUD consumed it.
+- **Live screen share without a browser tab**: for your own devices, "Watch live" now streams JPEG frames captured by the sharer's HUD server (~4 fps, long-poll) through the encrypted tunnel — no screen-picker prompt and no open browser tab on the sharer needed, so headless stations work. Partner sessions keep the WebRTC + approve flow.
+- **Screen share auto-accept for own devices**: live-share requests between your own devices skip the approve prompt and go live immediately; partners and strangers still get asked. View-only — remote control still needs the `control` grant. A "Watch" slideshow mode on the still viewer re-polls snapshots for stations that can't stream.
+- **`subway daemon --install` without admin on Windows**: when the Scheduled Task can't be created (no elevation, or a sandboxed session), Subway installs a Startup-folder launcher instead, so the HUD and tunnel come up at every logon.
+- **Terminal grant on the People card**: the terminal permission was accepted by the grant schema but never rendered, so it couldn't be seen or changed there.
+
+### Fixed
+- **Station stayed offline until a manual connector restart (Windows)**: two connectors could trade the station socket every ~60s because the lock's pid check (`process.kill(pid, 0)`) is unreliable on Windows — the lock is now a heartbeat the owner rewrites every 20s, and a contender only yields to a fresh beat. The HUD supervisor applies the same freshness window, so a dead connector whose pid got recycled no longer blocks respawns.
+- **Relay kept dead station sockets**: a newly authenticated station now closes its other sockets (hibernation kept zombies that made hub status lie), and at capacity the oldest client sockets are reaped instead of refusing new clients forever.
+- **Remote commands ignored the granted sandbox on own stations**: remote exec and station-spawned workers were always forced to the strictest sandbox floor — on Windows the AppContainer, which couldn't even read the user profile despite `terminal: on`. Own devices now keep their granted level (`worktree`/`off` run unsandboxed, `os` stays AppContainer); partner and stranger links remain floored.
+- **Antigravity CLI not found on Windows**: binary discovery now checks `agy.exe`/`.cmd`/`.bat` variants, so `~/.gemini/bin/agy.exe` is detected.
+- **Windows console pop-ups from agent grandchildren**: a console-less Subway process now gives children a *hidden* console instead of none, so programs the agent itself starts (python hooks, node MCP servers, git) inherit it silently instead of each opening a Windows Terminal window.
+- **Windows screen snapshots install Pillow on demand**: the first snapshot attempt installs Pillow when missing instead of only erroring.
+
 ## 1.4.4 - 2026-12-15
 
 ### Fixed

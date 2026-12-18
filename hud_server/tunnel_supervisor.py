@@ -134,6 +134,16 @@ def recorded_connector() -> Optional[dict]:
     mine = _proc.pid if _proc and _proc.poll() is None else None
     if pid == mine or not _pid_alive(pid):
         return None
+    beat = rec.get("beat")
+    if beat is not None:
+        # The connector rewrites `beat` every 20s; a stale beat means the pid was
+        # recycled (Windows reuses pids fast) or the connector hung. Same 60s
+        # freshness window the connector itself uses in bin/subway-tunnel.mjs.
+        try:
+            if time.time() * 1000 - float(beat) > 60_000:
+                return None
+        except (TypeError, ValueError):
+            pass
     return rec
 
 

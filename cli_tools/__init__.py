@@ -764,8 +764,23 @@ def run_cli(argv: List[str]) -> int:
                 cmd = ["schtasks", "/Create", "/F", "/SC", "ONLOGON", "/RL", "LIMITED", "/TN", "Subway\\Daemon", "/TR", tr]
                 _r = subprocess.run(cmd, capture_output=True, text=True)
                 if _r.returncode != 0:
-                    print(f"[SUBWAY] Could not register Windows scheduled task Subway\\Daemon: {(_r.stderr or '').strip()[:160]}", file=sys.stderr)
-                    return 1
+                    # schtasks needs elevation on some machines (and always inside a
+                    # sandboxed remote session). The Startup folder needs neither:
+                    # a .vbs launcher runs pythonw hidden at every logon.
+                    startup = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~/AppData/Roaming"),
+                                           "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+                    vbs = os.path.join(startup, "subway-daemon.vbs")
+                    try:
+                        os.makedirs(startup, exist_ok=True)
+                        with open(vbs, "w", encoding="utf-8") as f:
+                            f.write('CreateObject("Wscript.Shell").Run "%s", 0, False\n' % tr.replace('"', '""'))
+                        print(f"[SUBWAY] Scheduled task unavailable ({(_r.stderr or '').strip()[:120]}); "
+                              f"installed logon launcher {vbs} instead.")
+                        return 0
+                    except OSError as e:
+                        print(f"[SUBWAY] Could not register Windows scheduled task Subway\\Daemon: {(_r.stderr or '').strip()[:160]}", file=sys.stderr)
+                        print(f"[SUBWAY] Startup-folder fallback also failed: {e}", file=sys.stderr)
+                        return 1
                 print("[SUBWAY] Registered Windows scheduled task Subway\\Daemon.")
                 return 0
             if sys.platform.startswith("linux"):

@@ -61,12 +61,36 @@ async function viewStill(peer, name, mount) {
     const r = await remote({ peer_id: peer, op: "snapshot", max_w: 1600 });
     if (me.closed) return;
     me.el.querySelector(".scr-body").innerHTML = `<img alt="${esc(name)}'s screen" src="data:image/jpeg;base64,${String(r.image_b64 || "").replace(/[^A-Za-z0-9+/=]/g, "")}">
-      <div class="scr-acts"><button type="button" class="scr-btn" data-scr="still" data-peer="${esc(peer)}" data-name="${esc(name)}">Refresh</button></div>`;
+      <div class="scr-acts"><button type="button" class="scr-btn" data-scr="still" data-peer="${esc(peer)}" data-name="${esc(name)}">Refresh</button><button type="button" class="scr-btn" data-scr="watch">Watch</button></div>`;
     status(me, "As of " + new Date((Number(r.ts) || Date.now() / 1000) * 1000).toLocaleTimeString());
   } catch (e) { status(me, e.message || String(e)); }
 }
 
 const send = (me, kind, payload) => remote({ peer_id: me.peer, op: "signal", session_id: me.sid, kind, payload }).catch(() => {});
+
+/* Slideshow: re-poll the still snapshot ~every 1.5s. Works against a headless sharer —
+   only its HUD server is needed, no browser tab or getDisplayMedia permission. */
+async function slideshow(me) {
+  me.slideshow = true;
+  const img = me.el.querySelector(".scr-body img");
+  const b = me.el.querySelector("[data-scr=watch]");
+  if (b) b.textContent = "Pause";
+  while (me.slideshow && !me.closed) {
+    try {
+      const r = await remote({ peer_id: me.peer, op: "snapshot", max_w: 1600 });
+      if (me.slideshow && !me.closed && img)
+        img.src = "data:image/jpeg;base64," + String(r.image_b64 || "").replace(/[^A-Za-z0-9+/=]/g, "");
+    } catch (_) {}
+    await sleep(1500);
+  }
+}
+function toggleSlideshow(me) {
+  if (me.slideshow) {
+    me.slideshow = false;
+    const b = me.el.querySelector("[data-scr=watch]");
+    if (b) b.textContent = "Watch";
+  } else slideshow(me);
+}
 
 function fallback(me) {
   if (me.closed || me.el.querySelector("[data-fallback]")) return;
@@ -135,6 +159,32 @@ function bindControl(me) {
   v.addEventListener("blur", () => flushText(me));
 }
 
+/* Native frame stream: the sharer's HUD captures and serves JPEG frames itself —
+   no browser tab or getDisplayMedia on either side. Used for own-device auto shares. */
+async function watchStream(me, peer, name, sid) {
+  me.sid = sid;
+  me.el.querySelector(".scr-body").innerHTML = `<img alt="${esc(name)}'s screen">`;
+  const img = me.el.querySelector(".scr-body img");
+  status(me, `Live · ${name} · view only`);
+  let since = 0;
+  while (!me.closed) {
+    let r;
+    try { r = await remote({ peer_id: peer, op: "stream", session_id: me.sid, since, wait_ms: 900 }); }
+    catch (e) { status(me, e.message || String(e)); await sleep(2000); continue; }
+    if (me.closed) return;
+    if (r.error) {
+      status(me, r.error);
+      if (r.state === "ended" || r.state === "declined" || r.state === "expired") { me.live = false; return; }
+      await sleep(1500); continue;
+    }
+    if (r.state && r.state !== "live") { status(me, `${name} stopped sharing.`); me.live = false; return; }
+    if (Number(r.seq) > since && r.image_b64) {
+      since = Number(r.seq);
+      img.src = "data:image/jpeg;base64," + r.image_b64;
+    }
+  }
+}
+
 async function watchLive(peer, name, mount) {
   const me = openPanel(peer, name, true, mount);
   me.el.querySelector(".scr-body").innerHTML = `<video autoplay playsinline muted tabindex="0"></video>`;
@@ -143,6 +193,8 @@ async function watchLive(peer, name, mount) {
   try { r = await remote({ peer_id: peer, op: "request" }); } catch (e) { status(me, e.message || String(e)); me.live = false; return; }
   if (me.closed) return;
   me.sid = r.id || r.session_id;
+  // Own-device sessions are pre-accepted and stream natively — no browser needed on the sharer.
+  if (r.auto) { watchStream(me, peer, name, me.sid); return; }
   status(me, `Waiting for ${name} to share…`);
   const pc = me.pc = new RTCPeerConnection(ICE);
   pc.ontrack = (ev) => { const v = me.el.querySelector("video"); if (v && v.srcObject !== ev.streams[0]) v.srcObject = ev.streams[0]; };
@@ -340,7 +392,10 @@ async function share(s, q = "balanced") {
     say("Screen sharing cancelled", "info");
     return;
   }
-  try { await api("/api/screen/answer", { session_id: s.id, action: "accept" }); } catch (e) {
+  try {
+    // Own-device sessions are auto-accepted server-side; only pending ones need the answer call.
+    if (s.state !== "live") await api("/api/screen/answer", { session_id: s.id, action: "accept" });
+  } catch (e) {
     stream.getTracks().forEach((t) => t.stop());
     say("Couldn't start sharing", "error", e.message);
     return;
@@ -381,6 +436,11 @@ async function checkRequests() {
     const r = await api("/api/screen/active");
     for (const s of r.shares || []) {
       if (s.state === "pending" && !SH.seen.has(s.id)) { SH.seen.add(s.id); ask(s); }
+      // Own-device sessions arrive pre-accepted; share straight away, no prompt.
+      else if (s.state === "live" && s.auto && !SH.live && !SH.seen.has("auto:" + s.id)) {
+        SH.seen.add("auto:" + s.id);
+        share(s, "balanced");
+      }
     }
   } catch (_) {}
   reqChecking = false;
@@ -405,6 +465,7 @@ document.addEventListener("click", (e) => {
   else if (a === "ctl") toggleControl();
   else if (a === "still") viewStill(b.dataset.peer, b.dataset.name);
   else if (a === "live") watchLive(b.dataset.peer, b.dataset.name);
+  else if (a === "watch" && V) toggleSlideshow(V);
 });
 document.addEventListener("change", (e) => {
   const s = e.target.closest("[data-scr-q]");

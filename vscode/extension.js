@@ -1674,6 +1674,67 @@ function activate(context) {
   }
   void runProbeIfRequested();
 
+  /* ── IDE state reporter: push windows/tabs/active file/terminals to the HUD so
+        linked stations can see this editor via /api/peer/ide (Item 77). ── */
+  const collectIdeState = () => {
+    const state = { editor: vscode.env.appName || 'vscode', windows: [], tabs: [], active: { file: '', selection: null }, terminals: [], agents: [] };
+    try {
+      const folders = vscode.workspace.workspaceFolders || [];
+      const ws = folders.length ? folders.map((f) => f.uri.fsPath).join(',') : '';
+      for (const g of (vscode.window.tabGroups && vscode.window.tabGroups.all) || []) {
+        const win = { id: String(g.viewColumn != null ? g.viewColumn : ''), title: '', workspace: ws, focused: !!(g.activeTab), tabs: [] };
+        for (const t of g.tabs || []) {
+          const fpath = (t.input && t.input.uri && t.input.uri.scheme === 'file') ? t.input.uri.fsPath : '';
+          const tab = { file: fpath, title: t.label || '', active: t === g.activeTab, dirty: !!t.isDirty };
+          win.tabs.push(tab);
+          state.tabs.push(tab);
+        }
+        state.windows.push(win);
+      }
+    } catch (_) {}
+    try {
+      const ed = vscode.window.activeTextEditor;
+      if (ed && ed.document && ed.document.uri && ed.document.uri.scheme === 'file') {
+        const sel = ed.selection;
+        state.active = {
+          file: ed.document.uri.fsPath,
+          selection: sel ? {
+            start_line: sel.start.line + 1, start_col: sel.start.character + 1,
+            end_line: sel.end.line + 1, end_col: sel.end.character + 1,
+            text: String(ed.document.getText(sel) || '').slice(0, 400)
+          } : null
+        };
+      }
+    } catch (_) {}
+    try {
+      for (const term of vscode.window.terminals || []) {
+        state.terminals.push({
+          id: String(term.processId || ''),
+          name: term.name || 'terminal',
+          cwd: '',
+          active: term === vscode.window.activeTerminal
+        });
+      }
+    } catch (_) {}
+    return state;
+  };
+  const reportIdeState = () => { void postJson('/api/ide/state', { state: collectIdeState(), ttl_seconds: 90 }); };
+  let ideReportTimer = null;
+  const scheduleIdeReport = () => {
+    if (ideReportTimer) return;
+    ideReportTimer = setTimeout(() => { ideReportTimer = null; reportIdeState(); }, 1500);
+  };
+  reportIdeState();
+  const ideReportInterval = setInterval(reportIdeState, 20000);
+  context.subscriptions.push(
+    { dispose() { clearInterval(ideReportInterval); if (ideReportTimer) clearTimeout(ideReportTimer); } },
+    vscode.window.onDidChangeActiveTextEditor(scheduleIdeReport),
+    vscode.window.onDidChangeVisibleTextEditors(scheduleIdeReport),
+    vscode.window.onDidChangeTabGroups(scheduleIdeReport),
+    vscode.window.onDidOpenTerminal(scheduleIdeReport),
+    vscode.window.onDidCloseTerminal(scheduleIdeReport)
+  );
+
   // Activation onStartupFinished: if the HUD answers /healthz, do nothing more, never auto-open.
   const port = getHudPort();
   checkHealth(port).then((isHealthy) => {

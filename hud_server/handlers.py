@@ -489,6 +489,7 @@ except ImportError:  # Windows: state stays atomic per write, but not serialized
 
 import security.guard as guard
 import server as _s
+import ide_state
 from hud_server import attachments
 from hud_server import composer_api
 from hud_server import git_cache
@@ -1381,6 +1382,10 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
             self.send_json({"count": len(entries), "keys": sorted(entries)[:50]})
             return
 
+        if path == "/api/ide/state":
+            self.send_json(ide_state.read_snapshot())
+            return
+
         if path == "/api/ping":
             now = time.time()
             with _s._usage_lock:
@@ -2196,6 +2201,27 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
                 self._deny(403, "this station has not allowed live screen viewing")
                 return
             res = screen_share.take(query.get("session_id", [""])[0], "viewer", viewer_peer=str(me.get("peer_id") or ""))
+            st = res.pop("status", 400) if "error" in res else 200
+            self.send_json(res, status=st)
+            return
+
+        if path == "/api/peer/screen/stream":
+            if not self._gate(api=True):
+                return
+            from network import peers as _peers
+            from screen import share as screen_share
+            me = _peers.by_device(getattr(self, "_device_id", "") or "")
+            if not me or _peers.effective_grants(me).get("screen") != "live":
+                self._deny(403, "this station has not allowed live screen viewing")
+                return
+            try:
+                since = int(query.get("since", ["0"])[0] or 0)
+                wait_ms = float(query.get("wait_ms", ["900"])[0] or 900)
+            except (TypeError, ValueError):
+                since, wait_ms = 0, 900.0
+            res = screen_share.stream_frame(query.get("session_id", [""])[0],
+                                            viewer_peer=str(me.get("peer_id") or ""),
+                                            since=since, wait_ms=wait_ms)
             st = res.pop("status", 400) if "error" in res else 200
             self.send_json(res, status=st)
             return
@@ -3167,6 +3193,8 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
             vid = str(me.get("peer_id") or "")
             if path == "/api/peer/screen/request":
                 res = screen_share.request(vid, str(me.get("name") or ""))
+                if not res.get("error") and res.get("auto") and res.get("state") == "pending":
+                    res = screen_share.answer(str(res.get("id") or ""), "accept")
             else:
                 res = screen_share.signal(payload.get("session_id"), "viewer", str(payload.get("kind") or ""),
                                           payload.get("payload"), viewer_peer=vid)
@@ -3409,6 +3437,10 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
                                     {"session_id": sid, "kind": str(payload.get("kind") or ""), "payload": payload.get("payload")})
                 elif op == "poll":
                     r = _peers.call(pid, "GET", "/api/peer/screen/session?session_id=" + _q(sid))
+                elif op == "stream":
+                    r = _peers.call(pid, "GET", "/api/peer/screen/stream?session_id=" + _q(sid)
+                                    + "&since=" + _q(str(payload.get("since") or 0))
+                                    + "&wait_ms=" + _q(str(payload.get("wait_ms") or 900)), timeout=30)
                 else:
                     self.send_json({"error": "unknown op"}, status=400)
                     return
@@ -4055,6 +4087,13 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
                 return
             _s.set_terminal_sharing(b_val)
             res = {"ok": True, "terminal_sharing": b_val}
+        elif path == "/api/ide/state":
+            # Editor extension pushes its IDE snapshot here; peers read it via /api/peer/ide.
+            try:
+                ttl = float(payload.get("ttl_seconds") or ide_state.DEFAULT_TTL_SECONDS)
+            except (TypeError, ValueError):
+                ttl = ide_state.DEFAULT_TTL_SECONDS
+            res = {"ok": True, "state": ide_state.update_state(payload.get("state") or payload, ttl_seconds=ttl)}
         elif path == "/api/terminal_opt_in":
             tid = str(payload.get("terminal_id", ""))
             if not tid:
@@ -4622,7 +4661,7 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
                 writable_roots=(real_cwd,) if real_cwd else (),
                 strict_reads=True,
             )
-            clamped = sandbox.clamp_policy(host_floor, relation=peer_rel, is_remote=True)
+            clamped = sandbox.clamp_policy(host_floor, relation=peer_rel, is_remote=(peer_rel != "own"))
             res = _term_remote.run(
                 cmd,
                 cwd=real_cwd,

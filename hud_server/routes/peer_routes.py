@@ -47,6 +47,71 @@ def handle_get_peer_routes(self, path, query) -> bool:
         self.send_json(out)
         return True
 
+    if path == "/api/peer/ide":
+        # This station's IDE snapshot for linked peers (grant: ide=read).
+        if not self._gate(api=True):
+            return True
+        import ide_state as _ide
+        self.send_json(_ide.read_snapshot())
+        return True
+
+    if path in ("/api/peers/ide", "/api/peers/file"):
+        # Viewer-side proxies: pull a linked station's IDE snapshot or a shared file through the tunnel.
+        if not self._gate(api=True):
+            return True
+        if pairing._normalise_scope(getattr(self, "_scope", "full")) != pairing.SCOPE_FULL:
+            self._deny(403, "pairing needs a full-access device")
+            return True
+        from network import peers as _peers
+        peer_id = (query.get("peer_id") or [""])[0]
+        target = next((p for p in _peers.list_peers() if p.get("peer_id") == peer_id), None)
+        if not target:
+            self.send_json({"error": "no such peer"}, status=404)
+            return True
+        if path == "/api/peers/ide":
+            res = _peers.call(peer_id, "GET", "/api/peer/ide", timeout=8)
+            if res.get("status") != 200:
+                self.send_json({"error": res.get("error") or f"status {res.get('status')}",
+                                "status": res.get("status")}, status=res.get("status") or 502)
+                return True
+            data = res.get("data") if isinstance(res.get("data"), dict) else {}
+            data["peer_id"] = peer_id
+            self.send_json(data)
+            return True
+        fpath = (query.get("path") or [""])[0]
+        if not fpath:
+            self.send_json({"error": "path is required"}, status=400)
+            return True
+        # Read the peer's shared file whole (bounded): /api/peer/file chunks at 256 KB.
+        import base64 as _b64
+        buf = b""
+        off = 0
+        size = None
+        got_eof = False
+        for _ in range(8):  # ~2 MB ceiling for the IDE preview
+            res = _peers.call(peer_id, "GET", "/api/peer/file?" + urllib.parse.urlencode({"path": fpath, "offset": off}), timeout=15)
+            if res.get("status") != 200:
+                self.send_json({"error": ((res.get("data") or {}).get("error") if isinstance(res.get("data"), dict) else None) or res.get("error") or f"status {res.get('status')}",
+                                "status": res.get("status")}, status=res.get("status") or 502)
+                return True
+            d = res.get("data") if isinstance(res.get("data"), dict) else {}
+            size = d.get("size", size)
+            try:
+                chunk = _b64.b64decode(d.get("data") or "")
+            except Exception:
+                chunk = b""
+            buf += chunk
+            off += len(chunk)
+            if d.get("eof"):
+                got_eof = True
+                break
+        try:
+            text = buf.decode("utf-8", errors="replace")
+        except Exception:
+            text = ""
+        self.send_json({"path": fpath, "content": text, "size": size, "truncated": not got_eof})
+        return True
+
     if path == "/api/peer/hello":
         if not self._gate(api=True):
             return True

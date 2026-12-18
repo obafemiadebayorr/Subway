@@ -87,7 +87,7 @@ try:
 except ImportError:  # Windows: state stays atomic per write, but not serialized across processes.
     fcntl = None  # type: ignore[assignment]
 
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 if os.environ.get("_SUBWAY_SANDBOX_INITIALIZED") == "1":
     os.environ.pop("SUBWAY_HUD_NO_OPEN", None)
 HOME = os.path.expanduser("~")

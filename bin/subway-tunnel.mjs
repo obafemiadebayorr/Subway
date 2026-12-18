@@ -33,18 +33,30 @@ if (!url && !listen) {
 }
 // One connector per station identity: the relay keeps only the newest, so a second one (say
 // `subway tunnel` in a terminal while the HUD already runs one) would knock the first off in a loop.
-// connector.json names the live one; a newcomer exits instead of fighting it.
+// connector.json is a heartbeat lock: the owner rewrites `beat` every 20s; a newcomer exits only
+// when the beat is fresh. process.kill(pid, 0) is unreliable on Windows, so liveness is the
+// heartbeat, not the pid — a dead owner's lock goes stale in ~60s and the next connector takes over.
 const pidFile = path.join(dir, 'connector.json');
+const LOCK_FRESH_MS = 60_000;
+function lockRecord() {
+  try { return JSON.parse(fs.readFileSync(pidFile, 'utf8')); } catch { return null; }
+}
 function otherConnector() {
-  try {
-    const j = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
-    const pid = Number(j && j.pid);
-    if (!pid || pid === process.pid) return null;
-    process.kill(pid, 0);
-    return j;
-  } catch (e) {
-    return e && e.code === 'EPERM' ? { pid: '?' } : null;
+  const j = lockRecord();
+  if (!j || j.pid === process.pid) return null;
+  const beat = Number(j.beat || 0);
+  if (beat) return Date.now() - beat < LOCK_FRESH_MS ? j : null;
+  // Legacy locks (pre-heartbeat) carry only pid+started; liveness is the pid.
+  try { process.kill(Number(j.pid), 0); return j; } catch (e) {
+    return e && e.code === 'EPERM' ? { pid: j.pid } : null;
   }
+}
+function writeLock() {
+  try {
+    const prev = lockRecord();
+    const started = prev && prev.pid === process.pid ? (prev.started || Date.now()) : Date.now();
+    fs.writeFileSync(pidFile, JSON.stringify({ pid: process.pid, port, started, beat: Date.now() }));
+  } catch { /* best effort */ }
 }
 if (url) {
   const other = otherConnector();
@@ -52,8 +64,11 @@ if (url) {
     log(`another connector for this station is already running (pid ${other.pid}, HUD port ${other.port ?? '?'}); exiting`);
     process.exit(0);
   }
-  try { fs.writeFileSync(pidFile, JSON.stringify({ pid: process.pid, port, started: Date.now() })); } catch { /* best effort */ }
+  writeLock();
+  const beatTimer = setInterval(writeLock, 20000);
+  beatTimer.unref();
   process.on('exit', () => {
+    clearInterval(beatTimer);
     try { if (JSON.parse(fs.readFileSync(pidFile, 'utf8')).pid === process.pid) fs.unlinkSync(pidFile); } catch { /* gone */ }
   });
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => process.exit(0));

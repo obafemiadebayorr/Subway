@@ -134,12 +134,14 @@ def find_agy_binary() -> Optional[str]:
         appdata = os.environ.get("APPDATA", "")
         localappdata = os.environ.get("LOCALAPPDATA", "")
         if appdata:
-            for ext in (".cmd", ".bat", ".exe", ""):
+            for ext in ("", ".cmd", ".bat", ".exe"):
+                candidates.append(os.path.join(HOME, ".gemini", "bin", f"agy{ext}"))
                 candidates.append(os.path.join(appdata, "npm", f"agy{ext}"))
         if localappdata:
             candidates.extend(glob.glob(os.path.join(localappdata, "Programs", "**", "agy*.cmd"), recursive=True))
             candidates.extend(glob.glob(os.path.join(localappdata, "Programs", "**", "agy*.bat"), recursive=True))
             candidates.extend(glob.glob(os.path.join(localappdata, "Programs", "**", "agy*.exe"), recursive=True))
+            candidates.extend(glob.glob(os.path.join(localappdata, "Programs", "**", "agy"), recursive=True))
     for candidate in candidates:
         if os.path.exists(candidate):
             return candidate

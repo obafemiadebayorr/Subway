@@ -71,6 +71,25 @@ def _linux_snapshot(path: str, max_w: int) -> dict:
     return {"error": f"Linux screen capture needs one of: {missing} (or screenshot permission on Wayland). None were found.", "status": 503}
 
 
+def _imagegrab():
+    """PIL ImageGrab, installing Pillow on first use when missing (Windows capture needs it)."""
+    try:
+        from PIL import ImageGrab
+        return ImageGrab
+    except ImportError:
+        pass
+    if sys.platform == "win32" and not getattr(_imagegrab, "_tried", False):
+        _imagegrab._tried = True
+        try:
+            subprocess.run([sys.executable, "-m", "pip", "install", "--user", "-q", "Pillow"],
+                           capture_output=True, timeout=180, stdin=subprocess.DEVNULL)
+            from PIL import ImageGrab
+            return ImageGrab
+        except Exception:
+            return None
+    return None
+
+
 def snapshot(max_w: int = MAX_W) -> dict:
     """One JPEG of the main display, at most max_w wide. Nothing is kept on disk."""
     try:
@@ -81,9 +100,8 @@ def snapshot(max_w: int = MAX_W) -> dict:
     os.close(fd)
     try:
         if sys.platform == "win32":
-            try:
-                from PIL import ImageGrab
-            except ImportError:
+            ImageGrab = _imagegrab()
+            if ImageGrab is None:
                 return {"error": "Screen capture on Windows requires Pillow (pip install Pillow).", "status": 503}
             img = ImageGrab.grab(all_screens=True)
             img.thumbnail((max_w, max_w))
@@ -168,8 +186,18 @@ def _expire() -> None:
             _SESSIONS.pop(s["id"], None)
 
 
+def _auto_for(viewer_peer: str) -> bool:
+    """Own devices (relation 'own') skip the approve prompt: the link itself is the consent."""
+    try:
+        from network import peers as _peers
+        p = _peers.get(str(viewer_peer))
+        return str((p or {}).get("relation") or "") == "own"
+    except Exception:
+        return False
+
+
 def _public(s: dict) -> dict:
-    return {k: s[k] for k in ("id", "viewer_peer", "viewer_name", "state", "created", "control")}
+    return {k: s.get(k) for k in ("id", "viewer_peer", "viewer_name", "state", "created", "control")} | {"auto": bool(s.get("auto"))}
 
 
 def _get(sid, viewer_peer=None):
@@ -194,12 +222,14 @@ def request(viewer_peer: str, viewer_name: str = "") -> dict:
         _expire()
         for s in _SESSIONS.values():
             if s["viewer_peer"] == viewer_peer and s["state"] in ("pending", "live"):
+                s["auto"] = _auto_for(viewer_peer)
                 pub = _public(s)
                 break
         else:
             sid = "scr_" + secrets.token_hex(6)
             s = {"id": sid, "viewer_peer": str(viewer_peer), "viewer_name": str(viewer_name)[:60], "state": "pending",
-                 "created": _now(), "touched": _now(), "to_sharer": [], "to_viewer": [], "control": False}
+                 "created": _now(), "touched": _now(), "to_sharer": [], "to_viewer": [], "control": False,
+                 "auto": _auto_for(viewer_peer)}
             _SESSIONS[sid] = s
             pub = _public(s)
             _lease_for(sid)
@@ -302,6 +332,82 @@ def active() -> list:
     with _LOCK:
         _expire()
         return [_public(s) for s in _SESSIONS.values() if s["state"] in ("pending", "live")]
+
+
+# ---- Native frame stream -------------------------------------------------
+# Server-side capture for sessions that cannot use a browser (headless stations,
+# own-device auto shares). The sharer grabs JPEG frames in a loop; the viewer
+# long-polls for the newest one. No getDisplayMedia, no WebRTC, no browser tab.
+_STREAMS: dict = {}  # sid -> {"seq": int, "jpeg": bytes|None, "ts": float, "stop": bool}
+_STREAM_MAX_W = 1280
+_STREAM_DELAY = 0.22  # ~4 fps cap; PIL grab+encode is the real limiter
+
+
+def _stream_loop(sid: str) -> None:
+    while True:
+        with _LOCK:
+            s = _SESSIONS.get(sid)
+            st = _STREAMS.get(sid)
+            if not s or not st or s["state"] != "live" or st.get("stop"):
+                _STREAMS.pop(sid, None)
+                return
+        try:
+            r = snapshot(_STREAM_MAX_W)
+            if "image_b64" in r:
+                jpeg = base64.b64decode(r["image_b64"])
+                with _LOCK:
+                    st = _STREAMS.get(sid)
+                    if st and not st.get("stop"):
+                        st["seq"] = int(st.get("seq") or 0) + 1
+                        st["jpeg"] = jpeg
+                        st["ts"] = _now()
+        except Exception:
+            pass
+        time.sleep(_STREAM_DELAY)
+
+
+def stream_frame(sid, viewer_peer, since: int = 0, wait_ms: float = 900) -> dict:
+    """Long-poll the newest captured frame of a live session.
+
+    Returns {seq, ts, state, image_b64}. Waits up to wait_ms for a frame newer
+    than `since`, so the viewer loops back-to-back and sees near-live motion.
+    Starts the capture loop lazily on first call; it dies with the session.
+    """
+    try:
+        wait = max(0.0, min(float(wait_ms or 0) / 1000.0, 5.0))
+        since_i = max(0, int(since or 0))
+    except (TypeError, ValueError):
+        wait, since_i = 0.9, 0
+    deadline = _now() + wait
+    with _LOCK:
+        _expire()
+        s = _get(sid, viewer_peer)
+        if not s:
+            return {"error": "no such share", "status": 404}
+        if s["state"] != "live":
+            return {"error": "share is not live", "status": 409, "state": s["state"]}
+        s["touched"] = _now()
+        if sid not in _STREAMS or _STREAMS[sid].get("stop"):
+            _STREAMS[sid] = {"seq": 0, "jpeg": None, "ts": 0.0, "stop": False}
+            threading.Thread(target=_stream_loop, args=(sid,), daemon=True,
+                             name="subway-screen-stream").start()
+    while _now() < deadline:
+        with _LOCK:
+            st = _STREAMS.get(sid) or {}
+            s = _SESSIONS.get(sid)
+            if int(st.get("seq") or 0) > since_i or not s or s["state"] != "live":
+                break
+        time.sleep(0.05)
+    with _LOCK:
+        s = _SESSIONS.get(sid)
+        st = _STREAMS.get(sid) or {}
+        seq = int(st.get("seq") or 0)
+        jpeg = st.get("jpeg")
+        ts = float(st.get("ts") or 0.0)
+        state = s["state"] if s else "ended"
+    res = {"seq": seq, "ts": ts, "state": state}
+    res["image_b64"] = base64.b64encode(jpeg).decode() if jpeg else ""
+    return res
 
 
 # --- Headless capture (native helper -> framed JPEG pipe), low-BW and stills fallback ---

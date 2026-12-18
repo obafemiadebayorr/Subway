@@ -172,9 +172,9 @@ After updating Subway, reconnect it in your chat (`/mcp`).
 
 ---
 
-## What's new in 1.4.4
+## What's new in 1.4.5
 
-The tunnel now works on npm and extension installs, Windows gets an OS sandbox (remote commands and workers run there) and no more pop-up windows, `station_term` works on linked stations, and disk hygiene cleans up after itself. See the [changelog](CHANGELOG.md).
+Your devices finally see each other: linked-station chats in the Thread Atlas, a remote IDE view (windows, tabs, active file, terminals), live screen share that needs no browser tab and auto-accepts between your own devices, remote commands that honor the granted sandbox, and a tunnel that stops flapping. See the [changelog](CHANGELOG.md).
 
 ---
 
