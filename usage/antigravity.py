@@ -60,6 +60,34 @@ def _parse_ts(value: Any) -> Optional[float]:
         return None
 
 
+def _quota_pools(hub: Dict[str, Any]) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
+    """(plan, pools) from one live hub's RetrieveUserQuotaSummary, or None."""
+    summary = _s._agy_rpc(hub, "RetrieveUserQuotaSummary").get("response") or {}
+    plan = ""
+    with contextlib.suppress(Exception):
+        status = _s._agy_rpc(hub, "GetUserStatus").get("userStatus") or {}
+        plan = ((status.get("planStatus") or {}).get("planInfo") or {}).get("planName") or ""
+    pools = []
+    for g in summary.get("groups") or []:
+        windows = []
+        for b in g.get("buckets") or []:
+            frac = b.get("remainingFraction")
+            left = round(float(frac) * 100, 1) if frac is not None else (0.0 if b.get("resetTime") else None)
+            weekly = b.get("window") == "weekly"
+            windows.append({
+                "key": "weekly" if weekly else "5h",
+                "label": "Weekly" if weekly else "5-hour",
+                "left_pct": left,
+                "resets_at": _s._parse_ts(b.get("resetTime")),
+                "disabled": bool(b.get("disabled")),
+                "note": b.get("description") or "",
+            })
+        windows.sort(key=lambda w: w["key"] != "5h")
+        pools.append({"key": re.sub(r"\W+", "_", (g.get("displayName") or "pool").lower()),
+                      "name": g.get("displayName") or "Pool", "windows": windows})
+    return (plan, pools) if pools else None
+
+
 def _fetch_agy_limits() -> Dict[str, Any]:
     hubs = _s._agy_hubs()
     if not hubs:
@@ -67,34 +95,69 @@ def _fetch_agy_limits() -> Dict[str, Any]:
     last_err: Optional[Exception] = None
     for hub in hubs:
         try:
-            summary = _s._agy_rpc(hub, "RetrieveUserQuotaSummary").get("response") or {}
-            plan = ""
-            with contextlib.suppress(Exception):
-                status = _s._agy_rpc(hub, "GetUserStatus").get("userStatus") or {}
-                plan = ((status.get("planStatus") or {}).get("planInfo") or {}).get("planName") or ""
-            pools = []
-            for g in summary.get("groups") or []:
-                windows = []
-                for b in g.get("buckets") or []:
-                    frac = b.get("remainingFraction")
-                    left = round(float(frac) * 100, 1) if frac is not None else (0.0 if b.get("resetTime") else None)
-                    weekly = b.get("window") == "weekly"
-                    windows.append({
-                        "key": "weekly" if weekly else "5h",
-                        "label": "Weekly" if weekly else "5-hour",
-                        "left_pct": left,
-                        "resets_at": _s._parse_ts(b.get("resetTime")),
-                        "disabled": bool(b.get("disabled")),
-                        "note": b.get("description") or "",
-                    })
-                windows.sort(key=lambda w: w["key"] != "5h")
-                pools.append({"key": re.sub(r"\W+", "_", (g.get("displayName") or "pool").lower()),
-                              "name": g.get("displayName") or "Pool", "windows": windows})
-            if pools:
-                return {"plan": plan, "pools": pools}
+            got = _quota_pools(hub)
+            if got:
+                return {"plan": got[0], "pools": got[1]}
             last_err = RuntimeError("no quota groups in response")
         except (OSError, ValueError, urllib.error.URLError) as e:
             last_err = e
+    raise RuntimeError(f"Antigravity quota call failed: {last_err}")
+
+
+def _gemini_roots(home_dir: Optional[str]) -> List[str]:
+    """~/.gemini roots an account home may point at: the dir itself, a whole home
+    containing .gemini, or the antigravity/antigravity-cli data dir's parent."""
+    h = os.path.abspath(os.path.expanduser(str(home_dir or "~")))
+    cands = [h, os.path.join(h, ".gemini")]
+    if os.path.basename(h.rstrip("/\\")) in ("antigravity", "antigravity-cli"):
+        cands.append(os.path.dirname(h))
+    roots: List[str] = []
+    for c in cands:
+        if (os.path.isdir(os.path.join(c, "antigravity"))
+                or os.path.isdir(os.path.join(c, "antigravity-cli"))) and c not in roots:
+            roots.append(c)
+    return roots
+
+
+def _agy_hubs_for_home(home_dir: Optional[str]) -> List[Dict[str, Any]]:
+    """Live hubs across both Antigravity data dirs under an account's gemini root."""
+    hubs: List[Dict[str, Any]] = []
+    seen = set()
+    for root in _gemini_roots(home_dir):
+        for sub in ("antigravity", "antigravity-cli"):
+            for hub in _s._agy_hubs(os.path.join(root, sub, "daemon")):
+                key = (int(hub.get("pid") or 0), int(hub.get("httpPort") or 0))
+                if key not in seen:
+                    seen.add(key)
+                    hubs.append(hub)
+    return hubs
+
+
+def _fetch_agy_limits_for_home(home_dir: Optional[str]) -> Dict[str, Any]:
+    """Quota pools for one account home; pools from same-login hubs merge by name."""
+    hubs = _agy_hubs_for_home(home_dir)
+    if not hubs:
+        raise RuntimeError("Antigravity is not running for this account")
+    plan = ""
+    pools: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    last_err: Optional[Exception] = None
+    for hub in hubs:
+        try:
+            got = _quota_pools(hub)
+            if not got:
+                last_err = RuntimeError("no quota groups in response")
+                continue
+            p, ps = got
+            plan = plan or p
+            for pool in ps:
+                if pool["name"] not in seen:
+                    seen.add(pool["name"])
+                    pools.append(pool)
+        except (OSError, ValueError, urllib.error.URLError) as e:
+            last_err = e
+    if pools:
+        return {"plan": plan, "pools": pools}
     raise RuntimeError(f"Antigravity quota call failed: {last_err}")
 
 

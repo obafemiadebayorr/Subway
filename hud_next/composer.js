@@ -184,6 +184,7 @@ const laneBtn=h("button",{class:"cmp-chipbtn",type:"button",title:"Which release
 const provBtn=h("button",{class:"cmp-chipbtn",type:"button"});const provDd=pop(provBtn,buildProviders,{wide:true});
 const modelBtn=h("button",{class:"cmp-chipbtn",type:"button"});const modelDd=pop(modelBtn,buildModels,{wide:true});
 const effortBtn=h("button",{class:"cmp-chipbtn",type:"button"});const effortDd=pop(effortBtn,buildEffort);
+const permBtn=h("button",{class:"cmp-chipbtn cmp-perm",type:"button",title:"Permission mode this provider's sessions start in"});const permDd=pop(permBtn,buildPerm);
 const clockBtn=h("button",{class:"cmp-chipbtn",type:"button",title:"When it runs: a time or a trigger"});const clockDd=pop(clockBtn,buildClock,{align:"end"});clockDd.el.querySelector(".cmp-pmenu").classList.add("sched");
 const modeBtn=h("button",{class:"cmp-chipbtn",type:"button",title:"Delegation mode"});const modeDd=pop(modeBtn,buildMode,{align:"end"});
 const sendBtn=h("button",{class:"cmp-send",type:"button",on:{click:()=>(st.responding||busy(laneOf()))&&!canSend()?stop():submit(false)}});
@@ -215,9 +216,20 @@ function playVoice(f){const same=voicePlay&&voicePlay.f===f;stopVoicePlay();if(s
 const appsBtn=h("button",{type:"button",class:"cmp-apps-go",title:"Connect apps"},ico("plug"),appsLbl);
 const appsDd=pop(appsBtn,buildApps);
 const appsEl=h("div",{class:"cmp-apps"},appsDd.el);
-const bar=h("div",{class:"cmp-bar"},plusDd.el,stashDd.el,fileIn,stDd.el,laneDd.el,provDd.el,modelDd.el,effortDd.el,appsEl,h("span",{class:"cmp-grow"}),clockDd.el,modeDd.el,voiceEl,sendBtn);
+const bar=h("div",{class:"cmp-bar"},plusDd.el,stashDd.el,fileIn,stDd.el,laneDd.el,provDd.el,modelDd.el,effortDd.el,permDd.el,appsEl,h("span",{class:"cmp-grow"}),clockDd.el,modeDd.el,voiceEl,sendBtn);
 const drop=h("div",{class:"cmp-drop","aria-hidden":"true"},"Drop files to attach");
 const card=h("div",{class:"cmp-card"},queueEl,trayList,cmdMenu,ta,bar,drop);
+/* Composer size: width and text height per device type (phone <640, tablet <1024, desktop), kept in
+   this browser and set in Settings > Appearance > Composer, which fires subway:cmp-size on each change. */
+const SZ_KEY="subway.cmpSize";
+const szDev=()=>innerWidth<640?"phone":innerWidth<1024?"tablet":"desktop";
+function szGet(){try{return(JSON.parse(localStorage.getItem(SZ_KEY)||"{}")||{})[szDev()]||{};}catch{return{};}}
+function szApply(){const s=szGet();  /* first call is after `el` exists (below) */
+  /* inline, so it wins over every layout's width rule (index.html, workspace panel); unset = that layout's own */
+  el.style.width=s.w===undefined?"":s.w?`min(${s.w}px, calc(100vw - 24px))`:"calc(100vw - 24px)";
+  ta.style.minHeight=s.h?s.h+"px":"";autosize();}
+let szLastDev=szDev();addEventListener("resize",()=>{const d=szDev();if(d!==szLastDev){szLastDev=d;szApply();}});
+addEventListener("storage",e=>{if(e.key===SZ_KEY)szApply();});document.addEventListener("subway:cmp-size",()=>szApply());
 const resSum=h("summary",{}),resBody=h("pre",{class:"cmp-result-body"});
 const resultEl=h("details",{class:"cmp-result",hidden:true},resSum,resBody);
 const footPlan=h("span",{class:"cmp-foot-plan"}),footBudget=h("span",{class:"cmp-foot-budget"});
@@ -314,7 +326,7 @@ const chatTo=h("div",{class:"cmp-chatto",hidden:true});
 const frame=h("div",{class:"cmp-frame"},head,chatTo,card,gitBar,resultEl,foot);
 const live=h("output",{class:"sr","aria-live":"polite"});
 const el=h("div",{class:"cmp",role:"dialog","aria-label":"Composer",hidden:true},frame,live);
-document.body.appendChild(el);
+document.body.appendChild(el);queueMicrotask(szApply);  /* after the whole script: autosize() reads lets declared below */
 
 /* ---------- menus ---------- */
 function buildApps(close){
@@ -444,6 +456,21 @@ function buildEffort(close){const m=model(),p=prov();
     onSelect:()=>{st.effort=e;st.lastEffort=e;st.effortNote="";try{if(st.provPicked)rememberProvPick(st.chat&&st.chat.id,st.prov,st.model,st.effort);}catch{}saveSel();renderAll();ta.focus();}})),
     h("div",{class:"cmp-mfoot"},`From ${p.src}`)];}
 function buildClock(close){return[schedulePanel(st.clock,w=>{st.clock=w;renderAll();ta.focus();},close)];}
+/* Permissions chip: the provider's own mode (Claude defaultMode, Codex approval_policy, agy preset…),
+   names read from its binary by providers/approval.py. Launch-only CLIs get it as a flag at spawn. */
+const PERM={};
+function loadPerm(id,force){if(!id||(PERM[id]&&!force))return;PERM[id]={loading:true};
+  fetch("/api/providers/approval?provider="+encodeURIComponent(id)).then(r=>r.json()).then(b=>{PERM[id]=(b&&b.approval)||{supported:false};renderAll();})
+    .catch(()=>{delete PERM[id];});}
+function setPerm(id,value){fetch("/api/providers/approval",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({provider:id,value})})
+  .then(r=>r.json().catch(()=>({}))).then(b=>{if(b&&b.ok===true){PERM[id]=b.approval;window.toast?.success?.("Permissions saved",{description:b.approval&&b.approval.applies==="launch"?"Subway passes it when it starts this CLI.":(b.approval&&b.approval.ide&&b.approval.ide.note)||"New sessions start in this mode."});}
+    else window.toast?.error?.("Couldn't save permissions",{description:(b&&b.error)||"Unknown error."});renderAll();})
+  .catch(()=>window.toast?.error?.("Couldn't save permissions",{description:"Couldn't reach the HUD."}));}
+function buildPerm(close){const p=prov(),a=PERM[p.id];
+  if(!a||a.loading)return[label("Permissions"),h("div",{class:"cmp-pop-empty"},"Loading…")];
+  if(!a.supported)return[label("Permissions"),h("div",{class:"cmp-pop-empty"},a.reason||`${p.label} has no permission mode.`)];
+  return[h("div",{class:"cmp-mlabel"},`Permissions · ${p.label}`),...(a.options||[]).map(o=>item({title:o.label,hint:o.hint||undefined,checked:o.value===a.value,close,onSelect:()=>{if(o.value!==a.value)setPerm(p.id,o.value);ta.focus();}})),
+    h("div",{class:"cmp-mfoot"},a.applies==="launch"?a.reason||"Passed as a flag when Subway starts it":`Saved in ${a.file||"its settings"}`)];}
 function buildMode(close){return[label("Delegation"),...MODES.map(m=>item({icon:m.i,title:m.label,hint:m.d,checked:st.mode===m.id,close,onSelect:()=>{st.mode=m.id;renderAll();ta.focus();}}))];}
 function buildPrincipal(close){
   const tog=h("button",{class:"cmp-item",type:"button",role:"menuitemcheckbox","data-item":"","aria-checked":String(st.handoff),
@@ -864,6 +891,8 @@ function renderBar(){const p=prov(),m=model(),hide=!!st.target;const fname=m.fus
   provBtn.replaceChildren(pmark(p),h("span",{class:"cmp-lbl"},p.label),ico("caret-down","cmp-chev"));provBtn.setAttribute("aria-label",`Provider: ${p.label}. Change`);
   modelBtn.replaceChildren(h("span",{class:"cmp-lbl"},fname),ico("caret-down","cmp-chev"));modelBtn.setAttribute("aria-label",`Model: ${fname}. Change`);
   provDd.el.hidden=modelDd.el.hidden=hide;
+  loadPerm(p.id);const pa=PERM[p.id];permDd.el.hidden=hide||!pa||!!pa.loading||!pa.supported;
+  if(!permDd.el.hidden){const o=(pa.options||[]).find(x=>x.value===pa.value),pl=o?o.label:String(pa.value||"");permBtn.replaceChildren(ico("lock-simple"),h("span",{class:"cmp-lbl"},pl));permBtn.setAttribute("aria-label",`Permissions: ${pl}. Change`);}
   effortDd.el.hidden=hide||(!m.fusion&&(Array.isArray(m.efforts)&&!m.efforts.length));
   if(!effortDd.el.hidden){if(m.fusion){const s=parseFusionPair(st.effort)||fusionDefault(m.fusion);effortBtn.classList.remove("muted");effortBtn.replaceChildren(h("span",{class:"cmp-lbl"},`Lead ${s.leadEffort||""} + Sidekick ${s.sidekickEffort||""}`.trim()));effortBtn.setAttribute("aria-label",`Fusion: lead ${s.leadEffort||""} + sidekick ${s.sidekickEffort||""}. Change`.replace(/\s+\./g,"."));}
     else if(m.efforts===null){effortBtn.replaceChildren(ico("lightning"),h("span",{class:"cmp-lbl"},"Effort not sent"));effortBtn.classList.add("muted");effortBtn.setAttribute("aria-label",`Effort: not sent, ${m.name} levels unknown`);}

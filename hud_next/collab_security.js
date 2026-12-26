@@ -48,20 +48,19 @@ function secEvents() {
 
 function stationsCard(peers, esc) {
   if (!peers || !peers.length) {
-    return `<div class="cb-card sc-card"><div class="cb-h">Linked stations</div><div class="cb-muted">No linked stations yet. Link one from People.</div></div>`;
+    return `<div class="cb-card se-card"><h2 class="se-h">Linked stations</h2><div class="cb-muted">No linked stations yet. Link one from People.</div></div>`;
   }
   const rows = peers.map((p) => {
     const name = esc(p.name || p.alias || p.display_name || "Station");
     const rel = esc(p.relation || "partner");
     const fp = esc(fingerprint(p && p.station && p.station.pk));
     const ls = p.last_seen ? ago(p.last_seen) : "never";
-    return `<div class="sc-st">
-      <div><strong>${name}</strong> <span class="sc-chip">${rel}</span> <span class="sc-chip route">${esc(routeChip(p))}</span></div>
-      <div class="sc-fp" title="Key fingerprint">${fp}</div>
-      <div class="cb-muted">Last seen ${esc(ls)}</div>
+    return `<div class="se-st">
+      <strong>${name}</strong>
+      <dl class="se-dl"><dt>Whose</dt><dd>${rel === "own" ? "Yours" : "Partner"}</dd><dt>Connection</dt><dd>${esc(routeChip(p))}</dd><dt>Key fingerprint</dt><dd class="se-fp">${fp}</dd><dt>Last seen</dt><dd>${esc(ls)}</dd></dl>
     </div>`;
   }).join("");
-  return `<div class="cb-card sc-card"><div class="cb-h">Linked stations</div>${rows}</div>`;
+  return `<div class="cb-card se-card"><h2 class="se-h">Linked stations</h2>${rows}</div>`;
 }
 
 function rotateCard(esc) {
@@ -79,11 +78,11 @@ function rotateCard(esc) {
         if (r.ok) return `<li>${st} <span>ok</span></li>`;
         return `<li class="err">${st}: ${esc(r.error || "error")} — Re-link this station</li>`;
       }).join("");
-      res = `<ul class="sc-res">${items}</ul>`;
+      res = `<ul class="se-res">${items}</ul>`;
     }
   }
-  return `<div class="cb-card sc-card">
-    <div class="cb-h">Rotate keys</div>
+  return `<div class="cb-card se-card">
+    <h2 class="se-h">Rotate keys</h2>
     <div class="cb-muted">Make a new encryption key for this station. Use it after you unlink someone you no longer trust. Linked stations are told the new key automatically. Offline ones need to be re-linked.</div>
     <div><button class="cb-btn danger" data-sec="rotate" ${btnAttr}>${esc(btnLabel)}</button></div>
     ${res}
@@ -93,7 +92,7 @@ function rotateCard(esc) {
 function eventsCard(esc) {
   const filters = ["all", "warn", "info"].map((f) => {
     const label = f === "all" ? "All" : f === "warn" ? "Warnings" : "Info";
-    return `<button class="cb-seg ${T.filter === f ? "on" : ""}" data-sec-filter="${f}">${label}</button>`;
+    return `<button type="button" aria-pressed="${T.filter === f}" data-sec-filter="${f}">${label}</button>`;
   }).join("");
   let body = "";
   if (T.auditErr) {
@@ -110,11 +109,11 @@ function eventsCard(esc) {
         const sev = meta[1];
         const label = esc(meta[0] + (e.peer || e.actor ? " " + (e.peer || e.actor) : ""));
         const who = esc(e.actor || e.peer || "");
-        return `<div class="sc-ev"><span class="sc-dot ${sev}"></span><div><div>${label}</div><div class="cb-muted">${who} ${esc(ago(e.ts))}</div></div></div>`;
+        return `<div class="se-ev"><span class="se-dot ${sev}"></span><div><div>${label}</div><div class="cb-muted">${who} ${esc(ago(e.ts))}</div></div></div>`;
       }).join("");
     }
   }
-  return `<div class="cb-card sc-card"><div class="cb-h">Recent security events</div><div class="cb-seg-row">${filters}</div>${body}</div>`;
+  return `<div class="cb-card se-card"><div class="se-top"><h2 class="se-h">Recent security events</h2><div class="cb-seg" role="group" aria-label="Show">${filters}</div></div>${body}</div>`;
 }
 
 function accessCard(peers, ctx) {
@@ -126,10 +125,11 @@ function accessCard(peers, ctx) {
     const chats = g.chats != null ? String(g.chats) : "—";
     const spawn = g.spawn != null ? String(g.spawn) : "—";
     const land = g.land != null ? String(g.land) : "—";
-    const swarm = g.swarm ? "On" : "Off";
-    return `<div class="pp-acc-row"><strong>${name}</strong><div class="cb-muted">Preset: ${preset}</div><div class="cb-muted">Chats: ${ctx.esc(chats)} · Spawn: ${ctx.esc(spawn)} · Land: ${ctx.esc(land)}</div><div class="cb-muted">Mode C: ${swarm} <span>(Change it on the People tab)</span></div></div>`;
+    const swarm = g.swarm === "on" ? "On" : "Off";
+    return `<div class="se-st"><strong>${name}</strong>
+      <dl class="se-dl"><dt>Access</dt><dd>${preset}</dd><dt>Chats</dt><dd>${ctx.esc(chats)}</dd><dt>Start workers</dt><dd>${ctx.esc(spawn)}</dd><dt>Change files</dt><dd>${ctx.esc(land)}</dd><dt>Mode C</dt><dd>${swarm}</dd></dl></div>`;
   }).join("");
-  return `<div class="cb-card sc-card"><div class="cb-h">Access summary</div>${rows}</div>`;
+  return `<div class="cb-card se-card"><div class="se-top"><h2 class="se-h">Access summary</h2><a class="se-link" href="#collab/people">Change on People</a></div>${rows}</div>`;
 }
 
 let bound = false;
@@ -186,26 +186,29 @@ export function securityTab(ctx) {
       .finally(() => { T.auditReady = true; T.loading = false; rerender(); });
   }
   const peers = ctx.peers || [];
-  return `<div class="sc-grid" data-sec-root>`
-    + `<div class="sc-col">${stationsCard(peers, ctx.esc)}${eventsCard(ctx.esc)}</div>`
-    + `<div class="sc-col">${rotateCard(ctx.esc)}${accessCard(peers, ctx)}</div>`
+  return `<div class="se-grid" data-sec-root>`
+    + `<div class="se-col">${stationsCard(peers, ctx.esc)}${eventsCard(ctx.esc)}</div>`
+    + `<div class="se-col">${rotateCard(ctx.esc)}${accessCard(peers, ctx)}</div>`
     + `</div>`;
 }
 
 export const SECCSS = `
-.sc-grid{display:grid;gap:16px;padding:0;grid-template-columns:minmax(0,1fr)}
-@media (min-width:1200px){.sc-grid{grid-template-columns:minmax(0,1.5fr) minmax(0,1fr)}}
-.sc-col{display:grid;gap:16px;align-content:start;min-width:0}
-.sc-card{padding:14px;display:grid;gap:12px;min-width:0}
-.sc-st{display:grid;gap:6px;padding:10px 12px;border-radius:10px;background:var(--ground);min-width:0;overflow-wrap:anywhere}
-.sc-fp{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:13px;letter-spacing:.04em;overflow-wrap:anywhere}
-.sc-chip{font-size:11px;font-weight:600;padding:2px 8px;border-radius:99px;border:1px solid var(--hair, var(--line));color:var(--muted);display:inline-block;margin-right:4px}
-.sc-chip.route{background:var(--sky-chip-hi, rgba(90,122,140,.12));color:var(--sky-ink, var(--accent));border-color:transparent}
-.sc-res{list-style:none;margin:0;padding:0;display:grid;gap:6px;font-size:12.5px;overflow-wrap:anywhere}
-.sc-res .err{color:#A23B2A}
-.sc-ev{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--hair, var(--line));min-width:0;overflow-wrap:anywhere}
-.sc-dot{width:var(--dot);height:var(--dot);border-radius:50%;flex:none;margin-top:6px;background:var(--sky-shade, var(--muted))}
-.sc-dot.warn{background:var(--ochre, #b7791f)}
-.sc-dot.info{background:var(--muted)}
-.cb-seg-row{display:flex;gap:6px;flex-wrap:wrap}
+.se-grid{display:grid;gap:16px;padding:0;grid-template-columns:minmax(0,1fr)}
+@media (min-width:1200px){.se-grid{grid-template-columns:minmax(0,1.5fr) minmax(0,1fr)}}
+.se-col{display:grid;gap:16px;align-content:start;min-width:0}
+.se-card{padding:16px;display:grid;gap:12px;min-width:0;font-size:13px;line-height:1.5}
+@media (min-width:640px){.se-card{padding:20px}}
+.se-h{margin:0;font-size:15px;font-weight:600;line-height:1.4}
+.se-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px}
+.se-link{font-size:13px;font-weight:500;color:var(--sky-ink)}
+.se-dl{display:grid;grid-template-columns:minmax(96px,max-content) minmax(0,1fr);gap:4px 20px;margin:0}
+.se-dl dt{color:var(--muted)}.se-dl dd{margin:0}
+.se-st{display:grid;gap:8px;padding-top:12px;border-top:1px solid var(--hair);min-width:0;overflow-wrap:anywhere}
+.se-fp{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:13px;letter-spacing:.04em;overflow-wrap:anywhere}
+.se-res{list-style:none;margin:0;padding:0;display:grid;gap:6px;font-size:12.5px;overflow-wrap:anywhere}
+.se-res .err{color:#A23B2A}
+.se-ev{display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--hair, var(--line));min-width:0;overflow-wrap:anywhere}
+.se-dot{width:var(--dot);height:var(--dot);border-radius:50%;flex:none;margin-top:6px;background:var(--sky-shade, var(--muted))}
+.se-dot.warn{background:var(--ochre, #b7791f)}
+.se-dot.info{background:var(--muted)}
 `;

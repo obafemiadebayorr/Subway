@@ -1828,6 +1828,11 @@ def t_spin_worker(role: str = "", prompt: str = "", provider: str = "auto", trac
         except Exception:
             pass
     max_tokens, _cap_note = token_cap_for(max_tokens, independent=_is_principal_class_thread(thread_kind))
+    if str(station or "").strip().lower() == "auto":
+        # Score this station with the linked ones; it keeps the work when it has the most room.
+        from network import peers as _peers
+        _pick = _peers.pick_best_station(provider=str(provider or ""), include_local=True)
+        station = "" if _pick.get("local") or not _pick.get("peer") else str(_pick.get("station") or "")
     if station:
         from network import peers as _peers
         det = _s._detected_chat()
@@ -1890,7 +1895,9 @@ def t_spin_worker(role: str = "", prompt: str = "", provider: str = "auto", trac
                 max_tokens = int(wf_pat["max_tokens"])
             if not max_tool_calls and wf_pat.get("max_tool_calls"):
                 max_tool_calls = int(wf_pat["max_tool_calls"])
-            if effort == "auto" and wf_pat.get("effort"):
+            # A model id that names its effort (gemini-helium-high) keeps it; the pattern only fills a gap.
+            _named_sfx = str(model or "").rsplit("-", 1)[-1].lower() if "-" in str(model or "") else ""
+            if effort == "auto" and wf_pat.get("effort") and _named_sfx not in _s.LADDER:
                 effort = str(wf_pat["effort"])
             _auto_rev = False
             try:
@@ -2233,6 +2240,7 @@ def t_spin_worker(role: str = "", prompt: str = "", provider: str = "auto", trac
     lineage_parent = _s._lineage_parent()
     permission_mode, mode = _s._inherit_from_parent(lineage_parent, _s._MODE_ALIASES.get(permission_mode, permission_mode),
                                                  (mode or "standard").lower())
+    _picked_perm = permission_mode  # set by the caller or inherited from a parent
     permission_mode = permission_mode or _s.get_permission_mode(_s._self_id())
     if permission_mode not in _s.PERMISSION_MODES:
         return f"Error: unknown permission_mode '{permission_mode}'. Must be one of {', '.join(_s.PERMISSION_MODES)}."
@@ -2247,6 +2255,8 @@ def t_spin_worker(role: str = "", prompt: str = "", provider: str = "auto", trac
     if selected_provider == "god":
         selected_provider, selected_mode = "auto", "god"
     selected_provider = {"claude-code": "claude", "opencode2": "opencode", "agy": "antigravity", "ollama": "local", "github-copilot": "copilot"}.get(selected_provider, selected_provider)
+    if not _picked_perm and (_lm := __import__("providers.approval", fromlist=["x"]).launch_mode(selected_provider)):
+        permission_mode = _lm  # the mode picked in the HUD for a CLI that only takes it as a flag
     custom_map = {p["id"]: p for p in _s.load_custom_providers()}
     valid_providers = ("auto", "claude", "opencode", "antigravity", "local", "copilot", "pi", "cursor", "codex", "qwen", "kiro", "kimi", "vibe", "devin", "apple") + tuple(custom_map.keys())
     if selected_provider not in valid_providers:

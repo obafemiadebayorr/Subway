@@ -22,6 +22,12 @@ CATALOG_PATH = Path(__file__).with_name("install_catalog.json")
 # Providers with no install.py detection key are recognised by their binary.
 _BIN_FALLBACK = frozenset({"gemini", "local"})
 
+# Where provider installers put their CLIs when that folder isn't on PATH.
+_CLI_DIRS = (
+    "~/.gemini/bin", "~/.antigravity/bin", "~/.local/bin", "~/.opencode/bin",
+    "~/.vibe/bin", "/opt/homebrew/bin", "/usr/local/bin",
+)
+
 _OS_NAMES = {
     "darwin": "Darwin",
     "mac": "Darwin",
@@ -295,6 +301,86 @@ def install_payload(
         "needs_account": bool(entry.get("needs_account")),
         "detected": _detected_keys(envs),
     }
+
+
+def find_cli(name: str, which: Callable[[str], str | None] = shutil.which) -> str | None:
+    """A provider CLI on PATH, or in the folders its own installer uses.
+
+    A HUD started by an editor or at login often has a shorter PATH than the
+    user's shell. The extra folders are skipped when a caller passes ``which``.
+    """
+    if not name:
+        return None
+    found = which(name)
+    if not found and which is shutil.which:
+        found = shutil.which(name, path=os.pathsep.join(os.path.expanduser(d) for d in _CLI_DIRS))
+    return found
+
+
+def update_command(entry: dict[str, Any]) -> list[str]:
+    """The argv that updates this CLI: its own updater, else npm at the latest version."""
+    own = entry.get("update")
+    if isinstance(own, list) and own:
+        return [str(a) for a in own]
+    npm = entry.get("npm")
+    if isinstance(npm, list) and len(npm) > 1:
+        return [str(a) for a in npm[:-1]] + [f"{npm[-1]}@latest"]
+    return []
+
+
+def update_payload(
+    key: Any,
+    *,
+    runner: Callable[..., Any] | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    version: Callable[[str], str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Shape for POST /api/providers/update. Catalog commands only, never request-supplied."""
+    name = str(key or "")
+    entry = next((item for item in load_catalog() if item.get("key") == name), None)
+    if entry is None:
+        return 400, {"error": "unknown provider"}
+    label = str(entry.get("name") or name)
+    cmd = update_command(entry)
+    if not cmd:
+        return 400, {"error": f"{label} has no update command; it updates itself or from its own app."}
+    if not find_cli(str(entry.get("bin") or ""), which):
+        return 200, {"ok": False, "changed": False, "message": f"{label} is not installed."}
+    program = find_cli(cmd[0], which)
+    if not program:
+        return 200, {"ok": False, "changed": False, "message": f"Updating {label} needs {cmd[0]}, which isn't installed."}
+
+    if version is None:
+        def version(provider: str) -> str:
+            from providers.status import provider_status
+            return str(provider_status(provider, force=True).get("version") or "")
+    run = runner
+    if run is None:
+        def run(argv):  # type: ignore[no-redef]
+            # No terminal here: an updater that asks a question gets end-of-file, not a hang.
+            return subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=600, stdin=subprocess.DEVNULL)
+
+    shown = shlex.join(cmd)
+    before = version(name)
+    try:
+        result = run([program, *cmd[1:]])
+    except subprocess.TimeoutExpired:
+        return 200, {"ok": False, "changed": False, "ran": shown, "message": f"{shown} was still running after 10 minutes and was stopped."}
+    except Exception as exc:
+        return 200, {"ok": False, "changed": False, "ran": shown, "message": f"Couldn't run {shown}: {exc}"}
+    code = getattr(result, "returncode", result)
+    if code != 0:
+        detail = _failure_detail(result)
+        return 200, {"ok": False, "changed": False, "ran": shown,
+                     "message": f"{shown} failed (exit {code})" + (f": {detail}" if detail else "")}
+    after = version(name)
+    changed = bool(after) and after != before
+    if changed:
+        message = f"{label} is now {after}" + (f" (was {before})." if before else ".")
+    else:
+        message = f"{label} is already on the latest version" + (f", {after}." if after else ".")
+    return 200, {"ok": True, "changed": changed, "ran": shown, "before": before, "after": after, "message": message}
 
 
 def uninstall_payload(

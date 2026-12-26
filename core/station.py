@@ -15,6 +15,36 @@ def get_display_name() -> str:
     return host[:-6] if host.lower().endswith(".local") else host
 
 
+def get_person_name() -> str:
+    """The person's display name from config.json (`display_name`), else the OS first name."""
+    try:
+        cfg = _s._load_json("config.json") or {}
+    except Exception:
+        cfg = {}
+    name = str(cfg.get("display_name") or "").strip() if isinstance(cfg, dict) else ""
+    if name:
+        return name[:60]
+    full = ""
+    try:
+        if os.name == "nt":
+            import ctypes
+            size = ctypes.c_ulong(0)
+            ctypes.windll.secur32.GetUserNameExW(3, None, ctypes.byref(size))
+            if size.value:
+                buf = ctypes.create_unicode_buffer(size.value)
+                if ctypes.windll.secur32.GetUserNameExW(3, buf, ctypes.byref(size)):
+                    full = buf.value
+        else:
+            import pwd
+            full = pwd.getpwuid(os.getuid()).pw_gecos.split(",")[0]
+    except Exception:
+        full = ""
+    first = (full or "").strip().split()
+    if first:
+        return first[0][:40]
+    return (os.environ.get("USER") or os.environ.get("USERNAME") or "user")[:40]
+
+
 def get_station_id() -> str:
     path = os.path.join(_s.SUBWAY_DIR, "station_id.txt")
     if os.path.exists(path):

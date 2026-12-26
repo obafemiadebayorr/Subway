@@ -187,9 +187,20 @@ def _local_account(cfg: Dict[str, Any], card: Dict[str, Any], active: str) -> Di
     person = (str(cfg.get("person") or "").strip()
               or str(card.get("person") or "").strip()
               or (os.environ.get("USER") or os.environ.get("USERNAME") or "user"))
-    display_name = (str(cfg.get("display_name") or cfg.get("station_name") or "").strip()
-                    or str(card.get("display_name") or "").strip()
-                    or person)
+    # Person name (human) and device name (this machine) are separate identities.
+    display_name = str(cfg.get("display_name") or "").strip() or _greeting_name(person)
+    station_name = str(cfg.get("station_name") or "").strip()
+    if not station_name:
+        try:
+            import socket
+            host = str(socket.gethostname() or "").strip()
+        except Exception:
+            host = ""
+        if host.lower().endswith(".local"):
+            host = host[:-6]
+        station_name = host[:60]
+    if not station_name:
+        station_name = person
     station_id = str(card.get("station_id") or "").strip()
     if not station_id:
         try:
@@ -202,9 +213,10 @@ def _local_account(cfg: Dict[str, Any], card: Dict[str, Any], active: str) -> Di
         "id": _LOCAL_ACCOUNT_ID,
         "type": "local",
         "kind": "station",
-        "name": display_name,
+        "name": station_name,
         "person": person,
         "display_name": display_name,
+        "station_name": station_name,
         "station_id": station_id,
         "local": True,
         "active": bool(is_active),
@@ -289,8 +301,9 @@ def _accounts_payload() -> Dict[str, Any]:
     return {
         "ok": True,
         "person": local["person"],
-        "greeting_name": _greeting_name(local["person"]),
+        "greeting_name": str(local["display_name"] or "").strip()[:40] or _greeting_name(local["person"]),
         "display_name": local["display_name"],
+        "station_name": local["station_name"],
         "station_id": local["station_id"],
         "name": local["name"],
         "active": active,
@@ -298,11 +311,13 @@ def _accounts_payload() -> Dict[str, Any]:
         "identity": {
             "person": local["person"],
             "display_name": local["display_name"],
+            "station_name": local["station_name"],
             "station_id": local["station_id"],
         },
         "station": {
             "person": local["person"],
             "display_name": local["display_name"],
+            "station_name": local["station_name"],
             "station_id": local["station_id"],
             "name": local["name"],
         },
@@ -358,25 +373,34 @@ def _apply_account_switch(payload: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
                 cfg["person"] = pv
             else:
                 cfg.pop("person", None)
-        # --- display name ---
+        # --- person display name (never touches station_name) ---
         applied_name = None
-        name_keys = ("display_name", "station_name", "name")
-        if any(k in payload for k in name_keys) or kind in ("display_name", "name", "set_display_name"):
-            name_raw = payload.get("display_name", payload.get("station_name", payload.get("name")))
+        if any(k in payload for k in ("display_name", "name")) or kind in ("display_name", "name", "set_display_name"):
+            name_raw = payload.get("display_name", payload.get("name"))
             nm = str(name_raw or "").strip()[:60]
             if nm:
                 cfg["display_name"] = nm
-                cfg["station_name"] = nm
             else:
                 cfg.pop("display_name", None)
-                cfg.pop("station_name", None)
             applied_name = nm
             # a renamed local identity switches back to the local account
             cfg["active_station"] = _LOCAL_ACCOUNT_ID
             cfg.pop("active_peer", None)
+        # --- device name (never touches display_name) ---
+        applied_station = None
+        if "station_name" in payload or kind in ("station_name", "rename_device", "device_name"):
+            dn_raw = payload.get("station_name")
+            dn = str(dn_raw or "").strip()[:60]
+            if dn:
+                cfg["station_name"] = dn
+            else:
+                cfg.pop("station_name", None)
+            applied_station = dn
         _s._save_json("config.json", cfg)
         final_name = str(applied_name if applied_name is not None
-                         else (cfg.get("display_name") or cfg.get("station_name") or "")).strip()
+                         else (cfg.get("display_name") or "")).strip()
+        final_station = str(applied_station if applied_station is not None
+                            else (cfg.get("station_name") or "")).strip()
     # clear station identity cache + mark HUD snapshot stale (incl. /api/station, /api/accounts)
     with _STATION_LOCK:
         _STATION_CACHE["val"] = None
@@ -389,7 +413,28 @@ def _apply_account_switch(payload: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]
         _s.mark_hud_cache_stale()
     except Exception:
         pass
-    return True, {"ok": True, "display_name": final_name}
+    if applied_name is not None:
+        _push_person_name(final_name)
+    return True, {"ok": True, "display_name": final_name, "station_name": final_station}
+
+
+def _push_person_name(display_name: str) -> None:
+    """Best-effort: send the person name to linked OWN stations; never device id/name."""
+    try:
+        targets = _linked_own_stations(_LOCAL_ACCOUNT_ID)
+        if not targets:
+            return
+        from network import peers as _peers
+        for p in targets:
+            pid = str(p.get("peer_id") or "").strip()
+            if not pid:
+                continue
+            try:
+                _peers.call(pid, "POST", "/api/peer/identity", {"display_name": display_name}, timeout=8)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 
@@ -507,7 +552,7 @@ AUDITED = frozenset({"/api/chatapps/mcp", "/api/acp_pump/close", "/api/peer/thre
     "/api/budget", "/api/chat_budget", "/api/pair/approve", "/api/pair/deny", "/api/pair/revoke", "/api/pair/rename", "/api/worker/instruct", "/api/devices/grant",
     "/api/claim", "/api/release", "/api/landing/resolve", "/api/landing/drop", "/api/landing/merge", "/api/landing/discard", "/api/worker_archive", "/api/worker_unarchive", "/api/worker_remediate", "/api/clear_history",
     "/api/iteration/start", "/api/iteration/stop", "/api/thread/rewind", "/api/thread/fork",
-    "/api/peer/prepare", "/api/peer/complete", "/api/peers/allowance", "/api/peers/grants", "/api/peers/controller", "/api/peers/rotate_keys", "/api/peer/unlink", "/api/peer/wake", "/api/peer/link", "/api/peer/screen/request", "/api/screen/answer", "/api/screen/control", "/api/ship/start", "/api/ship/advance", "/api/peer/thread/pen", "/api/vms/action",
+    "/api/peer/prepare", "/api/peer/complete", "/api/peers/allowance", "/api/peers/grants", "/api/peers/controller", "/api/peers/rotate_keys", "/api/peer/unlink", "/api/peer/wake", "/api/peer/link", "/api/peer/identity", "/api/peer/screen/request", "/api/screen/answer", "/api/screen/control", "/api/ship/start", "/api/ship/advance", "/api/peer/thread/pen", "/api/vms/action",
     "/api/git/switch", "/api/git/commit_push", "/api/project/scripts/add", "/api/project/scripts/remove", "/api/project/scripts/run",
     "/api/schedules/add", "/api/schedules/toggle", "/api/schedules/remove", "/api/schedules/prune_stale",
     "/api/auth/logout", "/api/accounts/switch"})
@@ -1186,6 +1231,11 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
                 self.send_json({"providers": provider_status_mod.all_status(refresh=refresh)})
             except Exception as e:
                 self.send_json({"providers": [], "error": str(e)}, status=500)
+            return
+        if path == "/api/providers/approval":
+            if self._gate(api=True):
+                key = (query.get("provider") or [""])[0]
+                self.send_json({"provider": key, "approval": __import__("providers.approval", fromlist=["x"]).safe_get(key)})
             return
         if path == "/api/providers/login":
             if not self._gate(api=True):
@@ -2374,9 +2424,9 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
             from core import station
             card = station.get_station_card()
             if me.get("relation") == "own" or not station.telemetry_valid(card.get("telemetry")):
-                if not station.telemetry_valid(card.get("telemetry")):
-                    card["telemetry"] = station.collect_host_telemetry()
-            self.send_json({"station": card})
+                # An own station places work here, so it gets resources read now, not a stored card.
+                card["telemetry"] = _peers._telemetry_snapshot()
+            self.send_json({"station": card, "now": time.time()})
             return
 
         if path == "/api/peer/mcp":
@@ -2763,6 +2813,17 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
             else:
                 status, body = provider_login.login_payload((payload or {}).get("key"))
             self.send_json(body, status=status)
+            return
+        if path == "/api/providers/approval":
+            if self._gate(api=True) and (payload := self._read_payload()) is not None:
+                status, body = __import__("providers.approval", fromlist=["x"]).set_payload(payload)
+                self.send_json(body, status=status)
+            return
+        if path == "/api/providers/update":
+            if self._gate(api=True) and (payload := self._read_payload()) is not None:
+                from providers import setup as provider_setup
+                status, body = provider_setup.update_payload(payload.get("key"))
+                self.send_json(body, status=status)
             return
         if path == "/api/providers/uninstall":
             if not self._gate(api=True):
@@ -3924,6 +3985,37 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
                 status = "launching"
             self.send_json({"ok": True, "worker_id": wid, "status": status, "result": str(res)[:400]})
             return
+        elif path == "/api/peer/identity":
+            if not self._gate(api=True):
+                return
+            if "station_name" in payload or "station_id" in payload:
+                self._deny(400, "identity carries display_name only")
+                return
+            from network import peers as _peers
+            me = _peers.by_device(getattr(self, "_device_id", "") or "")
+            if not me or str(me.get("relation") or "partner").strip().lower() != "own":
+                self._deny(403, "only own stations may share the person name")
+                return
+            nm = str(payload.get("display_name") or "").strip()[:60]
+            with _s._state_lock("config"):
+                cfg = _s._load_json("config.json") or {}
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                if nm:
+                    cfg["display_name"] = nm
+                else:
+                    cfg.pop("display_name", None)
+                _s._save_json("config.json", cfg)
+            with _STATION_LOCK:
+                _STATION_CACHE["val"] = None
+                _STATION_CACHE["at"] = 0.0
+                _STATION_CACHE["busy"] = False
+            try:
+                _s.mark_hud_cache_stale()
+            except Exception:
+                pass
+            self.send_json({"ok": True, "display_name": nm})
+            return
         elif path == "/api/peers/alias":
             if pairing._normalise_scope(getattr(self, "_scope", "full")) != pairing.SCOPE_FULL:
                 self._deny(403, "pairing needs a full-access device")
@@ -4713,6 +4805,17 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
                 self._json(res, status=code)
             except Exception as e:
                 self._json({"ok": False, "error": str(e)}, status=500)
+        elif path == "/api/peer/telemetry":
+            # A linked own station's resources, pushed when its workers change (placement reads this first).
+            from network import peers as _peers
+            me = _peers.by_device(getattr(self, "_device_id", "") or "") if pairing._normalise_scope(getattr(self, "_scope", "full")) == pairing.SCOPE_PEER else None
+            if not me or str(me.get("relation") or "partner") != "own":
+                self._deny(403, "own station relation required")
+                return
+            if not _peers.note_peer_telemetry(me.get("peer_id"), payload.get("telemetry"), payload.get("now")):
+                self._deny(400, "telemetry must be an object")
+                return
+            self.send_json({"ok": True})
         elif path == "/api/peer/mail":
             from network import peers as _peers
             me = _peers.by_device(getattr(self, "_device_id", "") or "") if pairing._normalise_scope(getattr(self, "_scope", "full")) == pairing.SCOPE_PEER else None
@@ -4767,12 +4870,14 @@ class SubwayHUDHandler(StreamingMixin, http.server.BaseHTTPRequestHandler):
                 self.send_json(info, status=400)
                 return
             out = _accounts_payload()
-            out.update(info)            # ok + display_name (+ any extra fields)
+            out.update(info)            # ok + display_name/station_name (+ any extra fields)
             out["ok"] = True
-            # display_name reflects the just-persisted name immediately
-            if info.get("display_name"):
+            # names reflect the just-persisted values immediately; name stays the device name
+            if info.get("display_name") is not None:
                 out["display_name"] = info["display_name"]
-                out["name"] = info["display_name"]
+            if info.get("station_name") is not None:
+                out["station_name"] = info["station_name"]
+                out["name"] = info["station_name"]
             self.send_json(out)
             return
         else:

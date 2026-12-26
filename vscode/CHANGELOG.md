@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.18 - 2026-12-21
+
+- **Bundled server 1.4.6**: update provider CLIs and set each provider's permission mode from Settings > Providers, size the composer per screen, and use the cleaner Devices, Collab and Providers pages. Claude's permission mode set in Subway now also applies to the Claude extension in this editor.
+
 ## 0.1.17 - 2026-12-18
 
 - **Remote IDE view**: the extension reports open windows, tabs, the active file and selection, and terminals to the HUD, so linked stations with the "See my IDE" grant can see what this editor is doing and preview shared files.

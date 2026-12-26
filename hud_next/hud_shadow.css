@@ -1753,6 +1753,7 @@ dialog .rows.worker-grid { grid-template-columns: minmax(0, 1fr); }
   --cmp-dim: color-mix(in srgb, var(--strong) 42%, transparent);
   --cmp-pop: var(--surface);
   width: 100%;
+  max-width: var(--cmp-w, none);
   margin-inline: auto;
   font-size: 13px;
   color: var(--cmp-ink);
@@ -1838,7 +1839,7 @@ dialog .rows.worker-grid { grid-template-columns: minmax(0, 1fr); }
 .cmp-input::placeholder { color: var(--cmp-dim); }
 /* Beat the global input/textarea rules (line ~194): the box's ring is the only focus cue. */
 .cmp .cmp-input, .cmp .cmp-input:focus, .cmp .cmp-filter, .cmp .cmp-filter:focus { border: 0; outline: 0; box-shadow: none; }
-.cmp .cmp-input { min-height: 56px; border-radius: 0; background: transparent; }
+.cmp .cmp-input { min-height: var(--cmp-h, 56px); border-radius: 0; background: transparent; }
 .cmp .cmp-filter { min-height: 32px; }
 .cmp .cmp-filter:focus-visible { box-shadow: inset 0 0 0 1px var(--cmp-ring-focus); }
 
@@ -1866,6 +1867,7 @@ dialog .rows.worker-grid { grid-template-columns: minmax(0, 1fr); }
 .cmp-chev { font-size: 11px !important; opacity: .5; transition: transform .2s var(--cmp-ease); }
 .cmp-ghost[data-state="open"] .cmp-chev { transform: rotate(180deg); }
 .cmp-lbl { white-space: nowrap; }
+.cmp-perm .cmp-lbl { display: inline-block; max-width: 13ch; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 .cmp-bar .cmp-ghost .cmp-lbl { display: none; } /* phones: icons only; labels from 640px */
 .cmp-mode-ic { display: flex; }
 .cmp-mark { display: flex; color: var(--mark, currentColor); font-size: 14px; }
@@ -1984,7 +1986,7 @@ dialog .rows.worker-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (min-width: 640px) and (pointer: coarse) { .cmp-input { font-size: 16px; } }
 @media (min-width: 1024px) {
-  .cmp { max-width: 760px; }
+  .cmp { max-width: var(--cmp-w, 760px); }
   .cmp-model-name { max-width: 24ch; }
 }
 

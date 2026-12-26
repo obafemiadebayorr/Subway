@@ -50,6 +50,8 @@ Your main chat (the **principal**) plans and delegates. **Workers** do the edits
 - **Budgets and caps on every worker**: token and time limits, wrap-up before the cap, and a watchdog that stops a worker that reads without editing.
 - **Safe edits**: workers can run in their own git worktree and come back as a branch you review and land.
 - **Approvals stay with you**: permission requests from every worker come to one place. Nothing is approved for you.
+- **Providers in one place**: install, sign in, update and set the permission mode of each agent's CLI from Settings > Providers.
+- **Work across your devices**: `station="auto"` runs a worker on whichever of your own linked machines has the most room.
 - **When things fail**: a failed worker gets a recorded decision on what to do next. Runs that hit a quota or go silent are stopped and reported instead of hanging.
 - **Tasks**: one departure board for tasks across every thread, including tasks imported read-only from supported agents' own lists.
 
@@ -92,7 +94,7 @@ Mix them (`hybrid`), or let Subway pick (`adaptive`).
 **Contained by construction.**
 1. Each worker gets its own worktree and branch; file and symbol leases stop two agents editing the same code.
 2. Reviewers, scouts and leads have edit tools removed at launch, so no one signs off on their own diff.
-3. OS sandbox (Seatbelt on macOS, Bubblewrap on Linux): no writes outside the worktree, no reads of `~/.ssh` or credential stores, network off or through an allowlist.
+3. OS sandbox (Seatbelt on macOS, Bubblewrap on Linux, AppContainer on Windows): no writes outside the worktree, no reads of `~/.ssh` or credential stores, network off or through an allowlist.
 4. Worker environments are stripped of tokens and API keys. Commands use `{{secret:NAME}}` handles filled in outside the sandbox, and a tripwire blocks anything sent to a linked station that carries a secret.
 
 The thinking behind this: [read the article](https://app.notion.com/p/Why-Multi-Agent-Orchestration-Is-a-Solved-Network-Topology-Problem-3-83M-332K-Tokens-42687f52fd7681abb61bf101bd0332d0).
@@ -172,9 +174,9 @@ After updating Subway, reconnect it in your chat (`/mcp`).
 
 ---
 
-## What's new in 1.4.5
+## What's new in 1.4.6
 
-Your devices finally see each other: linked-station chats in the Thread Atlas, a remote IDE view (windows, tabs, active file, terminals), live screen share that needs no browser tab and auto-accepts between your own devices, remote commands that honor the granted sandbox, and a tunnel that stops flapping. See the [changelog](CHANGELOG.md).
+More of your setup is managed from the HUD: update provider CLIs, set each provider's own permission mode, and size the composer per screen. Subway also picks between your own devices more carefully, counting CPU, worker slots and battery as well as RAM, and the Devices, Collab and Providers pages have a cleaner layout. See the [changelog](CHANGELOG.md).
 
 ---
 

@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.4.6 - 2026-12-21
+
+### Added
+- **Update provider CLIs from Settings > Providers**: each installed CLI shows its version and an Update button, with Update all at the top. Subway runs the provider's own updater (`claude update`, `codex update`, `agy update`, `opencode upgrade`, `pi update self` and so on), or npm's latest version where there is none. Ollama, Cursor and Devin have no updater here.
+- **Permission mode per provider**: set each provider's own permission mode in Settings > Providers, or from the new Permissions chip in the composer. Claude, Codex, OpenCode, Antigravity, Grok, Vibe and Devin keep it in their own settings file, so their CLI sessions start in it too. Cursor, Copilot, Kiro, Kimi and Qwen only take a launch flag, so Subway stores the choice and passes it when it starts them. For Claude, the mode also reaches the extension in VS Code-family editors; Auto and Don't ask have to be picked once in the editor.
+- **Composer size**: Settings > Appearance > Composer sets the composer's width and height separately for phone, tablet and desktop, with a scaled live preview. Its text, chips and spacing shrink as it gets narrower.
+- **Your name and device names**: your display name is shared with your own linked stations and used in the greeting, and each device has its own name (Rename on the Devices page).
+- **Limits per account for every provider**: the Usage card shows each signed-in account's own limits, not only Claude's, and providers with several pools keep them separate.
+- **Clean-up settings**: Settings > Storage > Clean-up at start sets how long thread records are kept and how many backups to keep. Both were `config.json` only.
+
+### Changed
+- **Picking a station for a worker** (`station="auto"`): the choice now counts CPU load per core, free worker slots and battery as well as free RAM and remaining limits. This station is scored too, and keeps the work when it has the most room. Linked stations push their resources when their workers change instead of being polled, and the Fleet card shows free RAM and CPU.
+- **Devices, Collab and Providers pages**: aligned rows and real switches in place of pills and tables, and the pages fill the window at every width. Virtual machines and nearby stations load after the page is shown.
+
+### Fixed
+- **"Only controller" on the Collab page never saved**, and Mode C showed On when it was off.
+- **Landing on older git**: merge checks work on git 2.38 and 2.39 (Debian 12), which lack `merge-tree --merge-base`. Older versions get a clear message.
+- **Mistral Vibe shown as signed out** after signing in with Vibe 3.x.
+- **Doctor and compaction notices** come from Subway itself, not from whichever chat's server ran the job, and a doctor worker reports to the chat that launched the worker it is fixing.
+- **A model id that names its effort** (such as `gemini-helium-high`) keeps that effort instead of being overridden by the automatic workflow pattern.
+- **Settings opened in a tab** no longer jumps from Appearance back to General.
+
 ## 1.4.5 - 2026-12-18
 
 ### Added

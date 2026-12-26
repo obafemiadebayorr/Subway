@@ -118,7 +118,8 @@ def _signed_in_now(key: str) -> bool | None:
     try:
         from providers import status as provider_status
         entry = _entry_for(key) or {}
-        paths = provider_status._resolve_auth_paths(entry.get("auth_paths"))
+        # Relative auth_paths (e.g. Vibe's auth_mechanism.json) live under the provider's catalog homes.
+        paths = provider_status._resolve_auth_paths(entry.get("auth_paths"), homes=entry.get("homes"))
         return provider_status._signed_in(paths)
     except Exception:
         return None

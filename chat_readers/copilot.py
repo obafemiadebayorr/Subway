@@ -676,3 +676,37 @@ def _copilot_raw() -> Optional[Dict[str, Any]]:
     except Exception:
         pass
     return None
+
+
+def _gh_config_dirs(home_dir: Optional[str]) -> List[str]:
+    """gh config dirs an account home may hold: <home>/.config/gh, or the home
+    itself / a gh dir when it already is one."""
+    if not home_dir:
+        return []
+    h = os.path.abspath(os.path.expanduser(str(home_dir)))
+    cands = [os.path.join(h, ".config", "gh"), os.path.join(h, "gh"), h]
+    if os.path.basename(h) == "gh":
+        cands.append(h)
+    out = []
+    for c in cands:
+        if c not in out:
+            out.append(c)
+    return out
+
+
+@ttl_cached(120.0)
+def _copilot_raw_for_home(home_dir: str) -> Optional[Dict[str, Any]]:
+    """Copilot quota for one account home, via gh pointed at that home's config."""
+    gh_dir = next((c for c in _gh_config_dirs(home_dir) if os.path.isfile(os.path.join(c, "hosts.yml"))), None)
+    if gh_dir is None:
+        return None
+    env = dict(os.environ, GH_CONFIG_DIR=gh_dir)
+    try:
+        res = subprocess.run(
+            ["gh", "api", "/copilot_internal/user", "-H", "Editor-Version: vscode/1.95.0", "-H", "Copilot-Integration-Id: vscode-chat"],
+            capture_output=True, text=True, timeout=10, env=env)
+        if res.returncode == 0 and res.stdout:
+            return json.loads(res.stdout)
+    except Exception:
+        pass
+    return None
