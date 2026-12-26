@@ -82,20 +82,21 @@ function renderQrSvg(link) {
 }
 
 const CSS = `
-.dv-wrap{padding:24px;max-width:1200px;margin:0 auto;box-sizing:border-box}
-@media(max-width:480px){.dv-wrap{padding:12px}.dv-card{padding:14px}}
-.dv-grid{display:grid;grid-template-columns:repeat(12,1fr);gap:16px}
-.dv-card{background:var(--surface);border:1px solid var(--hair);border-radius:var(--radius);padding:20px;grid-column:span 12}
-.dv-mac{grid-column:span 5}
-.dv-wait{grid-column:span 7}
+.dv-wrap{display:flex;flex-direction:column;gap:16px;padding:16px 0 24px;box-sizing:border-box}
+.dv-card{background:var(--surface);border:1px solid var(--hair);border-radius:var(--radius);padding:16px;min-width:0;box-sizing:border-box}
+.dv-side{display:flex;flex-direction:column;gap:16px;min-width:0}
+@media(min-width:640px){.dv-card{padding:20px}}
 @media(min-width:1024px){
-  .dv-wrap{display:grid;grid-template-columns:repeat(12,1fr);gap:16px;align-items:start}
-  .dv-card{grid-column:auto}
-  .dv-mac{grid-column:span 5}
-  .dv-wait{grid-column:span 7}
-  .dv-paired{grid-column:1/-1}
+  .dv-wrap{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);align-items:stretch}
+  .dv-fleet,.dv-linked,.dv-paired,.dv-wrap>.dv-empty{grid-column:1/-1}
+  .dv-side>.dv-vms{flex:1 1 auto}
 }
-.dv-h2{font-size:15px;font-weight:600;color:var(--ink);margin:0 0 14px}
+/* Wide windows: pair up the short cards and the device list so rows don't stretch across the screen */
+@media(min-width:1600px){
+  .dv-wrap{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .dv-fleet,.dv-linked{grid-column:auto}
+}
+.dv-h2{font-size:15px;font-weight:600;color:var(--ink);margin:0;line-height:1.4}
 .dv-mono{font-family:"JetBrains Mono",monospace}
 .dv-kv{display:flex;justify-content:space-between;gap:12px;font-size:13px;padding:6px 0;border-bottom:1px solid var(--hair)}
 .dv-kv:last-of-type{border-bottom:none}
@@ -103,27 +104,63 @@ const CSS = `
 .dv-kv .v{color:var(--ink);text-align:right}
 .dv-rambar{height:6px;border-radius:999px;background:var(--hair);margin:8px 0 2px;overflow:hidden}
 .dv-rambar>div{height:100%;border-radius:999px;background:var(--sky)}
-.dv-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
-.dv-chip{font-size:11px;padding:3px 9px;border-radius:999px;background:var(--sky);color:#fff}
-.dv-chip.off{opacity:.5;text-decoration:line-through}
-.dv-models{margin:6px 0 0 16px;display:flex;flex-direction:column;gap:4px}
-.dv-models .prov{font-size:12px;color:var(--muted,#667);display:flex;flex-wrap:wrap;gap:4px;align-items:center}
-.dv-mcps{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin-top:4px;font-size:11px}
-.dv-mcp-lbl{font-size:11px;font-weight:600}
-.dv-mcp-badge{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--hair);background:var(--surface);color:var(--ink)}
+.dv-info{display:grid;grid-template-columns:minmax(0,1fr);gap:2px 16px;margin:0;font-size:12.5px;line-height:1.5}
+.dv-info .k{color:var(--muted)}
+.dv-info .v{color:var(--ink);min-width:0;overflow-wrap:anywhere;margin-bottom:6px}
+@media(min-width:640px){.dv-info{grid-template-columns:minmax(96px,max-content) minmax(0,1fr);gap:6px 20px}.dv-info .v{margin:0}}
+.dv-off{color:var(--muted);text-decoration:line-through}
+.dv-mcps,.dv-models{display:contents}
+.dv-mcp-badge:not(:last-child)::after{content:", "}
+.dv-frame .dv-info{grid-template-columns:minmax(0,1fr);gap:0;font-size:12px}
 .dv-note{font-size:12px;color:var(--muted);margin-top:10px}
 .dv-station{display:flex;align-items:center;gap:8px;margin-top:12px}
 .dv-station code{font-family:"JetBrains Mono",monospace;font-size:12px;background:var(--hair);border-radius:8px;padding:5px 8px;overflow-wrap:anywhere}
-.dv-iconbtn{display:inline-grid;place-items:center;width:26px;height:26px;border-radius:8px;border:1px solid var(--hair);background:var(--surface);color:var(--muted);cursor:pointer}
+.dv-iconbtn{display:inline-grid;place-items:center;flex-shrink:0;width:30px;height:30px;border-radius:8px;border:1px solid var(--hair);background:var(--surface);color:var(--muted);cursor:pointer}
 .dv-iconbtn:hover{color:var(--ink)}
-.dv-req{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--hair)}
+.dv-req{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding:14px 0;border-bottom:1px solid var(--hair)}
 .dv-req:last-child{border-bottom:none}
 .dv-req .name{font-size:13px;font-weight:600;color:var(--ink)}
 .dv-req .code{font-family:"JetBrains Mono",monospace;font-size:22px;letter-spacing:.08em;color:var(--ink)}
 .dv-req .exp{font-size:12px;color:var(--muted)}
 .dv-req .grow{flex:1 1 auto}
-.dv-scope-sel{font-size:12px;padding:6px 8px;border-radius:10px;border:1px solid var(--hair);background:var(--surface);color:var(--ink)}
-.dv-btn{font:inherit;font-size:12px;font-weight:600;padding:7px 14px;border-radius:8px;border:1px solid var(--hair);background:var(--surface);color:var(--ink);cursor:pointer}
+.dv-scope-sel,.dv-input,.dv-sandbox-select,.dv-rename{height:34px;padding:0 10px;border:1px solid var(--hair);border-radius:8px;background:var(--surface);color:var(--ink);font:inherit;font-size:13px;box-sizing:border-box;min-width:0;max-width:100%}
+:is(.dv-scope-sel,.dv-input,.dv-sandbox-select,.dv-rename,.dv-btn,.dv-iconbtn,.dv-term-toggle,.dv-switch):focus-visible{outline:2px solid var(--ochre);outline-offset:2px}
+.dv-frame .dv-sandbox-select{height:28px;padding:0 6px;font-size:12px}
+.dv-term-toggle{appearance:none;position:relative;width:34px;height:20px;margin:0;flex-shrink:0;border-radius:999px;background:color-mix(in srgb,var(--ink) 16%,transparent);cursor:pointer;transition:background 160ms}
+.dv-term-toggle::after{content:"";position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;background:var(--surface);transition:transform 160ms}
+.dv-term-toggle:checked{background:var(--ink)}
+.dv-term-toggle:checked::after{transform:translateX(14px)}
+.dv-term-toggle:disabled{opacity:.45;cursor:default}
+.dv-frame-actions{font-size:12px}
+.dv-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 12px;padding:12px 0;border-bottom:1px solid var(--hair)}
+.dv-row .name,.dv-item .name{font-size:13.5px;font-weight:600;color:var(--ink);overflow-wrap:anywhere}
+.dv-sub{font-size:12.5px;color:var(--muted);line-height:1.5}
+.dv-create{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;align-items:end;margin-top:14px}
+.dv-create .dv-input{width:100%}
+@media(min-width:560px){.dv-create{grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto}}
+.dv-set{border:1px solid var(--hair);border-radius:10px;padding:0 14px}
+.dv-global,.dv-grant{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:44px;font-size:13px;color:var(--ink)}
+.dv-global+.dv-global{border-top:1px solid var(--hair)}
+@media(min-width:1024px){
+  .dv-set{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:0}
+  .dv-global{padding:0 16px}
+  .dv-global+.dv-global{border-top:0;border-left:1px solid var(--hair)}
+}
+.dv-item{padding:18px 0;border-bottom:1px solid var(--hair)}
+.dv-item:last-child{border-bottom:none;padding-bottom:0}
+@media(min-width:1600px){
+  .dv-devs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:48px}
+  .dv-devs>.dv-item:last-child:nth-child(even),.dv-devs>.dv-item:nth-last-child(2):nth-child(odd){border-bottom:none}
+}
+.dv-item-head{display:flex;align-items:center;gap:10px 12px}
+.dv-linked .dv-item-head{flex-wrap:wrap}
+.dv-item-head>svg{color:var(--muted);flex-shrink:0}
+.dv-item-txt{flex:1 1 0;min-width:0}
+.dv-linked .dv-item-txt{flex-basis:140px}
+.dv-grants{display:grid;grid-template-columns:minmax(0,1fr);column-gap:48px;margin-top:8px}
+@media(min-width:640px){.dv-grants{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.dv-item>.dv-confirm{margin-top:10px}
+.dv-btn{font:inherit;font-size:13px;font-weight:600;height:32px;padding:0 12px;white-space:nowrap;box-sizing:border-box;border-radius:8px;border:1px solid var(--hair);background:var(--surface);color:var(--ink);cursor:pointer}
 .dv-btn:hover{background:var(--hair)}
 .dv-btn.primary{background:var(--sky);border-color:transparent;color:#fff}
 .dv-btn.primary:hover{filter:brightness(.97)}
@@ -134,9 +171,15 @@ const CSS = `
 .dv-btn:disabled{opacity:.5;cursor:default}
 .dv-confirm{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px;color:var(--ink);background:var(--hair);border-radius:8px;padding:8px 10px}
 .dv-empty{font-size:13px;color:var(--muted);padding:8px 0}
-.dv-fleet{grid-column:1/-1;min-width:0}
 .dv-frames{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(220px,100%),260px));gap:18px;margin-top:4px}
 .dv-frame{position:relative;display:flex;flex-direction:column;gap:8px;max-width:260px;width:100%;min-width:0}
+/* One station: controls beside its screen instead of an empty half of the card */
+@media(min-width:640px){
+  .dv-frames:has(>.dv-frame:only-of-type){grid-template-columns:minmax(0,680px)}
+  .dv-frame:only-of-type{max-width:none;display:grid;grid-template-columns:260px minmax(0,1fr);align-items:center;gap:8px 28px}
+  .dv-frame:only-of-type>.dv-frame-media{grid-row:1/span 4}
+  .dv-frame:only-of-type>:not(.dv-frame-media){grid-column:2}
+}
 .dv-frame-media{position:relative;line-height:0;width:100%;max-width:100%}
 .dv-frame-media svg{width:100%;height:auto;display:block;position:relative;z-index:2;pointer-events:none}
 .dv-screen{position:absolute;z-index:1;overflow:hidden;line-height:1.25;background:linear-gradient(160deg,#0e1524 0%,#131c30 100%);color:#cfe0ff;padding:6px 8px;font-size:10px;display:flex;flex-direction:column;gap:3px;border-radius:2px;box-sizing:border-box}
@@ -155,7 +198,7 @@ const CSS = `
 .dv-frame-panel .dv-act-row{display:flex;justify-content:space-between;gap:10px}
 .dv-frame-panel .dv-act-dim{color:#7d8db0}
 .dv-frame-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-.dv-frame-actions .dv-btn{padding:4px 9px;font-size:11px}
+.dv-frame-actions .dv-btn{height:28px;padding:0 10px;font-size:12px}
 .dv-ide{margin-top:12px;border:1px solid var(--hair);border-radius:10px;padding:12px;background:var(--surface);color:var(--ink);font-size:12px;display:flex;flex-direction:column;gap:8px;overflow-x:auto}
 .dv-ide-head{display:flex;justify-content:space-between;align-items:center;gap:8px;font-weight:600}
 .dv-ide-sec{display:flex;flex-direction:column;gap:4px}
@@ -167,41 +210,30 @@ const CSS = `
 .dv-ide-link{background:none;border:none;padding:0;color:var(--sky-ink);cursor:pointer;font:inherit;text-align:left;text-decoration:underline;word-break:break-all}
 .dv-ide-code{margin:6px 0 0;padding:8px;border-radius:6px;background:var(--hair);font-family:"JetBrains Mono",monospace;font-size:11px;max-height:220px;overflow:auto;white-space:pre-wrap}
 @media(prefers-color-scheme:dark){
-  .dv-btn.danger,.dv-tag.full{background:rgba(248,113,113,.16);color:#fca5a5}
+  .dv-btn.danger{background:rgba(248,113,113,.16);color:#fca5a5}
   .dv-screen,.dv-frame-panel{border:1px solid rgba(255,255,255,.1)}
 }
-:root[data-theme="dark"] .dv-btn.danger,:root[data-theme="dark"] .dv-tag.full{background:rgba(248,113,113,.16);color:#fca5a5}
+:root[data-theme="dark"] .dv-btn.danger{background:rgba(248,113,113,.16);color:#fca5a5}
 :root[data-theme="dark"] .dv-screen,:root[data-theme="dark"] .dv-frame-panel{border:1px solid rgba(255,255,255,.1)}
 .dv-fleet-empty{font-size:13px;color:var(--muted);padding:8px 0}
-.dv-table{width:100%;border-collapse:collapse;font-size:13px}
-.dv-table th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600;padding:8px 10px;border-bottom:1px solid var(--hair)}
-.dv-table td{padding:10px;border-bottom:1px solid var(--hair);color:var(--ink);vertical-align:middle}
-.dv-table tr:last-child td{border-bottom:none}
-.dv-dev{display:inline-flex;align-items:center;gap:8px}
-.dv-dev svg{color:var(--muted)}
-.dv-namebtn{font:inherit;font-size:13px;color:var(--ink);background:none;border:none;border-bottom:1px dashed transparent;cursor:pointer;padding:0}
+.dv-namebtn{font:inherit;font-size:13.5px;font-weight:600;text-align:left;color:var(--ink);background:none;border:none;border-bottom:1px dashed transparent;cursor:pointer;padding:0}
 .dv-namebtn:hover{border-bottom-color:var(--muted)}
-.dv-rename{font:inherit;font-size:13px;border:1px solid var(--hair);border-radius:10px;padding:4px 8px;width:160px}
-.dv-tag{display:inline-block;font-size:11px;font-weight:600;padding:3px 10px;border-radius:999px;background:var(--sky);color:#fff}
-.dv-tag.full{background:#fdeceb;color:#c2413a}
-.dv-tag.read{background:var(--hair);color:var(--muted)}
+.dv-rename{width:min(220px,100%)}
+.dv-full{color:#c2413a}
 .dv-dim{color:var(--muted)}
-.dv-rel{display:inline-block;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;padding:2px 8px;border-radius:999px;background:var(--hair);color:var(--ink);margin-left:6px;vertical-align:1px}
+.dv-rel{font-weight:400;color:var(--muted)}
 .dv-dot{display:inline-block;width:var(--dot);height:var(--dot);border-radius:50%;background:var(--muted);margin-right:6px;vertical-align:0}
 .dv-dot.on{background:#22A06B}
-.dv-link{color:var(--sky-ink);text-decoration:none;font-size:12px;font-weight:600}
-.dv-link:hover{text-decoration:underline}
 .dv-details{margin-top:12px}
 .dv-details summary{font-size:12px;color:var(--muted);cursor:pointer}
-.dv-details .dv-table{opacity:.55}
-.dv-linked{grid-column:1/-1}
-.dv-head{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px}
+.dv-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 12px;min-height:32px;margin-bottom:12px}
 .dv-btns{display:flex;flex-wrap:wrap;gap:8px}
 .dv-linkbox,.dv-linkform{display:flex;flex-direction:column;gap:10px;margin:10px 0;padding:12px;border:1px solid var(--hair);border-radius:10px}
 .dv-field{display:flex;flex-direction:column;gap:6px}
 .dv-label{font-size:12px;color:var(--muted);font-weight:600}
 .dv-linktext{width:100%;font:inherit;font-size:12px;padding:8px 10px;border:1px solid var(--hair);border-radius:10px;background:var(--surface);color:var(--ink);resize:vertical}
 .dv-rows{margin-top:8px}
+@media(pointer:coarse){.dv-btn,.dv-frame-actions .dv-btn,.dv-input,.dv-scope-sel,.dv-rename{height:40px}.dv-iconbtn{width:40px;height:40px}}
 @media (prefers-reduced-motion: reduce){*{transition:none!important;animation:none!important}}
 `;
 
@@ -284,25 +316,27 @@ async function post(path, body) {
   return j;
 }
 
+/* The settings page's switch (.st-switch in index.html). `flip(next)` saves; a failure leaves it as it was. */
+function switchBtn(label, on, flip) {
+  const btn = el("button", "st-switch dv-switch");
+  btn.type = "button";
+  btn.setAttribute("role", "switch");
+  btn.setAttribute("aria-checked", String(!!on));
+  btn.setAttribute("aria-label", label);
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try { await flip(btn.getAttribute("aria-checked") !== "true"); await load(); }
+    catch (e) { window.toast?.error("Grant failed", { description: String(e.message || e) }); }
+    btn.disabled = false;
+  });
+  return btn;
+}
+
 function grantSwitch(label, pressed, deviceId, grant, hint) {
   const row = el("div", "dv-grant");
-  const lbl = el("span", "", label);
-  if (hint) lbl.title = hint;
-  row.append(lbl);
-  if (hint) row.append(el("span", "dv-dim", hint));
-  const btn = el("button", "dv-switch", pressed ? "On" : "Off");
-  btn.type = "button";
-  btn.setAttribute("aria-pressed", String(pressed));
-  btn.addEventListener("click", async () => {
-    const on = btn.getAttribute("aria-pressed") !== "true";
-    try {
-      await post("/api/devices/grant", { device_id: deviceId, grant, on });
-      await load();
-    } catch (e) {
-      window.toast?.error("Grant failed", { description: String(e.message || e) });
-    }
-  });
-  row.append(btn);
+  const txt = el("span", "", label);
+  if (hint) txt.append(el("span", "dv-dim", ` · ${hint}`));
+  row.append(txt, switchBtn(label, pressed, (on) => post("/api/devices/grant", { device_id: deviceId, grant, on })));
   return row;
 }
 
@@ -391,10 +425,9 @@ function clearTicks() { tickers.clear(); }
 
 function renderMac() {
   const card = el("section", "dv-card dv-mac");
-  const titleRow = el("div", "dv-title-row");
-  titleRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px";
+  const titleRow = el("div", "dv-head");
   const title = el("h2", "dv-h2", stationData?.display_name || "This Mac");
-  const renameBtn = el("button", "dv-btn ghost", "Rename");
+  const renameBtn = el("button", "dv-btn", "Rename");
   renameBtn.addEventListener("click", () => {
     const input = el("input", "dv-input");
     input.type = "text"; input.value = stationData?.display_name || ""; input.maxLength = 60; input.autocomplete = "off";
@@ -425,28 +458,18 @@ function renderMac() {
     row.append(el("span", "k", k), el("span", "v", v));
     card.append(row);
   }
-  // RAM bar
-  const ram = el("div");
-  ram.append(el("div", "k dv-kv").appendChild(el("span", "k", "RAM")) && el("span"));
-  ram.textContent = "";
-  const ramRow = el("div", "dv-kv");
-  ramRow.append(el("span", "k", "RAM"));
   const free = Number(d.free_ram_gb), total = Number(d.total_ram_gb);
-  ramRow.append(el("span", "v", Number.isFinite(free) && Number.isFinite(total) && total > 0
-    ? `${free} GB free of ${total} GB` : "—"));
-  ram.append(ramRow);
-  if (total > 0 && free >= 0) {
+  const known = Number.isFinite(free) && Number.isFinite(total) && total > 0;
+  const ramRow = el("div", "dv-kv");
+  ramRow.append(el("span", "k", "RAM"), el("span", "v", known ? `${free} GB free of ${total} GB` : "—"));
+  card.append(ramRow);
+  if (known) {
     const bar = el("div", "dv-rambar");
     const fill = el("div");
     fill.style.width = `${Math.min(100, Math.max(0, ((total - free) / total) * 100))}%`;
     bar.append(fill);
-    ram.append(bar);
+    card.append(bar);
   }
-  card.append(ram);
-  // Providers chips + models count
-  const chips = el("div", "dv-chips");
-  for (const p of stationData?.providers || []) chips.append(el("span", "dv-chip", p));
-  if ((stationData?.providers || []).length) card.append(chips);
   // Routes
   const routes = stationData?.routes || [];
   const rk = el("div", "dv-kv");
@@ -473,25 +496,25 @@ function renderMac() {
 
 function renderRequests() {
   const card = el("section", "dv-card dv-wait");
-  const head = el("div");
-  head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px";
+  const head = el("div", "dv-head");
   const h2 = el("h2", "dv-h2", "Waiting to pair");
-  h2.style.margin = "0";
   const qrBtn = el("button", "dv-btn", "Pair with QR");
   qrBtn.type = "button";
   qrBtn.addEventListener("click", showQr);
-  head.append(h2, qrBtn);
+  const btns = el("div", "dv-btns");
+  btns.append(qrBtn);
+  head.append(h2, btns);
   card.append(head, qrPanel());
   const reqs = pairData?.requests || [];
   if (!reqs.length) {
-    card.append(el("div", "dv-empty", "No devices waiting."));
+    card.append(el("div", "dv-empty", "No devices waiting. Pair a phone or tablet to approve it here."));
     const pairBtn = el("button", "dv-btn primary", "Pair a phone");
     pairBtn.addEventListener("click", async () => {
       try { phoneLink = await post("/api/pair/qr", {}); }
       catch (e) { phoneLink = { error: String(e?.message || e) }; }
       renderAll();
     });
-    card.append(pairBtn);
+    btns.append(pairBtn);
     if (phoneLink) {
       card.append(renderLinkBox(
         phoneLink,
@@ -607,12 +630,12 @@ function snapSrcOf(raw) {
   return clean ? `data:image/jpeg;base64,${clean}` : "";
 }
 
-async function refreshActivity() {
+async function refreshActivity(fresh = false) {
   const peers = peersData?.peers || [];
   await Promise.all(peers.map(async (p) => {
     if (!p?.peer_id) return;
     try {
-      const r = await fetch("/api/peers/activity?peer_id=" + encodeURIComponent(p.peer_id));
+      const r = await fetch("/api/peers/activity?peer_id=" + encodeURIComponent(p.peer_id) + (fresh === true ? "&fresh=1" : ""));
       activityData[p.peer_id] = r.ok ? await r.json() : { error: `status ${r.status}` };
     } catch (e) {
       activityData[p.peer_id] = { error: String(e.message || e) };
@@ -668,6 +691,12 @@ function activityRows(p) {
   const workers = Array.isArray(co.workers) ? co.workers.filter(w => w && !/done|error|archived/i.test(String(w.status || ""))) : [];
   rows.push(["Workers", workers.length ? `${workers.length} (${workers.slice(0, 2).map(w => w.role || w.worker_id || w.id || "worker").join(", ")}${workers.length > 2 ? ` +${workers.length - 2}` : ""})` : "0 running"]);
   rows.push(["Models", topModelsOf(st, co, a)]);
+  const tel = st.telemetry || {};
+  if (typeof tel.free_ram_mb === "number") {
+    const gb = (mb) => (mb / 1024).toFixed(mb >= 10240 ? 0 : 1);
+    const cpu = typeof tel.cpu_load === "number" ? ` · CPU ${tel.cpu_load.toFixed(1)}${tel.cpu_count ? "/" + tel.cpu_count : ""}` : "";
+    rows.push(["Room", `${gb(tel.free_ram_mb)}${tel.total_ram_mb ? "/" + gb(tel.total_ram_mb) : ""} GB free${cpu}`]);
+  }
   const claims = Array.isArray(co.claims) ? co.claims : [];
   rows.push(["Claims", claims.length ? claims.slice(0, 2).map(c => c.rel || String(c.path || "").split("/").pop()).join(", ") + (claims.length > 2 ? ` +${claims.length - 2}` : "") : "none"]);
   const ql = st.quota_left && typeof st.quota_left === "object" ? Object.values(st.quota_left).filter(v => typeof v === "number") : [];
@@ -679,7 +708,9 @@ function activityRows(p) {
 function renderFleetScreens() {
   const peers = peersData?.peers || [];
   const card = el("section", "dv-card dv-fleet");
-  card.append(el("h2", "dv-h2", "Fleet screens"));
+  const fleetHead = el("div", "dv-head");
+  fleetHead.append(el("h2", "dv-h2", "Fleet screens"));
+  card.append(fleetHead);
   if (!peers.length) {
     card.append(el("div", "dv-fleet-empty", "Link another station to see its screen here."));
     return card;
@@ -831,7 +862,7 @@ function renderFleetScreens() {
     acts.append(workersBtn);
     tile.append(acts);
     const mcps = renderPeerMcps(p);
-    if (mcps) tile.append(mcps);
+    if (mcps) { const info = el("div", "dv-info"); info.append(mcps); tile.append(info); }
     grid.append(tile);
   }
   card.append(grid);
@@ -847,75 +878,53 @@ function renderFleetScreens() {
 
 function renderPaired() {
   const card = el("section", "dv-card dv-paired");
-  card.append(el("h2", "dv-h2", "Paired devices"));
+  const head = el("div", "dv-head");
+  head.append(el("h2", "dv-h2", "Paired devices"));
+  card.append(head);
   const peerIds = new Set((peersData?.peers || []).map((p) => p?.device_id).filter(Boolean));
   const isStation = (d) => String(d?.platform || d?.kind || "").toLowerCase() === "station" || (d?.device_id && peerIds.has(d.device_id));
   const all = (pairData?.devices || []).filter((d) => !isStation(d));
   const active = all.filter((d) => !d.revoked).sort((a, b) => (b.last_seen || 0) - (a.last_seen || 0));
   const revoked = all.filter((d) => d.revoked);
+  const set = el("div", "dv-set");
   const addGlobal = (label, grant) => {
     const row = el("div", "dv-global");
     row.append(el("span", "label", label));
     const on = active.some((d) => (d.grants || []).includes(grant));
-    const btn = el("button", "dv-switch", on ? "On" : "Off");
-    btn.type = "button";
-    btn.setAttribute("aria-pressed", String(on));
-    btn.addEventListener("click", async () => {
-      const nextOn = btn.getAttribute("aria-pressed") !== "true";
-      try {
-        await post("/api/devices/grant", { device_id: "*", grant, on: nextOn });
-        await load();
-      } catch (e) {
-        window.toast?.error("Grant failed", { description: String(e.message || e) });
-      }
-    });
-    row.append(btn);
-    card.append(row);
+    row.append(switchBtn(label, on, (next) => post("/api/devices/grant", { device_id: "*", grant, on: next })));
+    set.append(row);
   };
   addGlobal("All devices can change settings", "settings.write");
   addGlobal("All devices can send to chats", "chat.send");
   addGlobal("All devices can edit files", "files.write");
+  if (active.length) card.append(set);
   if (!active.length) card.append(el("div", "dv-empty", "No paired devices yet."));
   else {
-    const table = el("table", "dv-table");
-    const thead = el("thead");
-    const trh = el("tr");
-    for (const h of ["Name", "Platform", "Scope", "Grants", "Paired", "Last seen", ""]) trh.append(el("th", "", h));
-    thead.append(trh);
-    table.append(thead);
-    const tbody = el("tbody");
-    for (const d of active) tbody.append(deviceRow(d));
-    table.append(tbody);
-    card.append(table);
+    const list = el("div", "dv-devs");
+    for (const d of active) list.append(deviceRow(d));
+    card.append(list);
   }
   if (revoked.length) {
     const det = el("details", "dv-details");
     det.append(el("summary", "", `Revoked (${revoked.length})`));
-    const table = el("table", "dv-table");
-    const tbody = el("tbody");
     for (const d of revoked) {
-      const tr = el("tr");
-      tr.append(el("td", "dv-dim", d.name || "—"));
-      tr.append(el("td", "dv-dim", platformOf(d) || "—"));
-      const tdc = el("td");
-      tdc.append(el("span", `dv-tag ${d.scope === "full" ? "full" : d.scope === "read" ? "read" : ""}`, scopeLabel(d.scope)));
-      tr.append(tdc);
-      tr.append(el("td", "dv-dim", rel(d.created_at)));
-      tr.append(el("td", "dv-dim", d.revoked_at ? `${rel(d.revoked_at)} (revoked)` : "revoked"));
-      tr.append(el("td"));
-      tbody.append(tr);
+      const row = el("div", "dv-row dv-dim");
+      row.append(el("span", "", d.name || "—"));
+      row.append(el("span", "dv-sub", [platformOf(d), `${scopeLabel(d.scope)} access`, `paired ${rel(d.created_at)}`,
+        d.revoked_at ? `revoked ${rel(d.revoked_at)}` : "revoked"].filter(Boolean).join(" · ")));
+      det.append(row);
     }
-    table.append(tbody);
-    det.append(table);
     card.append(det);
   }
   return card;
 }
 
 function deviceRow(d) {
-  const tr = el("tr");
-  const nameTd = el("td");
-  const devWrap = el("div", "dv-dev");
+  const item = el("div", "dv-item");
+  const head = el("div", "dv-item-head");
+  head.insertAdjacentHTML("afterbegin", platformIcon(platformOf(d))); // static inline SVG only
+  const txt = el("div", "dv-item-txt");
+  const devWrap = el("div");
   const nameBtn = el("button", "dv-namebtn", d.name || "Unnamed");
   nameBtn.addEventListener("click", () => {
     devWrap.textContent = "";
@@ -940,17 +949,11 @@ function deviceRow(d) {
     input.focus();
     input.select();
   });
-  const platTd = el("td");
-  const pw = el("div", "dv-dev");
-  pw.insertAdjacentHTML("afterbegin", platformIcon(platformOf(d)));
-  pw.append(el("span", "", platformOf(d) || "—"));
-  platTd.append(pw);
-  const scopeTd = el("td");
-  const s = d.scope;
-  scopeTd.append(el("span", `dv-tag ${s === "full" ? "full" : s === "read" ? "read" : ""}`, scopeLabel(s)));
-  nameTd.append(devWrap);
   devWrap.append(nameBtn);
-  const grantsTd = el("td");
+  const sub = el("div", "dv-sub");
+  sub.append(platformOf(d) || "Unknown platform", " · ", el("span", d.scope === "full" ? "dv-full" : "", `${scopeLabel(d.scope)} access`),
+    ` · paired ${rel(d.created_at)} · seen ${rel(d.last_seen)}`);
+  txt.append(devWrap, sub);
   const grantsWrap = el("div", "dv-grants");
   const grants = Array.isArray(d.grants) ? d.grants : [];
   grantsWrap.append(
@@ -959,36 +962,38 @@ function deviceRow(d) {
     grantSwitch("Send to chats", grants.includes("chat.send"), d.device_id, "chat.send"),
     grantSwitch("Allow file edits", grants.includes("files.write"), d.device_id, "files.write", "Lets this phone save files"),
   );
-  grantsTd.append(grantsWrap);
-  tr.append(nameTd, platTd, scopeTd, grantsTd,
-    el("td", "dv-dim", rel(d.created_at)),
-    el("td", "dv-dim", rel(d.last_seen)));
-  const actTd = el("td");
-  const rv = el("button", "dv-btn danger");
-  rv.append(iconBtn(ICONS.trash, "Revoke"));
-  rv.title = "Revoke";
+  const rv = el("button", "dv-btn danger", "Revoke");
+  rv.type = "button";
   rv.addEventListener("click", () => {
-    inlineConfirm(tr, `Revoke ${d.name || "this device"}? It loses access now.`, "Revoke", () =>
+    inlineConfirm(item, `Revoke ${d.name || "this device"}? It loses access now.`, "Revoke", () =>
       post("/api/pair/revoke", { device_id: d.device_id })
         .then(() => window.toast?.success(`${d.name || "Device"} revoked`))
         .catch((e) => window.toast?.error("Revoke failed", { description: String(e.message || e) }))
         .finally(load));
   });
-  actTd.append(rv);
-  tr.append(actTd);
-  return tr;
+  head.append(txt, rv);
+  item.append(head, grantsWrap);
+  return item;
+}
+
+/* Rows for a .dv-info grid: one label and one value each. */
+function infoRow(box, label, value) {
+  const v = el("div", "v");
+  v.append(value);
+  box.append(el("div", "k", label), v);
 }
 
 function renderPeerModels(p) {
   const box = el("div", "dv-models");
-  if (peerModels === null) { box.append(el("div", "dv-dim", "Loading models…")); return box; }
+  const plain = (text) => { infoRow(box, "Models", el("span", "dv-dim", text)); return box; };
+  if (peerModels === null) return plain("Loading…");
   const keys = [p.slug, p.alias, p.name, p.station?.name, p.peer_id];
   let entry = null;
   for (const k of keys) { if (k && peerModels[k]) { entry = peerModels[k]; break; } }
-  if (!entry) { box.append(el("div", "dv-dim", "Models: unknown")); return box; }
-  if (entry.error) { box.append(el("div", "dv-dim", "Models: " + entry.error)); return box; }
+  if (!entry) return plain("Unknown");
+  if (entry.error) return plain(String(entry.error));
   const models = Array.isArray(entry.models) ? entry.models : [];
-  if (!models.length) { box.append(el("div", "dv-dim", "Models: none shared")); return box; }
+  if (!models.length) return plain("None shared");
   const byProv = new Map();
   for (const m of models) {
     const prov = m?.provider || "unknown";
@@ -996,15 +1001,15 @@ function renderPeerModels(p) {
     byProv.get(prov).push(m);
   }
   for (const [prov, list] of byProv) {
-    const line = el("div", "prov");
-    line.append(document.createTextNode(`${prov} · ${list.length}`));
-    for (const m of list.slice(0, 6)) {
-      const chip = el("span", `dv-chip${m.exhausted ? " off" : ""}`, m.model || "?");
-      if (m.exhausted) chip.title = "exhausted";
-      line.append(chip);
-    }
-    if (list.length > 6) line.append(el("span", "dv-dim", `+${list.length - 6} more`));
-    box.append(line);
+    const line = el("span");
+    list.slice(0, 6).forEach((m, i) => {
+      if (i) line.append(", ");
+      const name = el("span", m.exhausted ? "dv-off" : "", m.model || "?");
+      if (m.exhausted) name.title = "Used up for now";
+      line.append(name);
+    });
+    if (list.length > 6) line.append(el("span", "dv-dim", ` and ${list.length - 6} more`));
+    infoRow(box, prov, line);
   }
   return box;
 }
@@ -1019,10 +1024,11 @@ function renderPeerMcps(p) {
     : [];
   if (!mcps.length) return null;
   const box = el("div", "dv-mcps");
-  box.append(el("span", "dv-dim dv-mcp-lbl", "MCP:"));
+  const names = el("span");
   for (const name of mcps) {
-    box.append(el("span", "dv-mcp-badge", name));
+    names.append(el("span", "dv-mcp-badge", name));
   }
+  infoRow(box, "MCP servers", names);
   return box;
 }
 
@@ -1130,21 +1136,23 @@ function renderLinkedStations() {
   if (peers.length) {
     const list = el("div", "dv-rows");
     for (const p of peers) {
-      const row = el("div", "dv-req");
-      const nameLine = el("div", "name");
+      const row = el("div", "dv-item");
+      const top = el("div", "dv-item-head");
+      const nameLine = el("div", "name dv-item-txt");
+      const acts = el("div", "dv-btns");
       const online = p.online ?? (p.last_seen != null ? (Date.now() / 1000 - Number(p.last_seen) < 300) : null);
       if (online != null) nameLine.append(el("span", `dv-dot${online ? " on" : ""}`));
       const nameText = p.alias || p.station?.name || p.name || "Station";
       const hostText = p.station?.name || p.name || "";
       nameLine.append(document.createTextNode(nameText));
-      if (p.alias && hostText && hostText !== p.alias) nameLine.append(el("span", "dv-dim", " " + hostText));
+      if (p.alias && hostText && hostText !== p.alias) nameLine.append(el("span", "dv-rel", ` · ${hostText}`));
       const rel = p.relation;
-      if (rel === "own" || rel === "partner") nameLine.append(el("span", "dv-rel", rel));
-      row.append(nameLine);
-      row.append(renderPeerModels(p));
+      if (rel === "own" || rel === "partner") nameLine.append(el("span", "dv-rel", rel === "own" ? " · yours" : " · partner"));
+      const info = el("div", "dv-info");
+      info.style.marginTop = "10px";
+      info.append(renderPeerModels(p));
       const mcps = renderPeerMcps(p);
-      if (mcps) row.append(mcps);
-      const sub = el("div", "dv-dim");
+      if (mcps) info.append(mcps);
       if (online === false && p.mac && p.subnet && stationData?.subnet && p.subnet === stationData.subnet) {
         const wake = el("button", "dv-btn", "Wake (LAN)");
         wake.addEventListener("click", async () => {
@@ -1153,14 +1161,14 @@ function renderLinkedStations() {
           if (res && res.ok) { window.toast?.success?.("Wake packet sent"); } else { window.toast?.error?.(res?.error || "Wake failed"); }
           wake.disabled = false;
         });
-        row.append(wake);
+        acts.append(wake);
       }
-      const manage = el("a", "dv-link", "Manage");
-      manage.href = "#collab";
-      const rename = el("a", "dv-link", "Rename");
-      rename.href = "#";
-      rename.addEventListener("click", (e) => {
-        e.preventDefault();
+      const manage = el("button", "dv-btn", "Manage");
+      manage.type = "button";
+      manage.addEventListener("click", () => { location.hash = "#collab"; });
+      const rename = el("button", "dv-btn", "Rename");
+      rename.type = "button";
+      rename.addEventListener("click", () => {
         const input = el("input", "dv-input");
         input.type = "text"; input.value = p.alias || ""; input.placeholder = hostText || "name"; input.autocomplete = "off";
         const save = el("button", "dv-btn primary", "Save");
@@ -1173,10 +1181,14 @@ function renderLinkedStations() {
         save.addEventListener("click", doSave);
         cancel.addEventListener("click", () => renderAll());
         nameLine.textContent = "";
-        nameLine.append(input, save, cancel);
+        const edit = el("div", "dv-btns");
+        edit.append(input, save, cancel);
+        nameLine.append(edit);
+        input.focus();
       });
-      sub.append(manage, document.createTextNode(" · "), rename);
-      row.append(sub);
+      acts.append(rename, manage);
+      top.append(nameLine, acts);
+      row.append(top, info);
       list.append(row);
     }
     card.append(list);
@@ -1186,24 +1198,35 @@ function renderLinkedStations() {
   return card;
 }
 
-async function refreshVms() {
+let vmsLoaded = false;
+async function refreshVms(redraw = false) {
   const r = await fetch("/api/vms").then((x) => x.json()).catch(() => null);
-  vmsData = Array.isArray(r?.vms) ? r.vms : [];
-  renderAll();
+  const found = Array.isArray(r?.vms) ? r.vms : [];
+  const changed = redraw || !vmsLoaded || JSON.stringify(found) !== JSON.stringify(vmsData);
+  vmsData = found; vmsLoaded = true;
+  if (changed) renderAll();
 }
 
+const VM_BACKENDS = { lima: "Lima (Linux VM)", devcontainer: "Docker / OrbStack", utm: "UTM", qemu: "QEMU" };
+
 function renderVms() {
-  const card = el("section", "dv-card");
-  card.append(el("h3", "dv-title", "Virtual machines"));
+  const card = el("section", "dv-card dv-vms");
+  const head = el("div", "dv-head");
+  head.append(el("h2", "dv-h2", "Virtual machines"));
+  card.append(head);
   if (!vmsData.length) {
-    card.append(el("div", "dv-dim", "No virtual machines found."));
+    card.append(el("div", "dv-empty", !vmsLoaded ? "Looking for virtual machines…" : "No virtual machines yet. Create one to run workers away from this machine."));
   }
   for (const v of vmsData) {
     const row = el("div", "dv-row");
-    row.append(el("div", "", v.name || ""));
-    row.append(el("span", "dv-rel", v.backend || ""));
-    row.append(el("span", "dv-dim", " " + (v.status || "")));
-    for (const act of ["start", "stop"]) {
+    const txt = el("div");
+    txt.append(el("div", "name", v.name || ""),
+      el("div", "dv-sub", [VM_BACKENDS[v.backend] || v.backend, v.status, v.linked ? "linked" : ""].filter(Boolean).join(" · ")));
+    const acts = el("div", "dv-btns");
+    row.append(txt, acts);
+    // Offer the one that applies; both when the backend's status word isn't known.
+    const st = String(v.status || "").toLowerCase();
+    for (const act of /^(running|up|started)/.test(st) ? ["stop"] : /^(stopped|exited|shut|created)/.test(st) ? ["start"] : ["start", "stop"]) {
       const b = el("button", "dv-btn", act === "start" ? "Start" : "Stop");
       b.addEventListener("click", async () => {
         b.disabled = true;
@@ -1212,9 +1235,9 @@ function renderVms() {
         } catch (e) {
           window.toast?.error?.(e.message || "VM action failed");
         }
-        await refreshVms();
+        await refreshVms(true);
       });
-      row.append(b);
+      acts.append(b);
     }
     const linkBtn = el("button", "dv-btn", v.linked ? "Unlink" : "Link");
     linkBtn.addEventListener("click", async () => {
@@ -1231,25 +1254,22 @@ function renderVms() {
       }
       await load();
     });
-    row.append(linkBtn);
+    acts.append(linkBtn);
     card.append(row);
   }
-  const createRow = el("div", "dv-row");
+  const createRow = el("div", "dv-create");
+  const field = (label, control) => { const f = el("label", "dv-field"); f.append(el("span", "dv-label", label), control); return f; };
   const nameInput = el("input", "dv-input");
   nameInput.placeholder = "subway-vm";
   nameInput.value = "subway-vm";
   const backendSel = el("select", "dv-input");
-  for (const [val, label] of [
-    ["lima", "Lima (Linux VM)"],
-    ["devcontainer", "Docker / OrbStack"],
-    ["utm", "UTM"],
-    ["qemu", "QEMU"],
-  ]) {
+  for (const [val, label] of Object.entries(VM_BACKENDS)) {
     const opt = el("option", "", label);
     opt.value = val;
     backendSel.append(opt);
   }
   const createBtn = el("button", "dv-btn", "Create VM");
+  createBtn.style.height = "34px";
   createBtn.addEventListener("click", async () => {
     createBtn.disabled = true;
     try {
@@ -1261,9 +1281,9 @@ function renderVms() {
     } catch (e) {
       window.toast?.error?.(e.message || "VM create failed");
     }
-    await refreshVms();
+    await refreshVms(true);
   });
-  createRow.append(nameInput, backendSel, createBtn);
+  createRow.append(field("Name", nameInput), field("Runs on", backendSel), createBtn);
   card.append(createRow);
   return card;
 }
@@ -1273,7 +1293,9 @@ function renderAll() {
   clearTicks();
   wrap.textContent = "";
   if (stationData && pairData) {
-    wrap.append(renderMac(), renderFleetScreens(), renderLinkedStations(), renderVms(), renderRequests(), renderPaired());
+    const side = el("div", "dv-side");
+    side.append(renderRequests(), renderVms());
+    wrap.append(renderMac(), side, renderFleetScreens(), renderLinkedStations(), renderPaired());
   } else {
     const card = el("section", "dv-card dv-empty");
     card.append(el("span", "", "Couldn't load devices."));
@@ -1290,20 +1312,22 @@ let tickTimer = 0;
 
 async function load() {
   try {
-    const [s, p, pr, vmr, nbr] = await Promise.all([
+    const [s, p, pr] = await Promise.all([
       fetch("/api/station").then((r) => r.json()),
       fetch("/api/pair/list").then((r) => r.json()),
       fetch("/api/peers").then((r) => r.json()).catch(() => ({ peers: [] })),
-      fetch("/api/vms").then((r) => r.json()).catch(() => ({ vms: [] })),
-      fetch("/api/devices/nearby").then((r) => r.ok ? r.json() : { stations: [] }).catch(() => ({ stations: [] })),
     ]);
     stationData = s; pairData = p; peersData = pr;
-    vmsData = Array.isArray(vmr?.vms) ? vmr.vms : [];
-    nearbyData = Array.isArray(nbr?.stations) ? nbr.stations : [];
     renderAll();
+    // These ask other programs and the network, so they fill in after the page is up.
+    refreshVms();
+    fetch("/api/devices/nearby").then((r) => r.ok ? r.json() : null).then((n) => {
+      const found = Array.isArray(n?.stations) ? n.stations : [];
+      if (JSON.stringify(found) !== JSON.stringify(nearbyData)) { nearbyData = found; renderAll(); }
+    }).catch(() => {});
     startActivityFallback();
     if ((pr?.peers || []).length) {
-      refreshActivity();
+      refreshActivity(true); // opened or shown again: ask the stations now, not the remembered "offline"
       fetch("/api/peers/models").then((r) => r.json()).then((m) => {
         peerModels = {};
         for (const st of (m.stations || [])) if (st) for (const k of [st.station, st.peer_id]) if (k) peerModels[k] = st;

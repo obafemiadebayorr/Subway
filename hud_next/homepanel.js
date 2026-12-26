@@ -449,6 +449,9 @@ function ensurePageFrame(body){
       const pending=pageFramePending;pageFramePending="";
       if(pending)applyPageFrameHash(pending);
       syncPageFrameTheme();
+      /* Follow navigation inside the frame (Settings -> Appearance): the tab keeps where the user went,
+         so the next showBody() doesn't put it back on the address the tab was opened with. */
+      try{const w=pageFrame.contentWindow;w.addEventListener("hashchange",()=>{const f=w.location.hash.slice(1);const p=pages.find(x=>x.r===f.split("/")[0]);if(p)p.full=f;});}catch(_){}
     });
     body.append(pageFrame);
   }
@@ -484,6 +487,7 @@ function pageFrameNav(full){
 }
 
 /* 100% live Day/Night theme consistency between host panel and shared embedded page. */
+window.__hpSyncPageFrameTheme=()=>syncPageFrameTheme();  /* the theme observer below lives outside this scope */
 function syncPageFrameTheme(){
   if(!pageFrame)return;
   let d=null;try{d=pageFrame.contentDocument;}catch(_){return;}
@@ -2415,7 +2419,7 @@ var orderForkTabs = function(list, kids, chats){
 
 /* ---- Live Day/Night theme sync to the shared embedded-page host ------------- */
 try{
-  const __themeObs=new MutationObserver(()=>syncPageFrameTheme());
+  const __themeObs=new MutationObserver(()=>window.__hpSyncPageFrameTheme?.());
   __themeObs.observe(document.documentElement,{attributes:true,attributeFilter:["data-theme","class"]});
 }catch(_){}
-window.addEventListener("storage",e=>{if(!e||e.key==null||e.key==="hud-theme")syncPageFrameTheme();});
+window.addEventListener("storage",e=>{if(!e||e.key==null||e.key==="hud-theme")window.__hpSyncPageFrameTheme?.();});

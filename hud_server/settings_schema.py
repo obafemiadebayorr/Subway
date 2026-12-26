@@ -127,6 +127,10 @@ SCHEMA: List[Dict[str, Any]] = [
     # storage
     _e("worktree_cleanup", "enum", "off", "storage", "Worktree cleanup", managed=True, choices=["off", "on"]),
     _e("worker_log_days", "int", 14, "storage", "Compress worker logs after days (0 = never)", managed=True, min=0, max=365),
+    _e("retention_thread_days", "int", 0, "storage", "Delete thread records after days (0 = never)", managed=True, min=0, max=3650,
+       help="system/disk_hygiene.py: thread records older than this are deleted at HUD start."),
+    _e("retention_backups_keep", "int", 10, "storage", "Backups to keep", managed=True, min=1, max=500,
+       help="system/disk_hygiene.py: the newest N backups are kept, older ones deleted at HUD start."),
     _e("caffeinate", "enum", "off", "notifications", "Keep awake", choices=["off", "workers", "always"]),
     _e("notification_targets", "multi", ["ide", "desktop"], "notifications", "Where notifications go", managed=True,
        choices=["ide", "desktop", "agent"]),

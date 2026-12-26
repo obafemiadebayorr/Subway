@@ -50,23 +50,36 @@ except ImportError:  # Windows: state stays atomic per write, but not serialized
 import server as _s
 
 
-def _kimi_token() -> Optional[str]:
-    """Access token from the freshest ~/.kimi-code/credentials file that hasn't expired."""
+def _kimi_cred_dirs(home_dir: Optional[str] = None) -> List[str]:
+    """Credential dirs to scan: this machine's ~/.kimi-code/credentials, or an
+    account home's .kimi-code/credentials (or credentials/ when home is .kimi-code)."""
+    if not home_dir:
+        return [_s._home(".kimi-code", "credentials")]
+    h = os.path.abspath(os.path.expanduser(str(home_dir)))
+    cands = [os.path.join(h, ".kimi-code", "credentials")]
+    if os.path.basename(h) == ".kimi-code":
+        cands.append(os.path.join(h, "credentials"))
+    return [c for c in cands if os.path.isdir(c)]
+
+
+def _kimi_token(home_dir: Optional[str] = None) -> Optional[str]:
+    """Access token from the freshest credentials file that hasn't expired."""
     now = time.time()
     candidates = []
-    for path in glob.glob(_s._home(".kimi-code", "credentials") + "/*.json"):
-        try:
-            with open(path) as f:
-                expires_at = json.load(f).get("expires_at")
-            if not isinstance(expires_at, (int, float)):
+    for cred_dir in _kimi_cred_dirs(home_dir):
+        for path in glob.glob(os.path.join(cred_dir, "*.json")):
+            try:
+                with open(path) as f:
+                    expires_at = json.load(f).get("expires_at")
+                if not isinstance(expires_at, (int, float)):
+                    continue
+                if expires_at > 1e12:  # Milliseconds on some releases.
+                    expires_at /= 1000.0
+                if expires_at <= now:
+                    continue
+                candidates.append((os.path.getmtime(path), path))
+            except Exception:
                 continue
-            if expires_at > 1e12:  # Milliseconds on some releases.
-                expires_at /= 1000.0
-            if expires_at <= now:
-                continue
-            candidates.append((os.path.getmtime(path), path))
-        except Exception:
-            continue
     if not candidates:
         return None
     _, path = max(candidates)
@@ -82,9 +95,9 @@ class _KimiUsageError(Exception):
 
 
 @_s.ttl_cached(120.0)
-def _kimi_raw() -> Dict[str, Any]:
+def _kimi_raw(home_dir: Optional[str] = None) -> Dict[str, Any]:
     """GET the undocumented Kimi usages endpoint. None when the sign-in is stale (no token or 401)."""
-    token = _s._kimi_token()
+    token = _kimi_token(home_dir)
     if not token:
         return None
     try:

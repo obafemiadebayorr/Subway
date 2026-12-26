@@ -255,6 +255,67 @@ def _fetch_opencode_usage() -> Dict[str, Any]:
         con.close()
 
 
+def _opencode_db_for_home(home_dir: Optional[str]) -> Optional[str]:
+    """opencode.db path for an account home: the db itself, a home containing
+    .local/share/opencode, or that share dir directly."""
+    if not home_dir:
+        return os.path.join(str(getattr(_s, "OPENCODE_DIR", "") or ""), "opencode.db")
+    h = os.path.abspath(os.path.expanduser(str(home_dir)))
+    cands = [os.path.join(h, "opencode.db"),
+             os.path.join(h, ".local", "share", "opencode", "opencode.db"),
+             os.path.join(h, "share", "opencode", "opencode.db")]
+    if os.path.basename(h) == "opencode":
+        cands.append(os.path.join(h, "opencode.db"))
+    for p in cands:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _opencode_db_connect(db_path: str) -> Optional[sqlite3.Connection]:
+    for uri in (f"file:{db_path}?mode=ro", f"file:{db_path}?immutable=1"):
+        try:
+            con = sqlite3.connect(uri, uri=True, timeout=5)
+            con.execute("select 1")
+            return con
+        except Exception:
+            continue
+    return None
+
+
+def _fetch_opencode_account_tokens(home_dir: Optional[str]) -> Dict[str, Any]:
+    """5h/7d token totals for one account home's opencode.db."""
+    db_path = _opencode_db_for_home(home_dir)
+    if not db_path:
+        return {"signed_in": False}
+    con = _opencode_db_connect(db_path)
+    if con is None:
+        return {"signed_in": False}
+    try:
+        now_s = time.time()
+        normalized_created = (
+            "case when time_created > 100000000000 then time_created / 1000.0 else time_created end"
+        )
+        tokens: Dict[str, Dict[str, int]] = {}
+        for name, span in (("5h", _s.FIVE_H), ("7d", _s.SEVEN_D)):
+            row = con.execute(
+                "select coalesce(sum(json_extract(data,'$.tokens.input')),0),"
+                " coalesce(sum(json_extract(data,'$.tokens.output')),0)+coalesce(sum(json_extract(data,'$.tokens.reasoning')),0),"
+                " coalesce(sum(json_extract(data,'$.tokens.cache.read')),0)"
+                f" from session_message where type='assistant' and {normalized_created}>=?",
+                (now_s - span,)).fetchone()
+            tokens[name] = {"input": int(row[0]), "output": int(row[1]), "cache_read": int(row[2])}
+        signed_in = False
+        with contextlib.suppress(Exception):
+            signed_in = con.execute(
+                "select (select count(*) from account)+(select count(*) from credential)").fetchone()[0] > 0
+        return {"signed_in": signed_in, "tokens": tokens}
+    except Exception:
+        return {"signed_in": False}
+    finally:
+        con.close()
+
+
 @_s.ttl_cached(20.0)
 def get_exhausted_models() -> List[Dict[str, Any]]:
     bad = _s._load_json("bad_models.json")

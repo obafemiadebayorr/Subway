@@ -53,6 +53,13 @@ def _offline_resume_note(msg: Dict[str, Any], target: Dict[str, Any]) -> str:
     if off.get("request_id"):
         return f"\nRecipient offline: resuming it needs your approval in the HUD (`{off['request_id']}`)."
     return ""
+def system_note(to: str, text: str, *, sender: str = "subway", wake_offline: bool = True) -> str:
+    """A note from Subway itself (doctor, compaction, digests), never from whichever chat's
+    server process happened to run the job. Internal only: not an MCP tool, so no agent can
+    send as another sender through it."""
+    return t_send_note(to=to, text=text, from_chat=sender, linked_sender=True, _wake_offline=wake_offline)
+
+
 def t_send_note(to: str, text: str, from_chat: str = "", share_chat: str = "", mode: str = "", reply_to: str = "",
                 linked_sender: bool = False, _wake_offline: bool = True) -> str:
     """linked_sender: the note came over a station link, whose token already names the sender station."""

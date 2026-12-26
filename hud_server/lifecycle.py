@@ -648,6 +648,15 @@ def start_hud_server(port: int = _s.HUD_PORT, daemon: bool = True) -> Optional[h
     except Exception as e:
         _s.log(f"Peer watch not started: {e}")
     try:
+        # Tell own linked stations this station's resources when its workers change (no timer, no polling).
+        from network import peers as _tel_peers
+        if not os.environ.get("SUBWAY_WORKER"):
+            sse_stream.add_spool_listener(lambda ev, data: _tel_peers.push_telemetry_soon()
+                                          if ev == "worker" and not (data or {}).get("remote") else None)
+            _tel_peers.push_telemetry_soon()  # once at start, so linked stations know this one's room
+    except Exception as e:
+        _s.log(f"Telemetry push not started: {e}")
+    try:
         from hud_server import media_watch
         if not os.environ.get("SUBWAY_WORKER"):
             media_watch.start(_s.log)

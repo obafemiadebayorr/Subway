@@ -86,6 +86,30 @@ def _compute_deletes_landed(
     return result
 
 
+def _merge_tree_before_2_40(repo: str, base: str, side: str, head: str):
+    """The same merge for git 2.38 and 2.39, which lack ``--merge-base`` (Debian 12 ships 2.39).
+
+    There git finds the base itself, so give it two unreferenced commits whose
+    only shared parent is ``base``. Nothing points at them; git gc drops them.
+    """
+    def commit(tree_of: str, *parents: str) -> str:
+        args = ["-c", "user.name=subway", "-c", "user.email=subway@localhost", "-c", "commit.gpgsign=false",
+                "commit-tree", f"{tree_of}^{{tree}}", "-m", "subway merge"]
+        for parent in parents:
+            args += ["-p", parent]
+        made = _run_git(repo, args)
+        if made.returncode != 0:
+            raise RuntimeError((made.stderr or b"").decode("utf-8", "replace").strip() or "git commit-tree failed")
+        return made.stdout.decode().strip()
+
+    root = commit(base)
+    p = _run_git(repo, ["merge-tree", "--write-tree", "--name-only", "--messages", "-z",
+                        commit(head, root), commit(side, root)])
+    if p.returncode not in (0, 1) and b"write-tree" in (p.stderr or b""):
+        raise RuntimeError("Landing needs git 2.38 or newer")
+    return p
+
+
 def three_way(repo: str, base: str, side: str, head: str = "HEAD") -> dict:
     try:
         p = _run_git(
@@ -101,6 +125,8 @@ def three_way(repo: str, base: str, side: str, head: str = "HEAD") -> dict:
                 side,
             ],
         )
+        if p.returncode not in (0, 1) and b"merge-base" in (p.stderr or b""):
+            p = _merge_tree_before_2_40(repo, base, side, head)
         if p.returncode not in (0, 1):
             err_src = p.stderr or p.stdout or b""
             err_text = err_src.decode("utf-8", "replace").strip()

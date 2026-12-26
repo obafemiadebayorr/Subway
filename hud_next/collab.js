@@ -62,13 +62,13 @@ async function loadCollab() {
     render();
     return p;
   }).catch(() => null);
-  const modelsReq = api("/api/peers/models").then((m) => { indexModels(m); render(); return m; }).catch(() => null);
-  const [sess, usage, peers, models, coord, rw, st, pl] = await Promise.allSettled([
+  /* Asking an offline station takes many seconds, so nothing waits for these two. */
+  api("/api/coordination?track=main").then((c) => { S.coord = c; }).catch(() => {}).finally(() => { S.coordReady = true; render(); });
+  api("/api/peers/models").then((m) => { indexModels(m); }).catch(() => {}).finally(() => { S.modelsReady = true; render(); });
+  const [sess, usage, peers, rw, st, pl] = await Promise.allSettled([
     api("/api/collab/session"),
     api("/api/collab/usage"),
     peersReq,
-    modelsReq,
-    api("/api/coordination?track=main"),
     api("/api/remote_workers"),
     api("/api/status?view=next"),
     api("/api/pair/list"),
@@ -79,9 +79,6 @@ async function loadCollab() {
   S.grantSchema = (ok(peers) || {}).grant_schema || S.grantSchema || [];
   S.peersReady = true;
   S.error = sess.status === "rejected" ? String(sess.reason?.message || sess.reason) : "";
-  /* models already indexed by modelsReq; keep a settled fallback for the error path */
-  if (!Object.keys(S.models).length) indexModels(ok(models));
-  S.coord = ok(coord);
   S.remote = (ok(rw) || {}).workers || [];
   /* Phones paired to this station ride as coaches on its own train. */
   S.phones = ((ok(pl) || {}).devices || []).filter((d) => !d.revoked && /ios|iphone|ipad|android|pixel|galaxy/i.test(`${d.platform || ""} ${d.name || ""}`));
@@ -140,7 +137,7 @@ function trains() {
 }
 
 /* ---------- local UI state ---------- */
-const ui = { tab: "people", pane: "claims" };
+const ui = { perms: {}, tab: "people", pane: "claims" };
 
 /* ---------- icons (inline, stroke) ---------- */
 const P = {
@@ -166,8 +163,8 @@ const stateText = (s, last) => s === "online" ? "Online" : s === "idle" ? `Idle$
 const CSS = `
 .cb{display:flex;flex-direction:column;gap:16px;margin-top:16px;min-width:0;color:var(--ink)}
 .cb-i{flex-shrink:0}
-.cb button{font:inherit}
-.cb-btn{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 14px;border-radius:10px;border:1px solid var(--hair);background:var(--surface);color:var(--ink);font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap}
+:where(.cb) button{font:inherit}
+.cb-btn{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 14px;border-radius:10px;border:1px solid var(--hair);background:var(--surface);color:var(--ink);font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap;font-family:inherit;line-height:1.2}
 .cb-btn:hover{border-color:var(--sky-shade)}
 .cb-btn.primary{background:var(--ink);border-color:var(--ink);color:#fff}
 .cb-btn.gold{background:var(--ochre);border-color:var(--ochre);color:#1d1606}
@@ -212,6 +209,7 @@ const CSS = `
 .cb-bar-acts .sp{flex:1}
 .cb-join{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .cb-join input{flex:1;min-width:140px;min-height:36px;border:1px solid var(--hair);border-radius:10px;padding:0 12px;font:600 14px ui-monospace,Menlo,monospace;letter-spacing:.08em;text-transform:uppercase;color:var(--ink);background:var(--surface)}
+.cb-join input:not([name="code"]){font:inherit;font-size:13px;letter-spacing:0;text-transform:none}
 .cb-join input:focus{outline:2px solid var(--ochre);outline-offset:1px}
 .cb-banner{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:10px;background:color-mix(in srgb,var(--ochre) 12%,transparent);color:#6d4f12;font-size:13px}
 .cb-banner .grow{flex:1}
@@ -454,6 +452,7 @@ function coordLists() {
     for (const w of side.workers || []) workers.push({ ...w, who });
     for (const d of side.recent_decisions || []) feed.push({ ...d, who });
   }
+  feed.sort((a, b) => (b.ts || 0) - (a.ts || 0));
   return { claims, workers, feed, remoteOffline: !!(c.remote && c.remote.offline) };
 }
 
@@ -479,7 +478,7 @@ function feedPane(L) {
     const text = f.message || f.text || f.decision || "";
     const t = f.ts || f.timestamp;
     const when = t ? new Date((t > 1e12 ? t : t * 1000)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
-    return `<li><time>${esc(when)}</time><div class="tx">${esc(String(text).slice(0, 400))}<small>${esc(f.author || f.from || f.who)}</small></div></li>`;
+    return `<li><time>${esc(when)}</time><div class="tx">${esc(String(text).slice(0, 400))}<small>${esc([f.author || f.from, f.who].filter(Boolean).join(" · "))}</small></div></li>`;
   }).join("")}</ul>`;
 }
 
@@ -487,7 +486,7 @@ function coordination() {
   const L = coordLists();
   const panes = [["claims", "Claims", L.claims.length, claimsPane], ["workers", "Live workers", L.workers.length, workersPane], ["feed", "Decisions", L.feed.length, feedPane]];
   return `<section class="cb-card cb-coord" aria-label="Coordination">
-    <div class="cb-h"><h2>Coordination</h2><p>${L.remoteOffline ? "Linked station offline: showing this station only" : "What this station and the linked station are touching on #main"}</p></div>
+    <div class="cb-h"><h2>Coordination</h2><p>${!S.coordReady ? "Loading…" : L.remoteOffline ? "Linked station offline: showing this station only" : "What this station and the linked station are touching on #main"}</p></div>
     <div class="cb-seg" role="tablist" aria-label="Coordination views">${panes.map(([k, l, n]) => `<button type="button" role="tab" data-pane="${k}" aria-pressed="${ui.pane === k}" aria-selected="${ui.pane === k}">${l}<span class="n">${n}</span></button>`).join("")}</div>
     <div class="cb-panes">${panes.map(([k, l, n, fn]) => `<div class="cb-pane${ui.pane === k ? " on" : ""}" role="tabpanel"><h3>${l} <span class="cb-badge">${n}</span></h3>${fn(L)}</div>`).join("")}</div>
   </section>`;
@@ -513,8 +512,21 @@ const PCSS = `
 .cb-pill{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;background:color-mix(in srgb,var(--ochre) 14%,transparent);color:#8a6418;font-size:12px;font-weight:600;text-decoration:none}
 .pp{display:grid;gap:16px}
 .pp-side{display:grid;gap:16px;align-content:start}
-.pp-mem{padding:14px;display:grid;gap:12px}
-.pp-mem-h{display:flex;align-items:center;gap:10px;min-width:0}
+.pp-mem{padding:16px;min-width:0}
+.pp-mem-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;padding-bottom:14px}
+/* One setting per row: what it is on the left, its control on the right */
+.pp-set{display:grid;grid-template-columns:minmax(0,1fr);border-top:1px solid var(--hair)}
+.pp-row{display:flex;align-items:center;justify-content:space-between;gap:10px 16px;min-height:60px;padding:10px 0;border-bottom:1px solid var(--hair);box-sizing:border-box;min-width:0}
+.pp-row>div:first-child{min-width:0;flex:1 1 0}
+.pp-row b,.pp-row label{display:block;font-size:13.5px;font-weight:500;color:var(--ink)}
+.pp-row small{display:block;margin-top:2px;font-size:12.5px;line-height:1.45;color:var(--muted);overflow-wrap:anywhere}
+.pp-row input{width:130px;height:34px;box-sizing:border-box;border:1px solid var(--hair);border-radius:8px;background:var(--surface);color:var(--ink);font:inherit;font-size:13px;padding:0 10px;text-align:right}
+.pp-row:has(.cb-seg){flex-wrap:wrap}.pp-row:has(.cb-seg)>div:first-child{flex-basis:150px}
+.pp-row .cb-seg{flex-shrink:0}
+@media (min-width:640px){.pp-mem{padding:20px}}
+@media (min-width:1024px){.pp-set{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:48px}.pp-row.wide{grid-column:1/-1}}
+:is(.pp-row input,.pp-perms select,.pp-perms summary):focus-visible{outline:2px solid var(--ochre);outline-offset:2px}
+.pp-mem-h{display:flex;align-items:center;gap:10px;min-width:0;flex:1 1 200px}
 .pp-mem-h .grow{flex:1;min-width:0}
 .pp-mem-h b{font-size:14px}
 .pp-mem-h small{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -537,8 +549,7 @@ const PCSS = `
 .pp-audit li{display:grid;grid-template-columns:56px 1fr;gap:10px;padding:7px 0;border-bottom:1px solid var(--hair);font-size:12.5px}
 .pp-audit li:last-child{border-bottom:0}
 .pp-audit time{color:var(--muted);font-variant-numeric:tabular-nums}
-.pp-mems{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:16px}
-@media (min-width:1200px){.pp{grid-template-columns:minmax(0,2fr) minmax(300px,1fr);align-items:start}}
+.pp-mems{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
 `;
 
 const HCSS = `
@@ -548,16 +559,18 @@ const HCSS = `
 .cb-q-acts{display:inline-flex;gap:6px;flex-wrap:wrap}
 .cb-files summary{cursor:pointer;font-size:12px;color:var(--muted)}
 .cb-files ul{margin:6px 0 0;padding-left:16px;font-size:12px}
-.pp-ctl{display:flex;align-items:center;gap:8px;font-size:13px}
-.pp-swarm{display:flex;gap:8px;align-items:flex-start;font-size:13px;cursor:pointer}
-.pp-swarm input{margin-top:2px;accent-color:var(--accent,#2a8a9a)}
 .pp-scr{display:flex;gap:8px;flex-wrap:wrap}
-.pp-scr .cb-btn{font-size:13px;padding:6px 12px;border-radius:8px;border:1px solid var(--line,#ddd);background:#fff}
-.pp-perms summary{cursor:pointer;font-size:13px;padding:4px 0}
-.pp-perms-g{display:grid;grid-template-columns:1fr;gap:4px 12px;align-items:center;padding:6px 0;font-size:13px}
-.pp-perms-g label{color:var(--muted);margin-top:6px}
-.pp-perms-g select{min-height:36px;width:100%}
-@media (min-width:640px){.pp-perms-g{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.pp-perms-g label{margin-top:0}}
+.pp-scr .cb-btn{min-height:32px;padding:0 12px;font-size:13px;border-radius:8px}
+@media (pointer:coarse){.pp-scr .cb-btn{min-height:40px}}
+.pp-perms{padding-top:6px}
+.pp-perms summary{cursor:pointer;font-size:13.5px;font-weight:500;padding:12px 0}
+.pp-perms summary .cb-muted{font-weight:400}
+.pp-perms-g{display:grid;grid-template-columns:minmax(0,1fr);gap:0 48px;font-size:13px}
+.pp-perm{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:46px;min-width:0}
+.pp-perm label{min-width:0;color:var(--ink)}
+.pp-perm select{flex:0 0 auto;width:min(180px,50%);height:34px;padding:0 8px;border:1px solid var(--hair);border-radius:8px;background:var(--surface);color:var(--ink);font:inherit;font-size:13px}
+@media (min-width:768px){.pp-perms-g{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (pointer:coarse){.pp-row input,.pp-perm select{height:40px}}
 @media (max-width:639px){.cb-q-acts{width:100%}.cb-q-acts .cb-btn{flex:1}}
 .cb-hist{display:flex;align-items:flex-end;gap:3px;height:44px;padding:4px 0}
 .cb-hist span{flex:1;height:100%;display:flex;align-items:flex-end;background:var(--ground);border-radius:3px;position:relative}
@@ -572,8 +585,6 @@ const HCSS = `
 .cb-bill select{min-height:32px;border:1px solid var(--hair);border-radius:8px;background:var(--surface);color:var(--ink);font-size:12.5px;padding:0 8px;max-width:100%}
 .cb-join{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .cb-join input,.cb-join select{min-height:36px;border:1px solid var(--hair);border-radius:10px;background:var(--surface);color:var(--ink);font-size:13px;padding:0 10px;flex:1;min-width:120px}
-.pp-allow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.pp-allow input{width:130px;min-height:34px;border:1px solid var(--hair);border-radius:8px;background:var(--surface);color:var(--ink);font-size:13px;padding:0 8px}
 .pp-models{display:flex;flex-wrap:wrap;gap:4px}
 .pp-models .cb-badge{font-weight:500}
 `;
@@ -596,19 +607,20 @@ function chartStart(p) {
 
 function modelsLine(p) {
   const m = S.models[p.peer_id] || S.models[slugOf(p)] || S.models[p.name];
-  if (!m) return `<small class="cb-muted">Models: not loaded</small>`;
-  if (m.error) return `<small class="cb-muted">Models: ${esc(m.error)}</small>`;
+  if (!m) return S.modelsReady ? "Couldn't reach this station" : "Loading…";
+  if (m.error) return esc(m.error);
   const list = Array.isArray(m.models) ? m.models : Object.values(m.models || {}).flat();
   const names = list.map((x) => (typeof x === "string" ? x : x.model || x.id || x.name)).filter(Boolean);
-  if (!names.length) return `<small class="cb-muted">Models: none shared</small>`;
-  const shown = names.slice(0, 4).join(", ");
-  return `<small class="cb-muted">Models: ${names.length} — ${esc(shown)}${names.length > 4 ? ` +${names.length - 4} more` : ""}</small>`;
+  if (!names.length) return "None shared";
+  return `${names.length} shared: ${esc(names.slice(0, 6).join(", "))}${names.length > 6 ? ` and ${names.length - 6} more` : ""}`;
 }
+
+const switchBtn = (attr, id, on, label) => `<button type="button" class="st-switch" role="switch" aria-checked="${!!on}" aria-label="${esc(label)}" ${attr}="${esc(id)}"></button>`;
 
 function peersPanel() {
   if (!S.peersReady && !S.loaded) return `<p class="pp-note">Loading linked stations…</p>`;
   if (!S.peers.length) return emptyNoLinks();
-  return `<section aria-label="Linked stations"><div class="cb-h stack"><h2>Linked stations</h2><p class="cb-muted">Daily token allowance, usage and models</p></div>
+  return `<section aria-label="Linked stations"><div class="cb-h stack"><h2>Linked stations</h2><p class="cb-muted">What each one may use and do on this station</p></div>
     <div class="pp-mems">${S.peers.map((p) => {
       const a = S.allowance[p.peer_id] || {};
 
@@ -617,20 +629,24 @@ function peersPanel() {
       const hist = histAll.filter((d) => !d.date || d.date >= start);
       const grants = Object.entries(p.grants || {}).filter(([k, v]) => GRANT_LABELS[k] && v && v !== "off").map(([k, v]) => `${GRANT_LABELS[k]}: ${v}`);
       return `<article class="cb-card pp-mem" aria-label="${esc(p.name)}">
-        <div class="pp-mem-h"><span class="cb-av" aria-hidden="true">${esc((p.name || "?")[0])}</span>
-          <div class="grow"><b>${esc(p.name)}</b><small>@${esc(slugOf(p))}${p.last_seen ? " · seen " + esc(ago(p.last_seen)) : ""}</small></div></div>
-        <div class="pp-allow">
-          <label for="al-${esc(p.peer_id)}" class="cb-muted" style="font-size:12.5px">Daily allowance</label>
-          <input id="al-${esc(p.peer_id)}" data-peer="${esc(p.peer_id)}" type="number" min="0" step="1000" value="${Number(a.tokens_per_day || 0)}" aria-describedby="al-h-${esc(p.peer_id)}">
-          <small id="al-h-${esc(p.peer_id)}" class="cb-muted">${a.tokens_per_day ? `${tok(a.used_today)} used · ${tok(a.left)} left today` : `${tok(a.used_today)} used today · 0 = no limit`}</small>
+        <div class="pp-mem-top">
+          <div class="pp-mem-h"><span class="cb-av" aria-hidden="true">${esc((p.name || "?")[0])}</span>
+            <div class="grow"><b>${esc(p.name)}</b><small>@${esc(slugOf(p))}${p.last_seen ? " · seen " + esc(ago(p.last_seen)) : ""}</small></div></div>
+          <div class="pp-scr"><button type="button" class="cb-btn" data-scr="still" data-peer="${esc(p.peer_id)}" data-name="${esc(p.name)}">View screen</button><button type="button" class="cb-btn" data-scr="live" data-peer="${esc(p.peer_id)}" data-name="${esc(p.name)}">Watch live</button><button type="button" class="cb-btn danger" data-unlink="${esc(p.peer_id)}">Unlink</button></div>
         </div>
-        ${hist.length ? historyBars(hist, a.tokens_per_day, start) : ""}
-        ${modelsLine(p)}
-        <div class="pp-presets"><span class="cb-muted" style="font-size:12.5px">Preset</span><div class="cb-seg" role="group" aria-label="Preset">${PRESETS.map(([v, l]) => { const on = activePreset(p) === v; return `<button type="button" data-preset="${v}" data-gpeer="${esc(p.peer_id)}" aria-pressed="${on}">${l}</button>`; }).join("")}</div></div>
-        <div class="pp-ctl"><button type="button" class="st-switch" role="switch" aria-checked="${!!p.controller}" aria-label="Only controller" data-ctl="${esc(p.peer_id)}"></button><span>Only controller</span></div>
-        ${S.grantSchema && S.grantSchema.length ? permsPanel(p) : grants.length ? `<small class="cb-muted">Grants: ${esc(grants.join(" · "))}</small>` : ""}
-        ${swarmRow(p)}
-        <div class="pp-scr"><button type="button" class="cb-btn" data-scr="still" data-peer="${esc(p.peer_id)}" data-name="${esc(p.name)}">View screen</button><button type="button" class="cb-btn" data-scr="live" data-peer="${esc(p.peer_id)}" data-name="${esc(p.name)}">Watch live</button><button type="button" class="cb-btn danger" data-unlink="${esc(p.peer_id)}">Unlink</button></div>
+        <div class="pp-set">
+          <div class="pp-row"><div><label for="al-${esc(p.peer_id)}">Daily token allowance</label>
+            <small id="al-h-${esc(p.peer_id)}">${a.tokens_per_day ? `${tok(a.used_today)} used · ${tok(a.left)} left today` : `${tok(a.used_today)} used today · 0 means no limit`}</small></div>
+            <input id="al-${esc(p.peer_id)}" data-peer="${esc(p.peer_id)}" type="number" min="0" step="1000" value="${Number(a.tokens_per_day || 0)}" aria-describedby="al-h-${esc(p.peer_id)}"></div>
+          <div class="pp-row"><div><b>Access</b><small>${activePreset(p) ? "Sets every permission below" : "Custom · pick one to reset every permission below"}</small></div>
+            <div class="cb-seg" role="group" aria-label="Access">${PRESETS.map(([v, l]) => `<button type="button" data-preset="${v}" data-gpeer="${esc(p.peer_id)}" aria-pressed="${activePreset(p) === v}">${l}</button>`).join("")}</div></div>
+          <div class="pp-row"><div><b>Only controller</b><small>No other linked station can start, approve or land work here</small></div>
+            ${switchBtn("data-ctl", p.peer_id, p.controller, `Only controller: ${p.name}`)}</div>
+          ${swarmRow(p)}
+          <div class="pp-row wide"><div><b>Models</b><small>${modelsLine(p)}</small></div></div>
+          ${hist.length ? `<div class="pp-row wide"><div><b>Token use</b>${historyBars(hist, a.tokens_per_day, start)}</div></div>` : ""}
+        </div>
+        ${S.grantSchema && S.grantSchema.length ? permsPanel(p) : grants.length ? `<p class="pp-note" style="padding-top:12px">Allowed: ${esc(grants.join(" · "))}</p>` : ""}
       </article>`;
     }).join("")}</div></section>`;
 }
@@ -699,18 +715,20 @@ function permsPanel(p) {
   const g = p.grants || {};
   const rows = S.grantSchema.filter((x) => x.key !== "swarm" && x.key !== "collab");
   const on = rows.filter((x) => g[x.key] && !["off", "none"].includes(g[x.key])).length;
-  return `<details class="pp-perms"><summary>What ${esc(p.name)} may do here <span class="cb-muted">· ${on} of ${rows.length} allowed</span></summary>
+  const open = ui.perms[p.peer_id] ?? S.peers.length === 1;
+  return `<details class="pp-perms" data-perms="${esc(p.peer_id)}"${open ? " open" : ""}><summary>What ${esc(p.name)} may do here <span class="cb-muted">· ${on} of ${rows.length} allowed</span></summary>
     <div class="pp-perms-g">${rows.map((x) => {
       const id = `gr-${esc(p.peer_id)}-${esc(x.key)}`;
       const cur = g[x.key] || x.choices[0].value;
-      return `<label for="${id}">${esc(x.label)}</label><select id="${id}" data-grant="${esc(x.key)}" data-gpeer="${esc(p.peer_id)}">${x.choices.map((c) => `<option value="${esc(c.value)}"${c.value === cur ? " selected" : ""}>${esc(c.label)}</option>`).join("")}</select>`;
+      return `<div class="pp-perm"><label for="${id}">${esc(x.label)}</label><select id="${id}" data-grant="${esc(x.key)}" data-gpeer="${esc(p.peer_id)}">${x.choices.map((c) => `<option value="${esc(c.value)}"${c.value === cur ? " selected" : ""}>${esc(String(c.label).replace(/^./, (ch) => ch.toUpperCase()))}</option>`).join("")}</select></div>`;
     }).join("")}</div></details>`;
 }
 
 function swarmRow(p) {
   const on = (p.grants || {}).swarm === "on";
   const m = ((S.usage || {}).members || []).find((x) => x.peer_id === p.peer_id) || {};
-  return `<label class="pp-swarm"><input type="checkbox" data-swarm="${esc(p.peer_id)}"${on ? " checked" : ""}><span>Let ${esc(p.name)} run its agents on my checkout (Mode C)</span></label>${m.swarm_today ? `<small class="cb-muted">${tok(m.swarm_today)} swarm tokens today · not counted in the allowance</small>` : ""}`;
+  return `<div class="pp-row"><div><b>Run its agents on my checkout</b><small>Mode C · you land the patch${m.swarm_today ? ` · ${tok(m.swarm_today)} tokens today, outside the allowance` : ""}</small></div>
+    ${switchBtn("data-swarm", p.peer_id, on, `Let ${p.name} run its agents on my checkout (Mode C)`)}</div>`;
 }
 
 /* ---------- render ---------- */
@@ -749,6 +767,11 @@ function onClick(e) {
   else if (act === "lreject" && REJ) { uiConfirm("Reject this request?").then((y) => { if (y) post(REJ, { id: b.dataset.id }, "Rejected"); }); }
   else if (act === "remove") { uiConfirm("Remove this station from the session?").then((y) => { if (y) post("/api/collab/remove", { device_id: b.dataset.dev }, "Removed"); }); }
   else if (b.dataset.preset) post("/api/peers/grants", { peer_id: b.dataset.gpeer, grants: b.dataset.preset }, "Preset: " + b.dataset.preset);
+  else if (b.dataset.ctl || b.dataset.swarm) {
+    const on = b.getAttribute("aria-checked") !== "true";
+    if (b.dataset.ctl) post("/api/peers/controller", { peer_id: on ? b.dataset.ctl : null }, on ? "Only controller" : "Controller cleared");
+    else post("/api/peers/grants", { peer_id: b.dataset.swarm, grants: { swarm: on ? "on" : "off" } }, on ? "Mode C allowed" : "Mode C off");
+  }
   else if (b.dataset.unlink) {
     if (b.dataset.armed === "1") { post("/api/peer/unlink", { peer_id: b.dataset.unlink }, "Unlinked"); }
     else { b.dataset.armed = "1"; b.textContent = "Confirm unlink"; }
@@ -773,8 +796,6 @@ function onChange(e) {
     const lab = (S.grantSchema.find((x) => x.key === t.dataset.grant) || {}).label || t.dataset.grant;
     post("/api/peers/grants", { peer_id: t.dataset.gpeer, grants: { [t.dataset.grant]: t.value } }, `${lab}: ${t.selectedOptions[0].text}`);
   }
-  else if (t.dataset.swarm) post("/api/peers/grants", { peer_id: t.dataset.swarm, grants: { swarm: t.checked ? "on" : "off" } }, t.checked ? "Mode C allowed" : "Mode C off");
-  else if (t.dataset.ctl) post("/api/peers/controller", { peer_id: t.checked ? t.dataset.ctl : null }, t.checked ? "Only controller" : "Controller cleared");
   else if (t.dataset.peer) {
     const v = Math.max(0, Math.floor(Number(t.value) || 0));
     post("/api/peers/allowance", { peer_id: t.dataset.peer, tokens_per_day: v }, v ? `Allowance set to ${tok(v)}/day` : "Allowance removed");
@@ -798,6 +819,8 @@ function mount() {
   wrap.addEventListener("click", onClick);
   wrap.addEventListener("submit", onSubmit);
   wrap.addEventListener("change", onChange);
+  // "toggle" doesn't bubble; remember what was opened so a refresh keeps it.
+  wrap.addEventListener("toggle", (e) => { const id = e.target.dataset?.perms; if (id) ui.perms[id] = e.target.open; }, true);
   document.getElementById("page").append(wrap);
   render();
   loadCollab().then(render);

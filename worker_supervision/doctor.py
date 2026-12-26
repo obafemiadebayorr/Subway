@@ -554,7 +554,8 @@ def _notify_post_mortem(worker_id: str, meta: Dict[str, Any], plan: Dict[str, An
             parts.append(dec_line)
         text = "\n".join(parts)
         with contextlib.suppress(Exception):
-            _s.t_send_note(to=chat_id, text=text)
+            from cli_tools.notes import system_note
+            system_note(chat_id, text, sender="subway-doctor")
     except Exception:
         return
 
@@ -584,7 +585,8 @@ def _notify_doctor_decision(
         if dec_line:
             parts.append(dec_line)
         with contextlib.suppress(Exception):
-            _s.t_send_note(to=chat_id, text="\n".join(parts))
+            from cli_tools.notes import system_note
+            system_note(chat_id, "\n".join(parts), sender="subway-doctor")
     except Exception:
         return
 
@@ -749,6 +751,11 @@ def queue_failure_doctor(worker_id: str, meta: Dict[str, Any],
                 dm = _s._load_worker(doctor_id) or doctor_meta
                 dm["heal_attempt"] = int(heal_plan.get("attempt") or (int(meta.get("heal_attempt") or 0) + 1))
                 dm["heal_parent"] = worker_id
+                # The doctor belongs to whoever launched the failed worker, not to the chat
+                # whose server process happened to run this job.
+                for _k in ("launched_by", "requested_by"):
+                    if meta.get(_k):
+                        dm[_k] = meta[_k]
                 _s._save_worker(dm)
         except Exception:
             pass

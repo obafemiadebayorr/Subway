@@ -989,7 +989,7 @@ def _queue_compact_note(session_id: Optional[str], instructions: str) -> bool:
     text = f"[COMPACT] {instructions}".strip() if instructions else "[COMPACT] Context compaction requested."
     try:
         from cli_tools import notes as _notes
-        _notes.t_send_note(to=sid, text=text, from_chat="subway-compaction", _wake_offline=False)
+        _notes.system_note(sid, text, sender="subway-compaction", wake_offline=False)
         return True
     except Exception:
         pass

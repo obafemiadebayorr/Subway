@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from providers.setup import load_catalog
+from providers.setup import find_cli, load_catalog, update_command
 
 DEFAULT_HEALTH_INTERVAL = 300
 _KEYCHAIN = "keychain"
@@ -49,12 +49,27 @@ def _entry_for(key: str) -> dict[str, Any] | None:
     return next((e for e in load_catalog() if str(e.get("key") or "") == key), None)
 
 
-def _resolve_auth_paths(raw: Any, home: str = "") -> list[str]:
-    """Expand catalog auth_paths; remap ``~`` onto ``home`` when given (profiles)."""
+def _resolve_auth_paths(raw: Any, home: str = "", homes: Any = None) -> list[str]:
+    """Expand catalog auth_paths; remap ``~`` onto ``home`` when given (profiles).
+
+    Relative auth paths (e.g. Vibe's ``auth.json``) are resolved against the
+    provider's catalog ``homes`` plus the profile ``home``, matching how
+    ``providers.registry`` expands them.
+    """
     out: list[str] = []
     if not isinstance(raw, (list, tuple)):
         return out
     home = str(home or "")
+    bases: list[str] = []
+    if isinstance(homes, (list, tuple)):
+        for h in homes:
+            s = str(h or "").strip()
+            if s:
+                expanded = os.path.expanduser(s)
+                if expanded not in bases:
+                    bases.append(expanded)
+    if home and home not in bases:
+        bases.append(home)
     for item in raw:
         p = str(item or "")
         if not p:
@@ -64,8 +79,9 @@ def _resolve_auth_paths(raw: Any, home: str = "") -> list[str]:
         elif home and (p == "~" or p.startswith("~/") or p.startswith("~\\")):
             rest = p[1:].lstrip("/\\")
             out.append(str(Path(home) / rest) if rest else home)
-        elif home and not os.path.isabs(p) and not p.startswith("~"):
-            out.append(str(Path(home) / p))
+        elif not os.path.isabs(p) and not p.startswith("~"):
+            for base in (bases or [os.path.expanduser("~")]):
+                out.append(str(Path(base) / p))
         else:
             out.append(os.path.expanduser(p))
     return out
@@ -123,6 +139,7 @@ def _status_for(
     login: str = "",
     login_command: Any = None,
     can_uninstall: bool = False,
+    can_update: bool = False,
     docs: str = "",
     binary_path: str = "",
     has_api_key: bool = False,
@@ -154,15 +171,7 @@ def _status_for(
             if not installed:
                 path = expanded
     else:
-        found = which(bin_name) if bin_name else None
-        if not found and bin_name and which is shutil.which:
-            _extra = os.pathsep.join(
-                os.path.expanduser(d) for d in (
-                    "~/.gemini/bin", "~/.antigravity/bin", "~/.local/bin",
-                    "~/.opencode/bin", "~/.vibe/bin", "/opt/homebrew/bin", "/usr/local/bin",
-                )
-            )
-            found = shutil.which(bin_name, path=_extra)
+        found = find_cli(bin_name, which)
         path = found
         installed = bool(found)
 
@@ -191,6 +200,7 @@ def _status_for(
         "login": login,
         "login_command": [str(a) for a in login_command] if isinstance(login_command, (list, tuple)) else [],
         "can_uninstall": bool(can_uninstall),
+        "can_update": bool(can_update),
         "docs": docs,
         "installed": bool(installed),
         "path": path,
@@ -232,6 +242,7 @@ def provider_status(
             "login": "",
             "login_command": [],
             "can_uninstall": False,
+            "can_update": False,
             "docs": "",
             "installed": False,
             "path": None,
@@ -247,12 +258,13 @@ def provider_status(
         name=str(entry.get("name") or name_key),
         bin_name=str(entry.get("bin") or name_key),
         version_args=entry.get("version_args") or ["--version"],
-        auth_paths=_resolve_auth_paths(entry.get("auth_paths")),
+        auth_paths=_resolve_auth_paths(entry.get("auth_paths"), homes=entry.get("homes")),
         tier=str(entry.get("tier") or ""),
         needs_account=bool(entry.get("needs_account")),
         login=str(entry.get("login") or ""),
         login_command=entry.get("login_command"),
         can_uninstall=bool(entry.get("uninstall")),
+        can_update=bool(update_command(entry)),
         docs=str(entry.get("docs") or ""),
         which=which,
         runner=runner,
@@ -281,7 +293,7 @@ def _profile_status(
         name=str(profile.get("name") or pid or base),
         bin_name=str((entry or {}).get("bin") or base),
         version_args=(entry or {}).get("version_args") or ["--version"],
-        auth_paths=_resolve_auth_paths(raw_paths, home=home),
+        auth_paths=_resolve_auth_paths(raw_paths, home=home, homes=(entry or {}).get("homes")),
         tier=str((entry or {}).get("tier") or ""),
         needs_account=bool((entry or {}).get("needs_account")),
         login=str((entry or {}).get("login") or ""),
@@ -332,6 +344,7 @@ def all_status(
         item["kind"] = "catalog"
         item["source"] = "catalog"
         item["id"] = key
+        item["approval"] = __import__("providers.approval", fromlist=["safe_get"]).safe_get(key)
         out.append(item)
 
     profs = profiles

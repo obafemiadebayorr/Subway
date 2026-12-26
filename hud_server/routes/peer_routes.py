@@ -31,11 +31,14 @@ def handle_get_peer_routes(self, path, query) -> bool:
             self.send_json({"error": "no such peer"}, status=404)
             return True
         qs = urllib.parse.urlencode({"track": track})
-        st = _peers.call(peer_id, "GET", "/api/peer/station", timeout=8)
-        coord = _peers.call(peer_id, "GET", "/api/peer/coordination?" + qs, timeout=8)
+        # fresh=1 (the page was opened or shown again) skips the remembered "offline" and asks the station now.
+        fresh = (query.get("fresh") or [""])[0] in ("1", "true")
+        st = _peers.call(peer_id, "GET", "/api/peer/station", timeout=8, fresh=fresh)
+        coord = _peers.call(peer_id, "GET", "/api/peer/coordination?" + qs, timeout=8, fresh=fresh)
         out = {"peer_id": peer_id, "ok": False}
         if st.get("status") == 200 and isinstance(st.get("data"), dict):
             out["station"] = st["data"].get("station") or st["data"]
+            _peers.note_peer_telemetry(peer_id, (out["station"] or {}).get("telemetry"), st["data"].get("now"))
         else:
             out["station_error"] = st.get("error") or f"status {st.get('status')}"
         if coord.get("status") == 200 and isinstance(coord.get("data"), dict):
@@ -127,7 +130,8 @@ def handle_get_peer_routes(self, path, query) -> bool:
         payload = {
             "ok": True,
             "station": socket.gethostname(),
-            "display_name": station.get_display_name(),
+            "station_name": station.get_display_name(),
+            "display_name": station.get_person_name(),
             "sid": (info.get("sid") if isinstance(info, dict) else None),
         }
         lan_addr = (os.environ.get("SUBWAY_LAN_LISTEN") or "").strip()

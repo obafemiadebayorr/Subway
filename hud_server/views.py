@@ -354,7 +354,6 @@ def _copilot_view(client: Dict[str, Any], refresh: bool) -> Dict[str, Any]:
         }
 
     plan = raw.get("copilot_plan") or ""
-    quota_reset = _s._parse_ts(raw.get("quota_reset_date"))  # "2026-12-01" -> seconds, like every other gauge.
     snapshots = raw.get("quota_snapshots") or {}
     chat = snapshots.get("chat") or {}
     unlimited = bool(chat.get("unlimited"))
@@ -364,12 +363,25 @@ def _copilot_view(client: Dict[str, Any], refresh: bool) -> Dict[str, Any]:
     # Only a chat pool known to be empty blocks dispatch; a missing or dataless snapshot is unknown, not exhausted.
     chat_ok = unlimited or not chat_known or (rem is not None and rem > 0) or (pct is not None and pct > 0)
     client["dispatchable"] = bool(client.get("dispatchable")) and chat_ok
+
+    return {
+        "plan": plan, "state": "live", "source": source_label,
+        "fetched_at": time.time(), "latency_ms": None,
+        "pools": _copilot_pools(raw), "tokens": tokens, "credits": tokens.get("credits") if tokens else None,
+        "per_model": tokens.get("per_model") if tokens else {}, "other_sessions": _s._other_sessions("copilot"),
+        "error": None, "models": models, "note": no_models_note if not models else ""
+    }
+
+
+def _copilot_pools(raw: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Quota snapshot pools from a /copilot_internal/user payload."""
+    quota_reset = _s._parse_ts(raw.get("quota_reset_date"))
+    snapshots = raw.get("quota_snapshots") or {}
     name_map = {
         "chat": "Chat",
         "completions": "Completions (inline editor suggestions Subway shows but never spends)",
         "premium_interactions": "Premium requests"
     }
-
     pools = []
     for snap_key, pool_name in name_map.items():
         if snap_key not in snapshots:
@@ -379,27 +391,29 @@ def _copilot_view(client: Dict[str, Any], refresh: bool) -> Dict[str, Any]:
         unlimited = snap.get("unlimited", False)
         if entitlement == 0 and not unlimited:
             continue
-
         pct = snap.get("percent_remaining")
         used_pct = None if pct is None else round(100.0 - pct, 2)
-        window = {
-            "key": "monthly",
-            "label": "Monthly",
-            "used_pct": used_pct,
-            "left_pct": pct,
-            "resets_at": quota_reset,
-            "disabled": False,
-            "note": "Not applied" if unlimited else ""
-        }
-        pools.append({"key": snap_key, "name": pool_name, "windows": [window]})
+        pools.append({"key": snap_key, "name": pool_name, "windows": [{
+            "key": "monthly", "label": "Monthly", "used_pct": used_pct,
+            "left_pct": pct, "resets_at": quota_reset, "disabled": False,
+            "note": "Not applied" if unlimited else ""}]})
+    return pools
 
-    return {
-        "plan": plan, "state": "live", "source": source_label,
-        "fetched_at": time.time(), "latency_ms": None,
-        "pools": pools, "tokens": tokens, "credits": tokens.get("credits") if tokens else None,
-        "per_model": tokens.get("per_model") if tokens else {}, "other_sessions": _s._other_sessions("copilot"),
-        "error": None, "models": models, "note": no_models_note if not models else ""
-    }
+
+def _kimi_pools_from_usages(usages: Dict[str, Any]) -> List[Dict[str, Any]]:
+    pools = []
+    for key, name in (("limit_5h", "5-hour"), ("limit_7d", "Weekly"),
+                      ("limit_month_total", "Monthly total"), ("limit_month_code", "Monthly code")):
+        window = usages.get(key)
+        if not isinstance(window, dict) or window.get("used_ratio") is None:
+            continue
+        left_pct = round((1.0 - window["used_ratio"]) * 100.0, 2)
+        resets_at = _s._parse_ts(window.get("reset_time"))
+        pools.append({"key": key, "name": name, "windows": [{
+            "key": "rolling", "label": name, "used_pct": round(100.0 - left_pct, 2),
+            "left_pct": left_pct, "resets_at": resets_at, "disabled": False, "note": ""}]})
+    return pools
+
 
 def _kimi_view(client: Dict[str, Any], refresh: bool) -> Dict[str, Any]:
     try:
@@ -411,17 +425,7 @@ def _kimi_view(client: Dict[str, Any], refresh: bool) -> Dict[str, Any]:
                 "note": "Open Kimi Code to refresh your sign-in."
             }
         usages = raw.get("usages") or {}
-        pools = []
-        for key, name in (("limit_5h", "5-hour"), ("limit_7d", "Weekly"),
-                          ("limit_month_total", "Monthly total"), ("limit_month_code", "Monthly code")):
-            window = usages.get(key)
-            if not isinstance(window, dict) or window.get("used_ratio") is None:
-                continue
-            left_pct = round((1.0 - window["used_ratio"]) * 100.0, 2)
-            resets_at = _s._parse_ts(window.get("reset_time"))  # Handles "Z", which Python 3.9 can't parse alone.
-            pools.append({"key": key, "name": name, "windows": [{
-                "key": "rolling", "label": name, "used_pct": round(100.0 - left_pct, 2),
-                "left_pct": left_pct, "resets_at": resets_at, "disabled": False, "note": ""}]})
+        pools = _kimi_pools_from_usages(usages)
         return {
             "plan": "Kimi Code", "state": "live", "source": "Kimi usages endpoint (undocumented, api.kimi.com)",
             "fetched_at": time.time(), "latency_ms": None,
@@ -686,48 +690,145 @@ def _account_window(window: Optional[Dict[str, Any]], tokens: Optional[Dict[str,
     return out
 
 
-def _account_rows(entry: Dict[str, Any], view: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Per-account rows: [{id, name, five_hour, seven_day, signed_in}]."""
+def _worker_account_tokens(provider: str, account_id: str) -> Dict[str, Dict[str, int]]:
+    """5h/7d token totals for workers spawned on one account (unmarked = default)."""
+    out = {"5h": {"input": 0, "output": 0, "cache_read": 0},
+           "7d": {"input": 0, "output": 0, "cache_read": 0}}
+    now = time.time()
+    want = account_id or "default"
+    for w in _s._all_workers():
+        if str(w.get("provider") or "").lower().strip() != provider:
+            continue
+        if str(w.get("account") or "default") != want:
+            continue
+        created = 0.0
+        if w.get("created_at"):
+            with contextlib.suppress(Exception):
+                created = _dt.datetime.fromisoformat(str(w["created_at"])).timestamp()
+        usage = w.get("usage") or {}
+        for name, span in (("5h", _s.FIVE_H), ("7d", _s.SEVEN_D)):
+            if created and created < now - span:
+                continue
+            out[name]["input"] += int(usage.get("input") or 0)
+            out[name]["output"] += int(usage.get("output") or 0)
+            out[name]["cache_read"] += int(usage.get("cache_read") or 0)
+    return out
+
+
+def _first_existing_dir(home: str, *rels: str) -> Optional[str]:
+    h = os.path.abspath(os.path.expanduser(str(home or "")))
+    if not h:
+        return None
+    for rel in rels:
+        p = os.path.join(h, rel)
+        if os.path.isdir(p):
+            return p
+    if os.path.basename(h) in {os.path.basename(r) for r in rels} and os.path.isdir(h):
+        return h
+    return None
+
+
+def _account_quota(provider: str, reader: str, account: Dict[str, Any]) -> Dict[str, Any]:
+    """Best-effort quota for one registry account: pools, windows, tokens, sign-in.
+
+    An empty home_dir means the machine's default account. Each provider reads its
+    own per-home store; providers without one fall back to worker token totals.
+    """
+    home = str(account.get("home_dir") or "").strip()
+    out: Dict[str, Any] = {}
+    try:
+        if provider == "claude" or reader == "claude":
+            cached = _s._fetch_claude_cached(home or None)
+            tokens = _s._fetch_claude_tokens(home or None)
+            out["five_hour"] = _account_window(cached.get("five_hour"), tokens.get("5h"))
+            out["seven_day"] = _account_window(cached.get("seven_day"), tokens.get("7d"))
+            if cached:
+                out["signed_in"] = bool(cached.get("signed_in"))
+            if cached.get("plan"):
+                out["plan"] = cached["plan"]
+        elif provider == "antigravity" or reader == "antigravity":
+            from usage import antigravity as _agy
+            try:
+                data = _agy._fetch_agy_limits_for_home(home or None)
+                out["pools"] = data.get("pools") or []
+                if data.get("plan"):
+                    out["plan"] = data["plan"]
+                out["signed_in"] = True
+            except Exception:
+                out["signed_in"] = bool(_agy._agy_hubs_for_home(home or None))
+        elif provider == "kimi" or reader == "kimi":
+            raw = _s._kimi_raw(home or None)
+            if isinstance(raw, dict):
+                out["pools"] = _kimi_pools_from_usages(raw.get("usages") or {})
+                out["signed_in"] = True
+            else:
+                out["signed_in"] = bool(_s._kimi_token(home or None))
+        elif provider == "opencode" or reader == "opencode":
+            from usage import opencode as _oc
+            data = _oc._fetch_opencode_account_tokens(home or None)
+            toks = data.get("tokens") or {}
+            if toks:
+                out["tokens"] = {"5h": toks.get("5h"), "7d": toks.get("7d")}
+            out["signed_in"] = bool(data.get("signed_in"))
+        elif provider == "copilot" or reader == "copilot":
+            from chat_readers import copilot as _cc
+            raw = _cc._copilot_raw_for_home(home) if home else _s._copilot_raw()
+            if isinstance(raw, dict):
+                out["pools"] = _copilot_pools(raw)
+                if raw.get("copilot_plan"):
+                    out["plan"] = raw["copilot_plan"]
+                out["signed_in"] = True
+            sd = _first_existing_dir(home, os.path.join(".copilot", "session-state"), "session-state")
+            tokens = _s._copilot_cli_usage(base_dir=sd) if sd else (_s._copilot_cli_usage() if not home else None)
+            if tokens:
+                out["tokens"] = {"5h": tokens.get("5h"), "7d": tokens.get("7d")}
+            if "signed_in" not in out:
+                out["signed_in"] = bool(raw) or bool(sd)
+        else:
+            aid = str(account.get("id") or "default")
+            toks = _worker_account_tokens(provider, aid)
+            if any(sum(w.values()) for w in toks.values()):
+                out["tokens"] = toks
+    except Exception:
+        pass
+    return out
+
+
+def _account_rows(entry: Dict[str, Any], view: Dict[str, Any], client: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Per-account rows: [{id, name, five_hour, seven_day, pools, tokens, signed_in}]."""
     accounts = entry.get("accounts") or []
     if not accounts:
         return []
     provider = str(entry.get("id") or "")
     reader = str((entry.get("usage") or {}).get("reader") or "")
+    # Synthesized windows come from the view's pools; with several pools (e.g.
+    # Antigravity's Gemini + Claude/GPT groups) the first pool's windows would
+    # mislabel every account and hide the pools themselves, so leave them empty.
+    view_windows = _view_windows(view) if len(view.get("pools") or []) <= 1 else {}
+    signed_in = bool(entry.get("signed_in")) or bool((client or {}).get("signed_in"))
     if len(accounts) == 1:
-        windows = _view_windows(view)
+        windows = view_windows
         return [{
             "id": accounts[0].get("id") or "default",
             "name": accounts[0].get("name") or "Default",
             "five_hour": windows.get("five_hour"),
             "seven_day": windows.get("seven_day"),
-            "signed_in": bool(entry.get("signed_in")),
+            "signed_in": signed_in,
         }]
     rows: List[Dict[str, Any]] = []
     for account in accounts:
-        home_dir = account.get("home_dir") or ""
         row: Dict[str, Any] = {
             "id": account.get("id") or "default",
             "name": account.get("name") or "Default",
             "five_hour": None, "seven_day": None,
-            "signed_in": bool(entry.get("signed_in")),
+            "signed_in": signed_in,
         }
-        if provider == "claude" or reader == "claude":
-            try:
-                cached = _s._fetch_claude_cached(home_dir or None)
-            except Exception:
-                cached = {}
-            try:
-                tokens = _s._fetch_claude_tokens(home_dir or None)
-            except Exception:
-                tokens = {}
-            row["five_hour"] = _account_window(cached.get("five_hour"), tokens.get("5h"))
-            row["seven_day"] = _account_window(cached.get("seven_day"), tokens.get("7d"))
-            if cached:
-                row["signed_in"] = bool(cached.get("signed_in"))
-        else:
-            windows = _view_windows(view)
-            row["five_hour"] = windows.get("five_hour")
-            row["seven_day"] = windows.get("seven_day")
+        quota = _account_quota(provider, reader, account)
+        for key in ("five_hour", "seven_day", "pools", "tokens", "plan"):
+            if quota.get(key):
+                row[key] = quota[key]
+        if "signed_in" in quota:
+            row["signed_in"] = bool(quota["signed_in"])
         rows.append(row)
     return rows
 
@@ -774,7 +875,7 @@ def discover_connected_providers(refresh: bool = True, used_only: bool = False) 
         view.update({
             "id": key, "category": key, "name": entry.get("name") or key,
             "hue": entry.get("hue"), "client": client,
-            "accounts": _account_rows(entry, view),
+            "accounts": _account_rows(entry, view, client),
         })
         return view
 
@@ -798,6 +899,15 @@ def discover_connected_providers(refresh: bool = True, used_only: bool = False) 
                 if isinstance(w, dict) and (float(w.get("used_pct") or 0) > 0
                                             or any(int(v or 0) > 0 for v in (w.get("tokens") or {}).values())):
                     return True
+            if isinstance(acct, dict):
+                for pool in acct.get("pools") or []:
+                    for w in (pool.get("windows") or []) if isinstance(pool, dict) else []:
+                        if isinstance(w, dict) and (float(w.get("used_pct") or 0) > 0
+                                                    or (isinstance(w.get("left_pct"), (int, float)) and w["left_pct"] < 100)):
+                            return True
+                for w in ((acct.get("tokens") or {}).values() if isinstance(acct.get("tokens"), dict) else []):
+                    if isinstance(w, dict) and any(int(v or 0) > 0 for v in w.values()):
+                        return True
         if view.get("loading"):
             return True  # a live limit is being fetched; hiding it now would flicker the meter
         for pool in view.get("pools") or []:

@@ -232,6 +232,60 @@ function provLoginCode(key,code){fetch("/api/providers/login",{method:"POST",hea
   .then(r=>r.json().catch(()=>({}))).then(b=>{if(!(b&&b.ok))toast.error("Code not accepted",{id:"st-prov-login",description:String((b&&(b.error||b.message))||"Try again.")});})
   .catch(()=>toast.error("Code not accepted",{id:"st-prov-login",description:"Couldn't reach the HUD."}));}
 function provLoginCancel(key){fetch("/api/providers/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"cancel",key})}).finally(()=>{if(PROV.loginSess)delete PROV.loginSess[key];render(false);});}
+/* Composer size (Appearance > Composer): the per-device record composer.js reads (localStorage
+   subway.cmpSize, {phone|tablet|desktop:{w,h}}; w 0 = full width). The preview is a scaled strip of that
+   device's screen holding a copy of the live composer (same markup, the page's own stylesheets, in a shadow
+   root so nothing else finds it, inert); every change fires subway:cmp-size and the real composer follows. */
+const CMP_KEY="subway.cmpSize",CMP_DEV={phone:{w:390,h:420,label:"Phone"},tablet:{w:820,h:330,label:"Tablet"},desktop:{w:1440,h:330,label:"Desktop"}};
+const CMP_WP=[["Narrow",520],["Medium",760],["Wide",1040],["Full",0]],CMP_HP=[["Compact",36],["Normal",56],["Tall",120]];
+let cmpDev=innerWidth<640?"phone":innerWidth<1024?"tablet":"desktop";
+function cmpAll(){try{return JSON.parse(localStorage.getItem(CMP_KEY)||"{}")||{};}catch{return{};}}
+function cmpGet(dev){return cmpAll()[dev]||{};}
+function cmpSave(dev,v){const a=cmpAll();a[dev]=v?{...(a[dev]||{}),...v}:{};try{localStorage.setItem(CMP_KEY,JSON.stringify(a));}catch{}document.dispatchEvent(new CustomEvent("subway:cmp-size"));}
+function cmpMax(dev){return CMP_DEV[dev].w-24;}
+function cmpWidth(dev,s){const max=cmpMax(dev);if(s.w===0)return max;if(s.w===undefined)return Math.min(dev==="desktop"?820:680,max);return Math.min(s.w,max);}
+function cmpPreview(dev){const D=CMP_DEV[dev];
+  return `<div class="st-cmpv" data-cmpv="${dev}" style="aspect-ratio:${D.w}/${D.h}" aria-label="Preview of the composer on a ${D.label.toLowerCase()}" role="img"><div class="st-cmpv-screen" style="width:${D.w}px;height:${D.h}px"><div class="st-cmpv-host" data-cmpv-host></div></div></div>`;}
+function cmpMount(){const host=document.querySelector("[data-cmpv-host]");if(!host)return null;
+  const real=[...document.querySelectorAll(".cmp")].find(n=>n.getAttribute("role")==="dialog");if(!real)return null;
+  const root=host.shadowRoot||host.attachShadow({mode:"open"});
+  const sheets=[...document.querySelectorAll('style,link[rel="stylesheet"]')].map(n=>n.cloneNode(true));
+  const fix=document.createElement("style");
+  fix.textContent=`:host{display:block;width:100%}.cmp{position:relative!important;left:auto!important;bottom:auto!important;top:auto!important;transform:none!important;margin:0 auto;z-index:auto}.cmp-frame{transform:none!important;opacity:1!important}`+
+    (cmpDev==="phone"?`.cmp-chipbtn .cmp-lbl{display:none}.cmp-chipbtn{padding:0 8px}.cmp-foot-budget{display:none}`:"");
+  const c=real.cloneNode(true);c.removeAttribute("hidden");c.removeAttribute("id");c.querySelectorAll("[id]").forEach(n=>n.removeAttribute("id"));
+  c.querySelectorAll(".cmp-pmenu,.cmp-pop-panel,[role=menu]").forEach(n=>n.hidden=true);c.inert=true;c.setAttribute("aria-hidden","true");
+  root.replaceChildren(...sheets,fix,c);return c;}
+function cmpLive(){const s=cmpGet(cmpDev),w=cmpWidth(cmpDev,s),hh=s.h||56;
+  const host=document.querySelector("[data-cmpv-host]"),c=host&&host.shadowRoot&&host.shadowRoot.querySelector(".cmp");
+  if(c){c.style.width=w+"px";const t=c.querySelector("textarea");if(t){t.style.minHeight=hh+"px";t.style.height=hh+"px";}}
+  const wo=document.querySelector("[data-cmpw-out]"),ho=document.querySelector("[data-cmph-out]");if(wo)wo.textContent=s.w===0||w>=cmpMax(cmpDev)?"Full":w+"px";if(ho)ho.textContent=hh+"px";
+  document.querySelectorAll("[data-cmpwp]").forEach(b=>b.setAttribute("aria-pressed",String(s.w===+b.dataset.cmpwp)));document.querySelectorAll("[data-cmphp]").forEach(b=>b.setAttribute("aria-pressed",String(hh===+b.dataset.cmphp)));}
+function cmpFit(mount){if(mount&&cmpMount())cmpLive();document.querySelectorAll("[data-cmpv]").forEach(v=>{const sc=v.firstElementChild,D=CMP_DEV[v.dataset.cmpv];if(!sc||!D)return;
+  const k=Math.min(v.clientWidth/D.w,v.clientHeight/D.h);sc.style.left=`${Math.max(0,(v.clientWidth-D.w*k)/2)}px`;sc.style.transform=`scale(${k})`;});}
+addEventListener("resize",()=>cmpFit(false));
+function cmpSection(){const dev=cmpDev,D=CMP_DEV[dev],s=cmpGet(dev),w=cmpWidth(dev,s),max=cmpMax(dev);
+  const btn=(attr,v,l,on)=>`<button type="button" class="st-act" ${attr}="${v}" aria-pressed="${String(on)}">${l}</button>`;
+  return{title:"Composer",footer:"Saved per device type in this browser. The composer updates as you change it.",rows:[
+    row({label:"Device",detail:`Sizes for ${D.label.toLowerCase()} screens`,trailing:`<span style="display:flex;gap:6px;flex-wrap:wrap">${Object.entries(CMP_DEV).map(([k,d])=>btn("data-cmpdev",k,d.label,k===dev)).join("")}</span>`}),
+    `<div class="st-row st-cmpv-row">${cmpPreview(dev)}</div>`,
+    row({label:"Width",trailing:`<span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">${CMP_WP.filter(([,v])=>!v||v<max).map(([l,v])=>btn("data-cmpwp",v,l,s.w===v)).join("")}<input type="range" min="320" max="${max}" step="10" value="${w}" data-cmpw aria-label="Composer width" style="width:140px"><output data-cmpw-out style="min-width:44px;text-align:right">${s.w===0||w>=max?"Full":w+"px"}</output></span>`}),
+    row({label:"Height",detail:"Height of the typing area",trailing:`<span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">${CMP_HP.map(([l,v])=>btn("data-cmphp",v,l,(s.h||56)===v)).join("")}<input type="range" min="28" max="240" step="4" value="${s.h||56}" data-cmph aria-label="Composer height" style="width:140px"><output data-cmph-out style="min-width:44px;text-align:right">${s.h||56}px</output></span>`}),
+    row({label:"Reset",detail:`Back to the default for ${D.label.toLowerCase()}s`,trailing:`<button type="button" class="st-act" data-cmpreset>Reset</button>`})]};}
+function provApproval(key,value){if(!key)return;
+  fetch("/api/providers/approval",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({provider:key,value})})
+    .then(r=>r.json().catch(()=>({}))).then(b=>{if(b&&b.ok===true)toast.success("Permissions saved",{description:(b.approval&&b.approval.ide&&b.approval.ide.note)||"New sessions start in this mode, in the CLI and the editor."});else toast.error("Couldn't save permissions",{description:String((b&&b.error)||"The HUD refused the change.")});loadProvidersPage(true);})
+    .catch(()=>{toast.error("Couldn't save permissions",{description:"Couldn't reach the HUD."});loadProvidersPage(true);});}
+/* CLIs print anything from "2.1.4" to "codex-cli 0.9.1 (build …)": show the number, keep the full text as a tooltip. */
+const provVersion=v=>{const t=String(v||"").trim(),m=t.match(/\d+(?:\.\d+)+(?:-[0-9A-Za-z.]+)?/);return m?m[0]:t.slice(0,24);};
+async function provUpdate(key,name){if(!key)return;
+  if(!await uiConfirm(`Update ${name||key}? Sessions running in it now may be interrupted; new ones use the new version.`,{ok:"Update"}))return;
+  const id="st-prov-update-"+key,fail=d=>toast.error("Update failed",{id,description:d});
+  toast.loading(`Updating ${name||key}…`,{id});
+  try{const b=await fetch("/api/providers/update",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key})}).then(r=>r.json().catch(()=>({})));
+    if(b.ok===true)toast.success(b.changed?"Updated":"Up to date",{id,description:String(b.message||"")});else fail(String(b.message||b.error||"Couldn't update."));}
+  catch{fail("Couldn't reach the HUD.");}
+  loadProvidersPage(true);}
 async function provUninstall(key,name){if(!key)return;
   if(!await uiConfirm(`Uninstall ${name||key}? This removes the program only — settings and sign-ins are kept.`,{ok:"Uninstall",danger:true}))return;
   toast.loading(`Uninstalling ${name||key}…`,{id:"st-prov-uninstall"});
@@ -511,7 +565,11 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
    footer:"Remove a worker's worktree once its work is merged. Worktrees with uncommitted work are always kept."},
   {title:"Worker logs",rows:[
    row({label:"Compress after (days)",detail:"0 keeps every log as it is",trailing:stepper("worker_log_days",s.worker_log_days,14,0,365)})],
-   footer:"Finished workers' logs older than this are gzipped to save space."}]},
+   footer:"Finished workers' logs older than this are gzipped to save space."},
+  {title:"Clean-up at start",rows:[
+   row({label:"Delete thread records after (days)",detail:"0 never deletes them",trailing:stepper("retention_thread_days",s.retention_thread_days,0,0,3650)}),
+   row({label:"Backups to keep",detail:"Newest first",trailing:stepper("retention_backups_keep",s.retention_backups_keep,10,1,500)})],
+   footer:"Runs each time the HUD starts. Subway's own temp files older than an hour are always removed. Worker records, research and merged worker branches follow Settings > Archive."}]},
  notifications:(()=>{const targets=Array.isArray(s.notification_targets)?s.notification_targets:["ide","desktop"];const has=t=>targets.includes(t);return {title:"Notifications",back:"",sections:[
   {title:"Channels",rows:[
    row({label:"IDE",trailing:sw("notify:ide",has("ide"),"IDE")}),
@@ -533,7 +591,7 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
  appearance:(()=>{const W=window.WALLPAPERS||{default:""},cur=s.hud_wallpaper||"default";
   const sw2=k=>`<span style="display:inline-block;width:56px;height:36px;border-radius:8px;flex-shrink:0;border:1px solid var(--hair);background:${W[k]||"var(--ground)"}"></span>`;
   return{title:"Appearance",back:"",sections:[{title:"Wallpaper",rows:[...Object.keys(W).map(k=>row({label:k.charAt(0).toUpperCase()+k.slice(1),trailing:`<span style="display:flex;gap:8px;align-items:center">${sw2(k)}<button type="button" class="st-act" data-wp="${k}" aria-pressed="${String(cur===k)}">${cur===k?"Selected":"Save"}</button></span>`})),
-   row({label:"Custom image",detail:cur.startsWith("custom:")?"In use · PNG, JPG or WebP, up to 8 MB":"PNG, JPG or WebP, up to 8 MB",trailing:`<span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input type="file" accept="image/png,image/jpeg,image/webp" data-wpfile aria-label="Upload wallpaper" style="max-width:180px"><button type="button" class="st-act" data-wpsave>Save</button></span>`})]},{title:"Display",rows:[row({label:"Low-power mode",detail:"Static map and background, no idle animation. Auto turns it on for laptops with 4 cores or 4 GB or less.",trailing:`<span style="display:flex;gap:6px">${[["auto","Auto"],["1","On"],["0","Off"]].map(([v,l])=>{const on=(window.HudMotion?window.HudMotion.setting():"auto")===v;return `<button type="button" class="st-act" data-lowpower="${v}" aria-pressed="${String(on)}">${l}</button>`;}).join("")}</span>`})]}]};})(),
+   row({label:"Custom image",detail:cur.startsWith("custom:")?"In use · PNG, JPG or WebP, up to 8 MB":"PNG, JPG or WebP, up to 8 MB",trailing:`<span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input type="file" accept="image/png,image/jpeg,image/webp" data-wpfile aria-label="Upload wallpaper" style="max-width:180px"><button type="button" class="st-act" data-wpsave>Save</button></span>`})]},{title:"Display",rows:[row({label:"Low-power mode",detail:"Static map and background, no idle animation. Auto turns it on for laptops with 4 cores or 4 GB or less.",trailing:`<span style="display:flex;gap:6px">${[["auto","Auto"],["1","On"],["0","Off"]].map(([v,l])=>{const on=(window.HudMotion?window.HudMotion.setting():"auto")===v;return `<button type="button" class="st-act" data-lowpower="${v}" aria-pressed="${String(on)}">${l}</button>`;}).join("")}</span>`})]},cmpSection()]};})(),
  providers:(()=>{if(!PROV.list&&!PROV.loading)loadProvidersPage();if(!PROV_BASE_LOADED)loadBaseProviders();const L=PROV.list||[],PS=PROV.profiles||[];
   const provForm=(d,existing)=>{const isEdit=!!(existing&&existing.id);
     const sel=(field,val,opts,label)=>`<span class="st-sel"><select data-prov-field="${esc(field)}" aria-label="${esc(label)}">${opts.map(([v,l])=>`<option value="${esc(v)}"${String(v)===String(val)?" selected":""}>${esc(l)}</option>`).join("")}</select>${SI["caret-down"]}</span>`;
@@ -580,9 +638,9 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
   const statusChecked=statusRows.length?Math.max(...statusRows.map(p=>Number(p.checked_at)||0)):0;
   const statusLine=p=>{
     if(p.health==="unavailable")return `Unavailable · ${p.reason||"version check failed"}`;
-    if(p.health==="not_installed"||p.installed===false)return `Unavailable · ${p.reason||"not installed"}`;
-    return p.signed_in===false?"Not signed in":"Signed in";};
-  const statusDot=p=>p.health==="not_installed"||p.installed===false?"#8a8a8a":p.health==="unavailable"?"#d1242f":"#2da44e";
+    if(p.health==="not_installed"||p.installed===false)return "Not installed";
+    return p.signed_in===false?"Not signed in":p.signed_in===true?"Signed in":"Installed";};
+  const statusDot=p=>p.health==="not_installed"||p.installed===false?"#8a8a8a":p.health==="unavailable"?"#d1242f":p.signed_in===false?"#d29922":"#2da44e";
   const statusSec={title:"Provider status",rows:[
     row({label:statusChecked?`Checked ${ago(statusChecked)}`:"Provider status",detail:PROV.statusErr||(PROV.status?`${statusRows.length} provider${statusRows.length===1?"":"s"}`:"Checking…"),trailing:`<button type="button" class="st-act" data-prov-status-refresh>Refresh</button>`}),
     ...(!PROV.status&&!PROV.statusErr?[row({label:"Checking provider status…"})]:[]),
@@ -593,13 +651,18 @@ function pages(){const shapes=s["delegation.shapes"],rounds=s["iteration.max_rou
           ?`<span class="mcp-acts"><input type="text" class="st-text" data-prov-code="${esc(pk)}" placeholder="Paste code" aria-label="Sign-in code" style="width:130px"><button type="button" class="st-act" data-prov-code-go="${esc(pk)}">Submit</button><button type="button" class="st-act" data-prov-login-cancel="${esc(pk)}">Cancel</button></span>`
           :`<span class="mcp-acts">${url?`<a class="st-act" href="${esc(url)}" target="_blank" rel="noopener noreferrer">Open page</a>`:""}<button type="button" class="st-act" data-prov-login-cancel="${esc(pk)}">Cancel</button></span>`;
         const detail=sess.state==="starting"?"Starting sign-in…":sess.user_code?`Enter code ${esc(sess.user_code)} on the provider's page`:(sess.needs_code?"Complete sign-in in your browser, then paste the code here":"Complete sign-in in your browser");
-        return `<div class="st-row"><span class="st-txt"><span class="st-label" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${esc(p.name||p.id||p.key||"")}</span><span class="st-detail"><span aria-hidden="true" style="display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ochre,#d29922);margin-right:6px;vertical-align:middle"></span>${detail}</span></span>${acts}</div>`;}
+        return `<div class="st-row"><span class="st-txt"><span class="st-label">${esc(p.name||p.id||p.key||"")}</span><span class="st-detail"><span aria-hidden="true" style="display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ochre,#d29922);margin-right:6px;vertical-align:middle"></span>${detail}</span></span>${acts}</div>`;}
       const notInstalled=p.health==="not_installed"||p.installed===false;
       const canLogin=p.kind!=="profile"&&!notInstalled&&p.health!=="unavailable"&&Array.isArray(p.login_command)&&p.login_command.length&&p.signed_in!==true;
       const canUninstall=p.kind!=="profile"&&!notInstalled&&p.can_uninstall===true;
-      const act=notInstalled?`<button type="button" class="st-act" data-prov-install="${esc(pk)}" data-shown="${esc(p.shown||"")}">Install</button>`
-        :(canLogin||canUninstall)?`<span class="mcp-acts">${canLogin?`<button type="button" class="st-act" data-prov-login="${esc(pk)}" data-cmd="${esc((p.login_command||[]).join(" "))}">Sign in</button>`:""}${canUninstall?`<button type="button" class="st-act" data-prov-uninstall="${esc(pk)}" data-name="${esc(p.name||p.id||p.key||pk)}">Uninstall</button>`:""}</span>`:"";
-      return `<div class="st-row"><span class="st-txt"><span class="st-label" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${esc(p.name||p.id||p.key||"")}${p.version?` ${esc(p.version)}`:""}</span><span class="st-detail"><span aria-hidden="true" style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${statusDot(p)};margin-right:6px;vertical-align:middle"></span>${esc(statusLine(p))}${ts?` · Checked ${esc(ago(ts))}`:""}</span></span>${act}</div>`;})
+      const ap=p.kind!=="profile"&&!notInstalled?p.approval:null;
+      const name=p.name||p.id||p.key||"";
+      const permSel=!ap?"":ap.supported?`<span class="st-sel"><select data-prov-approval="${esc(pk)}" aria-label="${esc(`Permissions for ${name}`)}" title="Mode new ${esc(name)} sessions start in">${(ap.options||[]).map(o=>`<option value="${esc(o.value)}"${o.value===ap.value?" selected":""}>${esc(o.label)}</option>`).join("")}</select>${SI["caret-down"]}</span>`:`<span class="st-detail" title="${esc(ap.reason||"Permissions are set in the app itself")}">Not configurable</span>`;
+      const acts=notInstalled?(p.kind==="profile"?"":`<button type="button" class="st-act" data-prov-install="${esc(pk)}" data-shown="${esc(p.shown||"")}">Install</button>`)
+        :`${p.kind!=="profile"&&p.can_update===true?`<button type="button" class="st-act" data-prov-update="${esc(pk)}" data-name="${esc(name)}">Update</button>`:""}${canUninstall?`<button type="button" class="st-act" data-prov-uninstall="${esc(pk)}" data-name="${esc(p.name||p.id||p.key||pk)}">Uninstall</button>`:""}`;
+      const login=canLogin?` · <button type="button" class="st-inline" data-prov-login="${esc(pk)}" data-cmd="${esc((p.login_command||[]).join(" "))}">Sign in</button>`:"";
+      const ver=provVersion(p.version);
+      return `<div class="st-row st-prov"><span class="st-txt"><span class="st-label">${esc(p.name||p.id||p.key||"")}${ver?` <span class="st-ver" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace" title="${esc(p.version)}">${esc(ver)}</span>`:""}</span><span class="st-detail"${ts?` title="Checked ${esc(ago(ts))}"`:""}><span aria-hidden="true" style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${statusDot(p)};margin-right:6px;vertical-align:middle"></span>${esc(statusLine(p))}${login}</span></span><span class="st-prov-perm">${permSel}</span><span class="st-prov-acts">${acts}</span></div>`;})
   ]};
   if(!PROV.left&&!PROV.leftLoading)loadLeftovers(false);
   const LD=PROV.left||[];
@@ -696,7 +759,7 @@ function render(animate){const page=document.getElementById("page");if(state!=="
   const searching=sub===""&&query.trim().length>=2;const secs=searching?searchSections(query.trim()):P.sections;
   const searchBox=sub===""?`<div class="st-search-wrap" style="margin:0 0 12px"><input type="search" class="st-text st-search" data-search aria-label="Search settings" placeholder="Search settings  ( / )" value="${esc(query)}" autocomplete="off" style="width:100%;box-sizing:border-box"></div>`:"";
   const noHits=searching&&!secs.length?`<p class="st-detail" style="padding:12px 4px">No settings match “${esc(query.trim())}”.</p>`:"";
-  queueMicrotask(()=>{fillDecisions(host);if(sub==="git")window.SubwayLanes?.loadLanes?.();window.SubwayLanes?.fillSettingsSlot?.(document.getElementById("page"),s);});
+  queueMicrotask(()=>{fillDecisions(host);cmpFit(true);if(sub==="git")window.SubwayLanes?.loadLanes?.();window.SubwayLanes?.fillSettingsSlot?.(document.getElementById("page"),s);});
   const focusKey=document.activeElement&&host&&host.contains(document.activeElement)?(document.activeElement.closest("[data-step]")?.dataset.step||document.activeElement.dataset.sel||document.activeElement.dataset.flag||document.activeElement.dataset.text):null;
   const dir=animate&&lastSub!==null&&lastSub!==sub?(sub.length>lastSub.length?1:-1):0;lastSub=sub;
   host=document.createElement("div");host.className="st"+(dir?` in${dir>0?"r":"l"}`:"");
@@ -718,6 +781,10 @@ function render(animate){const page=document.getElementById("page");if(state!=="
   host.addEventListener("click",e=>{const pgs=e.target.closest("[data-page-scope]");if(pgs&&!pgs.disabled){defaultScope=pgs.dataset.pageScope==="project"&&currentProject?"project":"device";keyScope={};render(false);return;}const sc=e.target.closest("[data-scope-key]");if(sc){keyScope[sc.dataset.scopeKey]=sc.dataset.scopeVal;render(false);return;}
     const lp=e.target.closest("[data-lowpower]");if(lp){window.HudMotion&&window.HudMotion.set(lp.dataset.lowpower);host.querySelectorAll("[data-lowpower]").forEach(b=>b.setAttribute("aria-pressed",String(b===lp)));return;}
     const wps=e.target.closest("[data-wpsave]");if(wps){uploadWpFile(host.querySelector("[data-wpfile]"));return;}
+    const cdv=e.target.closest("[data-cmpdev]");if(cdv){cmpDev=cdv.dataset.cmpdev;render(false);return;}
+    const cwp=e.target.closest("[data-cmpwp]");if(cwp){cmpSave(cmpDev,{w:+cwp.dataset.cmpwp});render(false);return;}
+    const chp=e.target.closest("[data-cmphp]");if(chp){cmpSave(cmpDev,{h:+chp.dataset.cmphp});render(false);return;}
+    if(e.target.closest("[data-cmpreset]")){cmpSave(cmpDev,null);render(false);return;}
     const wp=e.target.closest("[data-wp]");if(wp){save({hud_wallpaper:wp.dataset.wp});applyWpEverywhere(wp.dataset.wp);render(false);return;}
     if(e.target.closest("[data-disc-rescan]")){PROV.disc=null;loadDiscovered(true);render(false);return;}
     if(e.target.closest("[data-prov-status-refresh]")){loadProvidersPage(true);return;}
@@ -734,6 +801,7 @@ function render(animate){const page=document.getElementById("page");if(state!=="
     const pcode=e.target.closest("[data-prov-code-go]");if(pcode){const inp=host.querySelector(`[data-prov-code="${pcode.dataset.provCodeGo}"]`);provLoginCode(pcode.dataset.provCodeGo||"",inp?inp.value:"");return;}
     const pcancel=e.target.closest("[data-prov-login-cancel]");if(pcancel){provLoginCancel(pcancel.dataset.provLoginCancel||"");return;}
     const pdd=e.target.closest("[data-prov-deldata]");if(pdd){provDeleteData(pdd.dataset.provDeldata||"");return;}
+    const pup=e.target.closest("[data-prov-update]");if(pup){provUpdate(pup.dataset.provUpdate||"",pup.dataset.name||"");return;}
     const pun=e.target.closest("[data-prov-uninstall]");if(pun){provUninstall(pun.dataset.provUninstall||"",pun.dataset.name||"");return;}
     const pat=e.target.closest("[data-prov-add-toggle]");if(pat){PROV.showAdd=!PROV.showAdd;PROV.editing=null;PROV.draft=emptyProvDraft();render(false);return;}
     const ped=e.target.closest("[data-prov-edit]");if(ped){const id=ped.dataset.provEdit;
@@ -769,8 +837,11 @@ function render(animate){const page=document.getElementById("page");if(state!=="
     const b=e.target.closest("[data-step] button");if(b){const w=b.closest("[data-step]"),inp=w.querySelector("input");
       const by=+w.dataset.by,min=+w.dataset.min,max=+w.dataset.max;const cur=inp.value===""?+inp.placeholder:+inp.value;
       put(w,w.dataset.step,Math.max(min,Math.min(max,cur+by*+b.dataset.d)));}});
-  host.addEventListener("input",e=>{const pf=e.target.closest("[data-prov-field]");if(pf)PROV.draft[pf.dataset.provField]=pf.value;});
+  host.addEventListener("input",e=>{const pf=e.target.closest("[data-prov-field]");if(pf)PROV.draft[pf.dataset.provField]=pf.value;
+    const rw=e.target.closest("[data-cmpw]");if(rw){const v=+rw.value;cmpSave(cmpDev,{w:v>=cmpMax(cmpDev)?0:v});cmpLive();}
+    const rh=e.target.closest("[data-cmph]");if(rh){cmpSave(cmpDev,{h:+rh.value});cmpLive();}});
   host.addEventListener("change",e=>{const t=e.target;
+    const pa=t&&t.closest?t.closest("[data-prov-approval]"):null;if(pa){provApproval(pa.dataset.provApproval||"",pa.value);return;}
     if(t.matches("[data-target-sel]")){target=t.value||"self";crossNote="";render(false);return;}
     if(t.dataset.provField){PROV.draft[t.dataset.provField]=t.value;return;}
     if(t.dataset.sel&&t.dataset.sel.startsWith("replystyle:")){save({reply_style_provider:t.dataset.sel.slice(11),reply_style_value:t.value});}

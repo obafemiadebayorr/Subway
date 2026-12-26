@@ -124,6 +124,7 @@ _GET_ROUTES = {
 _POST_ROUTES = {
     "/api/mail": ("mail", ("on",)),
     "/api/peer/mail": ("mail", ("on",)),
+    "/api/peer/telemetry": ("events", ("own", "all")),
     "/api/peer/hub_call": ("mcp", ("on",)),
     "/api/peer/screen/request": ("screen", ("live",)),
     "/api/peer/screen/signal": ("screen", ("live",)),
@@ -136,6 +137,7 @@ _POST_ROUTES = {
     "/api/reject_worker": ("approve", ("on",)),
     "/api/answer_permission": ("approve", ("on",)),
     "/api/peer/permissions": ("approve", ("on",)),
+    "/api/peer/identity": ("events", ("own", "all")),
     "/api/peer/approve/approve": ("approve", ("on",)),
     "/api/peer/approve/deny": ("approve", ("on",)),
     "/api/claim": ("claims", ("claim",)),
@@ -550,6 +552,8 @@ def allows(device_id: str, path: str, method: str) -> Tuple[bool, str]:
         return False, "permission fan-out requires an own station link"
     if route == "/api/peer/mcp" and str(peer.get("relation") or "partner") != "own":
         return False, "mcp discovery requires an own station link"
+    if route == "/api/peer/identity" and str(peer.get("relation") or "partner") != "own":
+        return False, "person identity requires an own station link"
     if effective_grants(peer).get(grant) in ok_values:
         return True, ""
     return False, f"this link is not granted {grant}"
@@ -943,11 +947,24 @@ def link_add(link: str, grants="personal", relation: str = None) -> dict:
     hello_mac = hello_subnet = None
     if h_status == 200 and isinstance(hello, dict):
         hello_mac, hello_subnet = hello.get("mac"), hello.get("subnet")
-        if hello.get("display_name") or hello.get("station"):
-            name = str(hello.get("display_name") or hello.get("station") or "Station")
+        if hello.get("station_name") or hello.get("station") or hello.get("display_name"):
+            name = str(hello.get("station_name") or hello.get("station") or hello.get("display_name") or "Station")
         raw_lan = hello.get("lan_addr")
         if isinstance(raw_lan, str) and raw_lan.strip():
             lan_addr = raw_lan.strip()
+        # On link/hello, adopt the peer's person name when this station has none yet.
+        peer_person = str(hello.get("display_name") or "").strip()[:60]
+        if relation == "own" and peer_person:
+            try:
+                with _s._state_lock("config"):
+                    cfg = _s._load_json("config.json") or {}
+                    if not isinstance(cfg, dict):
+                        cfg = {}
+                    if not str(cfg.get("display_name") or "").strip():
+                        cfg["display_name"] = peer_person
+                        _s._save_json("config.json", cfg)
+            except Exception:
+                pass
     st_named = {**st, "name": name}
     peer = add(name, st_named, approved_token, m["device_id"], grants, relation, lan=lan_addr,
                 mac=hello_mac, subnet=hello_subnet)
@@ -1246,6 +1263,102 @@ SPAWN_FIELDS = ("role", "prompt", "provider", "model", "effort", "track", "max_t
                 "max_tool_calls", "timeout_seconds", "code", "project", "isolate", "capabilities")
 
 TELEMETRY_STALE_SECONDS = 120.0
+TELEMETRY_CACHE_SECONDS = 60.0  # a pushed or fetched report this recent is used without asking again
+TELEMETRY_PUSH_GAP = 10.0  # at most one push to linked stations per this many seconds
+_PEER_TEL: Dict[str, Dict[str, Any]] = {}  # peer_id -> last report (updated_at on this station's clock)
+_push_state: Dict[str, Any] = {"timer": None, "last": 0.0, "sent": None}
+_push_lock = threading.Lock()
+
+
+def _to_local_clock(tel: Dict[str, Any], remote_now: Any) -> Dict[str, Any]:
+    """Re-stamp a report on this station's clock. With the sender's clock reading, the report keeps its real
+    age; without it, the stamp is left alone (a skewed clock can still make it look stale)."""
+    out = dict(tel)
+    try:
+        rn, ua = float(remote_now), float(out.get("updated_at") or 0)
+        if rn > 0 and ua > 0:
+            out["updated_at"] = time.time() - max(0.0, rn - ua)
+    except (TypeError, ValueError):
+        pass
+    return out
+
+
+def note_peer_telemetry(peer_id: str, telemetry: Any, remote_now: Any = None) -> bool:
+    """Keep the latest resource report from a linked station (pushed to us or read from its card)."""
+    pid = str(peer_id or "").strip()
+    if not pid or not isinstance(telemetry, dict) or not telemetry:
+        return False
+    _PEER_TEL[pid] = _to_local_clock(telemetry, remote_now)
+    return True
+
+
+def _telemetry_snapshot() -> Dict[str, Any]:
+    from core import station as _station
+    tel = _station.collect_host_telemetry()
+    try:
+        tel["cpu_count"] = os.cpu_count() or 1
+    except Exception:
+        pass
+    try:
+        tel["providers"] = list(_station.get_station_card().get("providers") or [])
+    except Exception:
+        pass
+    return tel
+
+
+def _telemetry_changed(prev: Optional[Dict[str, Any]], cur: Dict[str, Any]) -> bool:
+    if not prev:
+        return True
+    if prev.get("running_workers") != cur.get("running_workers"):
+        return True
+    try:
+        if abs(float(prev.get("free_ram_mb") or 0) - float(cur.get("free_ram_mb") or 0)) >= 512:
+            return True
+        cores = float(cur.get("cpu_count") or 1)
+        if abs(float(prev.get("cpu_load") or 0) - float(cur.get("cpu_load") or 0)) / cores >= 0.25:
+            return True
+    except (TypeError, ValueError):
+        return True
+    return False
+
+
+def _push_telemetry_now() -> int:
+    """Send this station's resources to its own linked stations. Event-driven: called after worker changes."""
+    with _push_lock:
+        _push_state["timer"] = None
+    tel = _telemetry_snapshot()
+    if not _telemetry_changed(_push_state.get("sent"), tel):
+        return 0
+    sent = 0
+    for peer in list_peers():
+        if str(peer.get("relation") or "partner") != "own" or not peer.get("peer_id"):
+            continue
+        res = call(peer["peer_id"], "POST", "/api/peer/telemetry", {"telemetry": tel, "now": time.time()}, timeout=5)
+        if res.get("status") == 200:
+            sent += 1
+    with _push_lock:
+        _push_state["last"] = time.time()
+        _push_state["sent"] = tel
+    return sent
+
+
+def push_telemetry_soon() -> None:
+    """Coalesce a burst of worker changes into one push, at most every TELEMETRY_PUSH_GAP seconds."""
+    with _push_lock:
+        if _push_state.get("timer") is not None:
+            return
+        wait = max(2.0, TELEMETRY_PUSH_GAP - (time.time() - float(_push_state.get("last") or 0)))
+        t = threading.Timer(wait, lambda: _safe(_push_telemetry_now))
+        t.daemon = True
+        _push_state["timer"] = t
+    t.start()
+
+
+def _safe(fn) -> None:
+    try:
+        fn()
+    except Exception:
+        pass
 
 
 def _peer_allows_placement(peer: Any) -> Tuple[bool, str]:
@@ -1451,19 +1564,51 @@ def score_peer_for_placement(
             provider_score = 6.0
 
     ram_score = free_ram_mb / 1024.0
-    base_score = ram_score + allowance_score + provider_score
-    return round(base_score * float(weight), 6)
+    base_score = ram_score + allowance_score + provider_score + _load_score(telemetry)
+    return round(max(0.01, base_score) * float(weight), 6)
+
+
+def _num(v: Any) -> Optional[float]:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and f not in (float("inf"), float("-inf")) else None
+
+
+def _load_score(telemetry: Dict[str, Any]) -> float:
+    """How busy the station is, beyond free RAM: CPU per core, worker slots and battery. 0 when unknown."""
+    score = 0.0
+    load, cores = _num(telemetry.get("cpu_load")), _num(telemetry.get("cpu_count"))
+    if load is not None and load >= 0:
+        score -= 4.0 * min(1.5, load / max(1.0, cores or 1.0))
+    cap = telemetry.get("capacity") if isinstance(telemetry.get("capacity"), dict) else {}
+    running = _num(telemetry.get("running_workers"))
+    limit = _num(telemetry.get("max_workers")) or _num(cap.get("limit")) or _num(cap.get("max"))
+    if running is not None and running >= 0:
+        score += 3.0 * max(0.0, 1.0 - running / limit) if limit and limit > 0 else -0.5 * running
+    if str(telemetry.get("battery_state") or "").lower() == "unplugged":
+        pct = _num(telemetry.get("battery_pct"))
+        score -= 6.0 if pct is not None and pct < 30 else 1.0
+    return score
 
 
 def _fetch_peer_telemetry(peer: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    pid = str(peer.get("peer_id") or "")
+    held = _PEER_TEL.get(pid)
+    if held and time.time() - float(held.get("updated_at") or 0) < TELEMETRY_CACHE_SECONDS:
+        return dict(held)
     res = remote_get(peer, "/api/peer/station", {})
     if res.get("status") != 200 or not isinstance(res.get("data"), dict):
         return None
-    card = res["data"]
+    data = res["data"]
+    card = data["station"] if isinstance(data.get("station"), dict) else data  # the route answers {"station": card}
     tel = card.get("telemetry")
     if not isinstance(tel, dict):
         return None
-    merged = dict(tel)
+    merged = _to_local_clock(tel, data.get("now"))
     if "providers" not in merged and isinstance(card.get("providers"), list):
         merged["providers"] = card["providers"]
     if "models" not in merged and isinstance(card.get("models"), list):
@@ -1472,6 +1617,8 @@ def _fetch_peer_telemetry(peer: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         cap = card.get("capacity") or card.get("worker_capacity")
         if isinstance(cap, dict):
             merged["capacity"] = cap
+    if pid:
+        _PEER_TEL[pid] = dict(merged)
     return merged
 
 
@@ -1484,8 +1631,10 @@ def pick_best_station(
     *,
     now: Optional[float] = None,
     max_age_seconds: float = TELEMETRY_STALE_SECONDS,
+    include_local: bool = False,
 ) -> Dict[str, Any]:
-    """Select the highest-scoring own peer for placement, or signal local fallback."""
+    """Select the highest-scoring own peer for placement, or signal local fallback. With include_local, this
+    station is scored the same way and wins when it has the most room (local=True, reason "local scored best")."""
     from core import station as _station
 
     rows = list(peers_list) if peers_list is not None else list((_data().get("peers") or {}).values())
@@ -1567,6 +1716,14 @@ def pick_best_station(
 
     candidates.sort(key=lambda c: (-float(c["score"]), -float(c["free_ram_mb"]), str(c["station"])))
     best = candidates[0]
+    if include_local:
+        local = _local_candidate(provider)
+        if local and float(local["score"]) >= float(best["score"]):
+            return {"local": True, "station": "local", "peer_id": None, "peer": None, "score": local["score"],
+                    "reason": f"local scored best ({local['score']} vs {best['station']} {best['score']})",
+                    "candidates": [local, *candidates], "excluded": excluded}
+        if local:
+            candidates.append(local)
     return {
         "local": False,
         "station": best["station"],
@@ -1576,6 +1733,21 @@ def pick_best_station(
         "candidates": candidates,
         "excluded": excluded,
     }
+
+
+def _local_candidate(provider: str = "") -> Optional[Dict[str, Any]]:
+    """This station, scored like a linked one (no allowance: its own budget is not a remote allowance)."""
+    try:
+        tel = _telemetry_snapshot()
+    except Exception:
+        return None
+    ok, free_ram_mb, _ = _validate_telemetry_for_placement(tel)
+    if not ok:
+        return None
+    want = str(provider or "").strip().lower()
+    provider_score = 6.0 if want and want != "auto" and want in {str(p).lower() for p in tel.get("providers") or []} else 0.0
+    score = round(max(0.01, free_ram_mb / 1024.0 + provider_score + _load_score(tel)), 6)
+    return {"peer_id": None, "station": "local", "peer": None, "score": score, "free_ram_mb": free_ram_mb, "weight": 1.0}
 
 
 def spawn_remote(station: str, fields: Dict[str, Any], launched_by: str = "") -> str:
@@ -2597,13 +2769,12 @@ def _active_workers_local(limit: int = 20) -> List[Dict[str, Any]]:
 def _recent_decisions_local(track: str = "main", limit: int = 10) -> List[Dict[str, Any]]:
     """Recent track decisions/events for coordination handoffs."""
     try:
-        import server as _s
-        raw = _s.t_read_track(track=track, limit=limit)
-        # t_read_track returns text; expose a compact structured tail for UIs.
-        if isinstance(raw, dict):
-            ev = raw.get("events") or []
-            return ev[:limit] if isinstance(ev, list) else []
-        return [{"text": str(raw)[:4000]}] if raw else []
+        from cli_tools.tracks import read_track_entries
+        return [{
+            "ts": e.get("timestamp") or 0,
+            "author": str(e.get("station_id") or ""),
+            "message": str(e.get("message") or "")[:400],
+        } for e in reversed(read_track_entries(track, limit))]
     except Exception:
         return []
 

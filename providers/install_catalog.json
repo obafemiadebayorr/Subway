@@ -3,6 +3,7 @@
   "providers": [
     {
       "key": "opencode",
+      "update": ["opencode", "upgrade"],
       "name": "OpenCode",
       "bin": "opencode",
       "env": "opencode",
@@ -84,6 +85,7 @@
     },
     {
       "key": "antigravity",
+      "update": ["agy", "update"],
       "name": "Antigravity CLI (agy)",
       "bin": "agy",
       "env": "antigravity",
@@ -168,6 +170,7 @@
     },
     {
       "key": "claude",
+      "update": ["claude", "update"],
       "name": "Claude Code",
       "bin": "claude",
       "env": "claude",
@@ -271,6 +274,7 @@
     },
     {
       "key": "pi",
+      "update": ["pi", "update", "self"],
       "name": "pi (DeepAI Code)",
       "bin": "pi",
       "env": "pi",
@@ -355,6 +359,7 @@
     },
     {
       "key": "codex",
+      "update": ["codex", "update"],
       "name": "Codex",
       "bin": "codex",
       "env": "codex",
@@ -434,6 +439,7 @@
     },
     {
       "key": "grok",
+      "update": ["grok", "update"],
       "name": "Grok Build (formerly Cursor)",
       "bin": "grok",
       "env": "cursor",
@@ -502,6 +508,7 @@
     },
     {
       "key": "vibe",
+      "update": ["uv", "tool", "upgrade", "mistral-vibe"],
       "name": "Mistral Vibe",
       "bin": "vibe",
       "env": "vibe",
@@ -513,7 +520,8 @@
         "--version"
       ],
       "auth_paths": [
-        "auth.json"
+        "auth.json",
+        "auth_mechanism.json"
       ],
       "hue": 18,
       "homes": [
@@ -623,6 +631,7 @@
     },
     {
       "key": "kiro",
+      "update": ["kiro-cli", "update"],
       "name": "Kiro CLI",
       "bin": "kiro-cli",
       "env": "kiro",
@@ -749,6 +758,7 @@
     },
     {
       "key": "copilot",
+      "update": ["copilot", "update"],
       "name": "GitHub Copilot",
       "bin": "copilot",
       "env": "copilot",

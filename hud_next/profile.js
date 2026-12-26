@@ -8,7 +8,7 @@ const STATUSES=[["online","Online","#22A06B"],["away","Away","#D4A64A"],["busy",
 const THEMES=[["light","Light","sun"],["dark","Dark","moon"],["system","System","monitor"]];
 const ITEMS=[["Settings","gear-six","⌘,","#settings"],["Automations","clock","","#automations"],["Usage","chart-line-up","","#usage"],["Devices","devices","","#devices"],["Collab","users-three","","#collab"],["Landing","git-merge","","#landing"],["Help","question","?","#help"]];
 let station={name:"Local station",sub:"Subway · local",plan:"Local"};
-let person="",displayName="",stationId="";
+let person="",displayName="",deviceName="",stationId="";
 let github=null;                         // {logged_in, handle, host, available}
 let accounts=[];                         // available accounts/stations from /api/accounts
 let activeAccount="local";
@@ -44,7 +44,8 @@ function applyIdentity(d){
   if(!d||typeof d!=="object")return;
   const dev=(d.device&&typeof d.device==="object")?d.device:{};
   person=String(d.person||dev.person||person||"");
-  displayName=String(d.display_name||d.name||d.station_name||dev.name||dev.hostname||person||displayName||"Local station");
+  displayName=String(d.display_name||dev.display_name||person||displayName||"Local station");
+  deviceName=String(d.station_name||d.name||dev.station_name||dev.name||dev.hostname||deviceName||"Local station");
   stationId=String(d.station_id||dev.station_id||stationId||"");
   if(d.github&&typeof d.github==="object")github=d.github;
   else if(d.github_handle)github={logged_in:true,handle:d.github_handle};
@@ -77,10 +78,11 @@ function mainHtml(){return `
    <button type="button" class="pf-item" role="menuitem" data-mi data-row="switch-account" data-action="switch-account" tabindex="-1"><span class="pf-ic">${PI["caret-up-down"]}</span><span class="pf-grow">Switch account</span></button>
    <button type="button" class="pf-item pf-danger" role="menuitem" data-mi data-row="sign-out" data-action="sign-out" tabindex="-1"><span class="pf-ic">${PI["sign-out"]}</span><span class="pf-grow">${signOutConfirm?"Confirm sign out":"Sign out"}</span></button>
   </div>`;}
-function acctLabel(a){return esc(a.name||a.display_name||a.person||a.station_id||a.id||"Station");}
+function acctLabel(a){return esc(a.station_name||a.name||a.display_name||a.person||a.station_id||a.id||"Station");}
 function acctSub(a){
   if(a.type==="own_station"||a.kind==="own-station")return esc(a.station_id?("Station · "+a.station_id):"Own station");
-  const bits=[];if(a.person)bits.push(a.person);if(a.station_id)bits.push(a.station_id);return esc(bits.join(" · ")||"This station");
+  if(a.station_id)return esc("Station · "+a.station_id);
+  return esc(a.person||"This station");
 }
 function switchHtml(){const list=accounts.length?accounts:[{id:"local",type:"local",name:shownName(),active:activeAccount==="local"||activeAccount===""}];return `
   <div class="pf-page" id="pfMain">
@@ -94,6 +96,11 @@ function switchHtml(){const list=accounts.length?accounts:[{id:"local",type:"loc
    <div class="pf-setname" id="pfSetName" hidden>
     <input type="text" class="pf-name-input" id="pfNameInput" maxlength="60" placeholder="Display name" value="${esc(displayName||person||"")}" aria-label="Display name">
     <button type="button" class="pf-save-name" data-action="save-name">Save name</button>
+   </div>
+   <button type="button" class="pf-item" role="menuitem" data-mi data-row="rename-device" data-action="rename-device" tabindex="-1"><span class="pf-ic">${PI["monitor"]}</span><span class="pf-grow">Rename this device…</span></button>
+   <div class="pf-setname" id="pfRenameDevice" hidden>
+    <input type="text" class="pf-name-input" id="pfDeviceInput" maxlength="60" placeholder="Device name" value="${esc(deviceName||"")}" aria-label="Device name">
+    <button type="button" class="pf-save-name" data-action="save-device">Save device name</button>
    </div>
   </div>`;}
 function html(){return `
@@ -135,6 +142,7 @@ function close(via,refocus){if(phase==="closed")return;const t=document.getEleme
 /* ---- account actions ---- */
 async function switchAccount(body){
   const isDisplayName=!!(body&&body.type==="display_name");
+  const isStationName=!!(body&&body.type==="station_name");
   try{
     const r=await fetch("/api/accounts/switch",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});
     const d=await r.json().catch(()=>({}));
@@ -145,9 +153,13 @@ async function switchAccount(body){
       const nm=String((d&&d.display_name!=null?d.display_name:body.display_name)||"").trim();
       if(nm)displayName=nm;                 // reflect immediately, before re-render
     }
+    if(isStationName){
+      const dn=String((d&&d.station_name!=null?d.station_name:body.station_name)||"").trim();
+      if(dn)deviceName=dn;                  // device name only, never the person name
+    }
     applyIdentity(d);                        // recompute station name + avatar initials
     try{await loadAccounts();}catch(_){}     // re-sync from server (server clears its caches)
-    toast("Account switched","success");
+    toast(isStationName?"Device renamed":"Account switched","success");
   }catch(e){toast("Switch failed: "+(e&&e.message?e.message:"error"),"error");}
   finally{view="main";signOutConfirm=false;close("instant",false);build();}
 }
@@ -158,6 +170,12 @@ function saveName(){
   const v=((inp&&inp.value)||"").trim();
   if(!v){toast("Enter a display name","error");return;}
   switchAccount({type:"display_name",display_name:v});
+}
+function saveDevice(){
+  const inp=document.getElementById("pfDeviceInput");
+  const v=((inp&&inp.value)||"").trim();
+  if(!v){toast("Enter a device name","error");return;}
+  switchAccount({type:"station_name",station_name:v});
 }
 async function signOut(){
   // click-to-confirm: first click arms, second click signs out
@@ -191,6 +209,8 @@ function wire(){
   root.querySelectorAll('[data-action="pick-account"]').forEach(b=>b.addEventListener("click",()=>{const id=b.dataset.account||"local";switchAccount(id==="local"?{account:"local"}:{account:id,peer_id:id});}));
   root.querySelectorAll('[data-action="set-name"]').forEach(b=>b.addEventListener("click",()=>{const box=document.getElementById("pfSetName");if(box){box.hidden=!box.hidden;if(!box.hidden){const inp=document.getElementById("pfNameInput");inp&&inp.focus();}}}));
   root.querySelectorAll('[data-action="save-name"]').forEach(b=>b.addEventListener("click",()=>{saveName();}));
+  root.querySelectorAll('[data-action="rename-device"]').forEach(b=>b.addEventListener("click",()=>{const box=document.getElementById("pfRenameDevice");if(box){box.hidden=!box.hidden;if(!box.hidden){const inp=document.getElementById("pfDeviceInput");inp&&inp.focus();}}}));
+  root.querySelectorAll('[data-action="save-device"]').forEach(b=>b.addEventListener("click",()=>{saveDevice();}));
   root.querySelectorAll('[data-action="sign-out"]').forEach(b=>b.addEventListener("click",()=>{signOut();}));
   /* keyboard inside the panel */
   document.getElementById("pfPanel").addEventListener("keydown",e=>{
@@ -201,7 +221,7 @@ function wire(){
       // Never preventDefault ArrowLeft/ArrowRight/ArrowUp/ArrowDown/Home/End/Tab
       // so the user can freely move the text cursor / tab inside the input.
       if(e.key==="Escape"){e.preventDefault();close("keyboard",true);return;}
-      if(e.key==="Enter"){e.preventDefault();saveName();return;}
+      if(e.key==="Enter"){e.preventDefault();if(t.id==="pfDeviceInput")saveDevice();else saveName();return;}
       return;
     }
     if(e.key==="Escape"||e.key==="Tab"){e.preventDefault();close("keyboard",true);return;}
